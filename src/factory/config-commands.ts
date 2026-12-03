@@ -211,7 +211,7 @@ const add = Command.make(
             [
               '',
               `Next: fill in item ${item} in vault ${vault} (1Password app or web).`,
-              'github and vercel are required; fill the other sections for the providers this factory uses.',
+              'github and vercel are required; fill the other sections for the providers this factory uses (deploy: Cloudflare apps).',
               '',
               sectionTable(sections),
               '',

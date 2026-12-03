@@ -52,7 +52,8 @@ const isControl = (character: string) => {
   return code < 0x20 || code === 0x7f
 }
 
-const validReferencePart = (part: string) =>
+/** One `op://` path segment: no surrounding whitespace, `.`/`..`, or control characters. */
+export const validReferencePart = (part: string) =>
   part === part.trim() && part !== '.' && part !== '..' && ![...part].some(isControl)
 
 /**

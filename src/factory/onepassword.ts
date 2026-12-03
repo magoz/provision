@@ -1,5 +1,7 @@
 import { Data, Effect, Option, Redacted, Schema } from 'effect'
 import { capture } from '../shared/process.ts'
+import { validReferencePart } from '../shared/repo-config.ts'
+import { readServiceAccountToken } from '../shared/service-account.ts'
 import { opEnvironment, type OpAuthSource } from './op-credential.ts'
 import type { FactoryEntry } from './registry.ts'
 
@@ -134,6 +136,20 @@ export interface FactoryCredentials {
   readonly reportReceiver:
     | { readonly url: string; readonly factoryKey: Redacted.Redacted<string> }
     | undefined
+  /**
+   * What Cloudflare apps deploy with (GitHub Actions running Alchemy): the read-only service
+   * account Alchemy reads production values with, the Cloudflare token it deploys with (the account
+   * is `cloudflare.account_id`), and the vaults of the per-project development and production
+   * items. Required for Cloudflare apps; no defaults.
+   */
+  readonly deploy:
+    | {
+        readonly opServiceAccountToken: Redacted.Redacted<string>
+        readonly cloudflareApiToken: Redacted.Redacted<string>
+        readonly devVault: string
+        readonly prodVault: string
+      }
+    | undefined
 }
 
 interface SectionSpec {
@@ -148,7 +164,11 @@ export const credentialSections: ReadonlyArray<SectionSpec> = [
   { section: 'cloudflare', required: ['api_token', 'account_id'] },
   { section: 'upstash', required: ['email', 'api_key'] },
   { section: 'resend', required: ['api_key'] },
-  { section: 'report_receiver', required: ['url', 'factory_key'] }
+  { section: 'report_receiver', required: ['url', 'factory_key'] },
+  {
+    section: 'deploy',
+    required: ['op_service_account_token', 'cloudflare_api_token', 'dev_vault', 'prod_vault']
+  }
 ]
 
 /** Which sections are complete, partial, or absent: reported by `provision config verify`. */
@@ -212,6 +232,29 @@ export const decodeCredentials = (fields: ItemFields) =>
     const sendingDomain = text('resend.sending_domain')
     const receiverUrl = text('report_receiver.url')
     const receiverKey = field('report_receiver.factory_key')
+    const deployOpToken = text('deploy.op_service_account_token')
+    const deployCloudflareToken = field('deploy.cloudflare_api_token')
+    const devVault = text('deploy.dev_vault')
+    const prodVault = text('deploy.prod_vault')
+    const deployToken =
+      deployOpToken === undefined ? undefined : readServiceAccountToken(deployOpToken)
+
+    if (deployToken !== undefined && Option.isNone(deployToken)) {
+      return yield* new CredentialsError({
+        message: 'deploy.op_service_account_token must be a 1Password service-account token (ops_…)'
+      })
+    }
+
+    for (const [label, vault] of [
+      ['deploy.dev_vault', devVault],
+      ['deploy.prod_vault', prodVault]
+    ] as const) {
+      if (vault !== undefined && (vault.includes('/') || !validReferencePart(vault))) {
+        return yield* new CredentialsError({
+          message: `${label} must be a 1Password vault name or ID`
+        })
+      }
+    }
 
     return {
       githubOwner,
@@ -224,6 +267,15 @@ export const decodeCredentials = (fields: ItemFields) =>
       upstash: upstashEmail && upstashKey ? { email: upstashEmail, apiKey: upstashKey } : undefined,
       resend: resendKey ? { apiKey: resendKey, sendingDomain } : undefined,
       reportReceiver:
-        receiverUrl && receiverKey ? { url: receiverUrl, factoryKey: receiverKey } : undefined
+        receiverUrl && receiverKey ? { url: receiverUrl, factoryKey: receiverKey } : undefined,
+      deploy:
+        deployToken !== undefined && deployCloudflareToken && devVault && prodVault
+          ? {
+              opServiceAccountToken: deployToken.value,
+              cloudflareApiToken: deployCloudflareToken,
+              devVault,
+              prodVault
+            }
+          : undefined
     } satisfies FactoryCredentials
   })

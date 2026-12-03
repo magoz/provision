@@ -62,6 +62,41 @@ describe('decodeCredentials', () => {
       expect(slug.message).toContain('team_*')
     })
   )
+
+  it.effect('reads the deploy section only when all four fields are filled, with no defaults', () =>
+    Effect.gen(function* () {
+      const deploy = {
+        'deploy.op_service_account_token': `ops_${'d'.repeat(40)}`,
+        'deploy.cloudflare_api_token': 'cf-deploy',
+        'deploy.dev_vault': 'acme-dev',
+        'deploy.prod_vault': 'acme-prod'
+      }
+      const credentials = yield* decodeCredentials(fields({ ...base, ...deploy }))
+
+      expect(credentials.deploy?.devVault).toBe('acme-dev')
+      expect(credentials.deploy?.prodVault).toBe('acme-prod')
+      expect(Redacted.value(credentials.deploy?.cloudflareApiToken ?? Redacted.make(''))).toBe(
+        'cf-deploy'
+      )
+      expect((yield* decodeCredentials(fields(base))).deploy).toBeUndefined()
+
+      const { 'deploy.prod_vault': _prodVault, ...withoutProdVault } = deploy
+      const partial = yield* decodeCredentials(fields({ ...base, ...withoutProdVault })).pipe(
+        Effect.flip
+      )
+      expect(partial.message).toContain('deploy (missing prod_vault)')
+
+      const token = yield* decodeCredentials(
+        fields({ ...base, ...deploy, 'deploy.op_service_account_token': 'not-a-token' })
+      ).pipe(Effect.flip)
+      expect(token.message).toContain('deploy.op_service_account_token')
+
+      const vault = yield* decodeCredentials(
+        fields({ ...base, ...deploy, 'deploy.dev_vault': 'acme/dev' })
+      ).pipe(Effect.flip)
+      expect(vault.message).toContain('deploy.dev_vault')
+    })
+  )
 })
 
 const sessionToken = 'operator-session-token'
@@ -241,6 +276,14 @@ describe('provision config add', () => {
         'provision'
       ])
       expect(onePassword.state.creates[0]).toContain('neon.api_key[password]=')
+      for (const assignment of [
+        'deploy.op_service_account_token[password]=',
+        'deploy.cloudflare_api_token[password]=',
+        'deploy.dev_vault[text]=',
+        'deploy.prod_vault[text]='
+      ]) {
+        expect(onePassword.state.creates[0]).toContain(assignment)
+      }
 
       const signin = invocations.find(invocation => invocation.args[0] === 'signin')
       expect(signin?.interactive).toBe(true)
