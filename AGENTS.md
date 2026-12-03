@@ -1,8 +1,9 @@
 # provision
 
 One CLI (`provision`) with four modes: `factory` (create provider projects and scoped keys, write
-them to Vercel), `env` (make a checkout runnable; detects Vercel, Cloudflare, or neither), `retire`
-(the reverse of `env` before a worktree is deleted), and `db` (disposable Neon databases).
+them to Vercel, or for Cloudflare apps to 1Password items plus the GitHub deploy setup), `env`
+(make a checkout runnable; detects Vercel, Cloudflare, or neither), `retire` (the reverse of `env`
+before a worktree is deleted), and `db` (disposable Neon databases).
 Operator-specific plans live in the untracked `plans/` directory (never committed: this repository
 is public); read them when present before changing behavior.
 
@@ -13,7 +14,9 @@ src/cli.ts          entry point; the only place Effects are run (NodeRuntime.run
 src/contract.ts     public machine-readable contract (`provision contract`)
 src/shared/         modules used by more than one mode (repo config, checkout lock, dev token,
                     1Password items, .env merge, …)
-src/factory/        factory mode (admin credentials live only here)
+src/factory/        factory mode (admin credentials live only here; platform.ts: Vercel vs
+                    Cloudflare steps; destination.ts: where a step's values go, a Vercel group or
+                    a 1Password item written by delivery-items.ts)
 src/env/            env mode (platform.ts: Vercel / Cloudflare / none detection)
 src/retire/         retire mode (teardown, dev.checkout-labelled Docker resources, leases, saved
                     release profiles)
@@ -33,9 +36,10 @@ skills/provision/   agent skill shipped with the package (`npx skills add magoz/
 - Export Effects from modules; run them only in `src/cli.ts`.
 - `env`, `retire`, `db`, and `shared` never import `factory` (enforced by
   `credential-boundary.test.ts`).
-- External tools (`git`, `vercel`, `docker`, `systemd-creds`, the user's shell) run only through
-  `ProcessRunner` (`src/shared/process.ts`), so tests script them; `ProcessError.failure` says
-  whether a tool is not installed, could not run, or exited non-zero. Host facts that decide
+- External tools (`git`, `vercel`, `op`, `gh`, `docker`, `systemd-creds`, the user's shell) run
+  only through `ProcessRunner` (`src/shared/process.ts`), so tests script them
+  (`src/testing/fake-factory.ts` fakes `vercel api`, `op` items, and `gh`); `ProcessError.failure`
+  says whether a tool is not installed, could not run, or exited non-zero. Host facts that decide
   credentials, storage locations, or lock ownership go through services (`DevHost` for the
   development-token auth, `DbEnvironment` for `provision db`, `LockHost` for the checkout lock),
   so those tests are host-independent. Not yet routed, and read from `process` directly: `$SHELL`

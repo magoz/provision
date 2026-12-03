@@ -4,7 +4,9 @@ One CLI to take a web project from an empty GitHub repository to a running local
 
 - **`provision factory`** creates the project's provider resources (Vercel, Vercel AI Gateway,
   Neon, Cloudflare R2, Upstash, Resend) with admin keys kept in 1Password, mints keys scoped to the
-  project, and writes them to the project's Vercel environment variables.
+  project, and writes them to the project's Vercel environment variables. For Cloudflare apps
+  (deployed with Alchemy from GitHub Actions) it writes them to the project's 1Password items
+  instead, and sets up the GitHub side of the deploy.
 - **`provision env`** makes a checkout runnable: installs dependencies, links Vercel, pulls env
   files, creates disposable databases, and runs the repository's setup commands. Apps not on
   Vercel (Cloudflare apps with Alchemy or Wrangler, tools) get dependencies, development values
@@ -36,8 +38,10 @@ anything that touches admin keys needs a passphrase typed by a human in a termin
 
 Requires Node 24+. Vercel apps and factories need the [Vercel CLI](https://vercel.com/docs/cli)
 (logged in); factories also need the [1Password CLI](https://developer.1password.com/docs/cli/)
-(`op`) and `systemd-creds` (Linux). Development values (`provision.env`) use the bundled 1Password
-SDK and a read-only service-account token (or the macOS desktop app).
+(`op`) and `systemd-creds` (Linux), and factories with Cloudflare apps the
+[GitHub CLI](https://cli.github.com/) (`gh`, logged in with admin access to the repositories).
+Development values (`provision.env`) use the bundled 1Password SDK and a read-only
+service-account token (or the macOS desktop app).
 
 ```bash
 npm install -g @magoz/provision
@@ -88,16 +92,19 @@ Repositories declare their needs in the root `package.json`. Everything is optio
     "setup": ["pnpm db:migrate"], // run by `provision env` after provisioning
     "teardown": ["pnpm env:local down"], // run by `provision retire` before it cleans up
     "factory": {
-      "steps": ["vercel", "neon", "ai-gateway", "r2", "resend", "secrets"], // default: all steps
-      "neon": { "sandboxParent": "empty-baseline" } // or "existing-branch"
+      "steps": ["vercel", "neon", "ai-gateway", "r2", "resend", "secrets"], // default: the platform's steps
+      "neon": { "sandboxParent": "empty-baseline" }, // or "existing-branch" (Vercel apps)
+      "github": { "requiredChecks": ["static", "test"] } // Cloudflare apps: checks main requires
     }
   }
 }
 ```
 
 Unknown keys are rejected, and so are the former `worktree.setup` and `provisionEnv` keys (the error
-names their replacement). `setup` and `teardown` commands run from the checkout root through
-`$SHELL -lc`; keep them idempotent (migrations, not seeds), since `provision env` reruns setup on
+names their replacement). `factory.github.requiredChecks` (unique, non-empty names: the CI job
+names) are the status checks the `github` step's ruleset requires on `main`; see
+[Cloudflare apps](#cloudflare-apps). `setup` and `teardown` commands run from the checkout root
+through `$SHELL -lc`; keep them idempotent (migrations, not seeds), since `provision env` reruns setup on
 every run and `provision retire` reruns teardown when it resumes. `env` names the 1Password item
 (`op://<vault>/<item>`, names or IDs) whose fields `provision env` writes into `.env.local`; see
 [Development values from 1Password](#development-values-from-1password). A common
@@ -166,15 +173,16 @@ factory       acme
 Fields are `section.label` in the item. A section counts only when all of its required fields are
 filled; `github` and `vercel` are required, the others enable the steps that use them.
 
-| Section           | Fields                               | Used by                   |
-| ----------------- | ------------------------------------ | ------------------------- |
-| `github`          | `owner`                              | factory selection, checks |
-| `vercel`          | `team_id` (`team_…`)                 | every step                |
-| `neon`            | `api_key`, `org_id`                  | `neon`                    |
-| `cloudflare`      | `api_token`, `account_id`            | `r2`                      |
-| `upstash`         | `email`, `api_key`                   | `upstash`                 |
-| `resend`          | `api_key`; optional `sending_domain` | `resend`, `secrets`       |
-| `report_receiver` | `url`, `factory_key`                 | `reports`                 |
+| Section           | Fields                                                                        | Used by                                  |
+| ----------------- | ----------------------------------------------------------------------------- | ---------------------------------------- |
+| `github`          | `owner`                                                                       | factory selection, checks                |
+| `vercel`          | `team_id` (`team_…`)                                                          | every step                               |
+| `neon`            | `api_key`, `org_id`                                                           | `neon`                                   |
+| `cloudflare`      | `api_token`, `account_id`                                                     | `r2`; `github` (`account_id`)            |
+| `upstash`         | `email`, `api_key`                                                            | `upstash`                                |
+| `resend`          | `api_key`; optional `sending_domain`                                          | `resend`, `secrets`                      |
+| `report_receiver` | `url`, `factory_key`                                                          | `reports`                                |
+| `deploy`          | `op_service_account_token`, `cloudflare_api_token`, `dev_vault`, `prod_vault` | every step of a Cloudflare app, `github` |
 
 Where to get each value:
 
@@ -203,6 +211,14 @@ Where to get each value:
   `sending_domain` is optional: when set, `AUTH_EMAIL_FROM` defaults to `noreply@<sending_domain>`.
 - **`report_receiver.url`, `report_receiver.factory_key`**: an optional service that issues
   report tokens per project. Leave empty if you have none; the `reports` step is then skipped.
+- **`deploy.*`** (Cloudflare apps; all four or none, no defaults): `dev_vault` and `prod_vault`
+  are the vaults of the per-project development and production items (for example `acme-dev` and
+  `acme-prod`, the same for every project). `op_service_account_token` is a read-only service
+  account (`read_items` on `prod_vault` only) that Alchemy reads production values with in GitHub
+  Actions; `cloudflare_api_token` is the Cloudflare token Alchemy deploys with, on the account
+  `cloudflare.account_id`. The `github` step copies both into every Cloudflare app's GitHub
+  `production` environment. They are deploy credentials, not the factory's own: the factory never
+  uses them itself.
 
 ### Passphrase and 1Password authentication
 
@@ -220,6 +236,19 @@ never read from arguments, the environment, or stdin, and these commands refuse 
 terminal. An agent can prepare a command, but only you can run it. One approval covers the whole
 run, and each run unseals only the selected factory's token.
 
+**Cloudflare apps** get their values written into items in `deploy.dev_vault` and
+`deploy.prod_vault` with the same credential, so it must also read and write items there.
+`config add` creates a read-only account; for a factory with Cloudflare apps, create its service
+account by hand instead and store it with `provision config op-token set --factory <name>`:
+
+```bash
+op service-account create provision-acme --vault provision-acme:read_items \
+  --vault acme-dev:read_items,write_items --vault acme-prod:read_items,write_items
+```
+
+A credential that cannot write fails the step with `cannot create|write 1Password item …`, naming
+the vault and this command.
+
 Service accounts cannot read Private vaults or the account's default Shared vault, and their
 permissions are fixed at creation. Tokens created without `--expires-in` never expire. To rotate,
 create a new service account, store it with `provision config op-token set --factory <name>`
@@ -229,17 +258,23 @@ Revoke immediately if the host may be compromised.
 ## `provision factory`
 
 ```bash
-provision factory [--checkout <repo>] --domain <production-host>
+provision factory [--checkout <repo>] [--domain <production-host>]
                   [--sender-name <name>] [--email-from <address>]
                   [--factory <name>]
-                  [--only vercel,neon,ai-gateway,r2,upstash,resend,reports,secrets,domain]
+                  [--only vercel,neon,ai-gateway,r2,upstash,resend,reports,secrets,domain,github]
                   [--on-existing ask|reuse|overwrite|abort] [--neon-parent-branch <id>]
                   [--secret NAME[=base64-<bytes>|hex-<bytes>|vapid]]... [--dry-run]
 ```
 
-Creates what the repository declares (`provision.factory.steps`, narrowed by `--only`) for the
-checkout's GitHub repository `<owner>/<repo>`. Resources are named `<repo>` (Vercel project),
-`<repo>-dev` (pre-production), and `<repo>-prod` (production).
+Creates what the repository declares (`provision.factory.steps`, else its platform's steps,
+narrowed by `--only`) for the checkout's GitHub repository `<owner>/<repo>`. Resources are named
+`<repo>` (Vercel project), `<repo>-dev` (pre-production), and `<repo>-prod` (production).
+
+The platform is detected as for [`provision env`](#provision-env). A **Cloudflare app** runs
+`neon`, `upstash`, `resend`, `reports`, `secrets`, and `github`, and writes 1Password items instead
+of Vercel (see [Cloudflare apps](#cloudflare-apps)); everything else, including a repository with no
+evidence yet, is a **Vercel app** and runs every step but `github`. `--domain` is required only for
+`r2` and `domain`.
 
 | Step         | Creates                                                                                                                                                                                 | Vercel env vars                                                                                   |
 | ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
@@ -252,6 +287,7 @@ checkout's GitHub repository `<owner>/<repo>`. Resources are named `<repo>` (Ver
 | `reports`    | report tokens from the factory's receiver                                                                                                                                               | `REPORT_RECEIVER_URL`, `REPORT_RECEIVER_TOKEN`                                                    |
 | `secrets`    | the secrets named with `--secret` (generated, never shown)                                                                                                                              | those, plus `AUTH_EMAIL_FROM` when a sender is known                                              |
 | `domain`     | attaches `--domain` to the project                                                                                                                                                      | —                                                                                                 |
+| `github`     | Cloudflare apps only: see [Cloudflare apps](#cloudflare-apps)                                                                                                                           | —                                                                                                 |
 
 - **Regions.** Functions, sandboxes, and databases run in Frankfurt: the Vercel project's functions
   run only in `fra1` and its sandboxes start there (Vercel's default for both is `iad1`), and Neon
@@ -271,8 +307,8 @@ checkout's GitHub repository `<owner>/<repo>`. Resources are named `<repo>` (Ver
   team would collide with this one's development key. Repositories that declare no
   `provision.factory.steps` get this step too; apps that do not use AI Gateway should list their
   steps.
-- **`--domain`** is the production host. The `r2` step allows browser uploads to the production
-  bucket only from `https://<domain>`; the development bucket accepts any origin.
+- **`--domain`** is the production host (Vercel apps). The `r2` step allows browser uploads to the
+  production bucket only from `https://<domain>`; the development bucket accepts any origin.
 - **`--email-from`** sets `AUTH_EMAIL_FROM` (`"<sender-name> <address>"`), defaulting to
   `noreply@<resend.sending_domain>`. The address's domain must be verified in the factory's Resend
   account. Without either, `AUTH_EMAIL_FROM` is not written.
@@ -288,6 +324,74 @@ checkout's GitHub repository `<owner>/<repo>`. Resources are named `<repo>` (Ver
 - **R2 uploads** allow the headers a signed upload binds: `content-type` and `if-none-match`.
 - **Order.** `vercel` runs first; the other steps then run concurrently. Each step prints one block
   when it finishes, and a failing step lets the others finish before the run fails.
+
+### Cloudflare apps
+
+Alchemy deploys a Cloudflare app from GitHub Actions on every push to `main`, and owns everything on
+Cloudflare (Workers, Durable Objects, Hyperdrive, R2, domains): the factory creates no Cloudflare
+resource and no Vercel project, so `vercel`, `ai-gateway`, `r2`, and `domain` fail, requested with
+`--only` or declared in `provision.factory.steps`. Values go to two 1Password Server items, one
+field per variable (the field title is the name; concealed for secrets, text for plain values):
+
+- **`<deploy.dev_vault>/<repo>-dev`**: what [`provision env`](#development-values-from-1password)
+  writes into `.env.local`. The repository's `provision.env` must be `op://<dev_vault>/<repo>-dev`;
+  otherwise the run ends with a `manual:` line saying so;
+- **`<deploy.prod_vault>/<repo>-prod`**: what Alchemy reads at deploy, with the read-only
+  `deploy.op_service_account_token`.
+
+A missing item is created; fields are added or updated, never deleted, and fields the run does not
+own (and their sections) stay as they are. Each existing field follows `--on-existing` like a
+Vercel variable (`reuse` keeps it, `overwrite` replaces it, `ask` prompts, `abort` fails); a value
+set by hand while the provider has no key of that name counts as existing too. Writes use the
+factory's own 1Password credential, which needs write access to both vaults (see
+[Passphrase and 1Password authentication](#passphrase-and-1password-authentication)); values travel
+through `op`'s stdin, never its arguments.
+
+| Step      | Creates                                                                                    | Development item (`<repo>-dev`)                  | Production item (`<repo>-prod`)                                         |
+| --------- | ------------------------------------------------------------------------------------------ | ------------------------------------------------ | ----------------------------------------------------------------------- |
+| `neon`    | `<repo>-dev` (protected `baseline`), `<repo>-prod` (protected `production`, 7-day history) | `BASELINE_DATABASE_URL`: `baseline`'s direct URL | `DATABASE_URL`: `production`'s direct URL (Hyperdrive pools; no pooler) |
+| `upstash` | `<repo>-dev`/`-prod` teams                                                                 | `QSTASH_*`, pasted by you                        | `QSTASH_*`, pasted by you                                               |
+| `resend`  | sending-only key `<repo>-prod` (local development sends no email)                          | —                                                | `RESEND_API_KEY`                                                        |
+| `reports` | report tokens                                                                              | `REPORT_RECEIVER_*`                              | `REPORT_RECEIVER_*`                                                     |
+| `secrets` | the `--secret` values, separate per item                                                   | those                                            | those, plus `AUTH_EMAIL_FROM` (text)                                    |
+| `github`  | see below                                                                                  | —                                                | —                                                                       |
+
+Database URLs are the branch owner role's direct (non-pooler) connection strings; there is no
+sandbox key, `DATABASE_URL_UNPOOLED`, or Neon Vercel integration for Cloudflare apps.
+
+The **`github`** step uses your authenticated `gh` CLI (it needs admin access to the repository)
+and never touches workflow files:
+
+1. the GitHub environment `production`, deployable only from `main` (a custom deployment branch
+   policy). Other branch policies already on it are reported, never removed;
+2. its secrets `OP_SERVICE_ACCOUNT_TOKEN` and `CLOUDFLARE_API_TOKEN` (from the `deploy` section) and
+   `CLOUDFLARE_ACCOUNT_ID` (`cloudflare.account_id`), the same for every app, passed to
+   `gh secret set` through stdin. GitHub never returns a secret's value: an existing secret follows
+   `--on-existing` (`reuse` keeps it, `overwrite` sets it again);
+3. a repository ruleset `main` on the default branch: pull requests required (no approvals), the
+   status checks in `provision.factory.github.requiredChecks` required and up to date, no force
+   pushes or deletion, no bypass. A ruleset that protects at least that much (more approvals or
+   checks included) is reused; one that protects less is replaced only on `overwrite`. Without
+   `requiredChecks` it requires pull requests only and prints a `manual:` line. Where GitHub
+   refuses rulesets (for example a private repository on a plan without them, HTTP 403), it
+   prints a `manual:` line with what to set by hand instead of failing.
+
+```bash
+provision factory --checkout ~/src/acme-edge --sender-name Acme --email-from noreply@acme.com \
+  --secret BETTER_AUTH_SECRET --dry-run
+```
+
+```text
+provision factory: acme/acme-edge with factory acme (dry run: nothing is changed)
+  platform: cloudflare (alchemy.run.ts); values go to 1Password item acme-dev/acme-edge-dev and 1Password item acme-prod/acme-edge-prod
+  steps: neon, upstash, resend, reports, secrets, github
+
+[neon]
+  exists: Neon project acme-edge-dev (on-existing=ask)
+  exists: BASELINE_DATABASE_URL (1Password item acme-dev/acme-edge-dev) (on-existing=ask)
+  exists: Neon project acme-edge-prod (on-existing=ask)
+  would write DATABASE_URL to 1Password item acme-prod/acme-edge-prod
+```
 
 ### First run on a project
 
@@ -309,8 +413,9 @@ provision factory --checkout ~/src/acme-app --domain app.acme.com \
 
 Reading the output: `would …` is a dry-run plan; `exists:` and `reusing …` mean nothing changed;
 `skipped:` means the factory lacks that provider; `manual:` is a follow-up you do by hand. A final
-`next:` appears only when the run wrote Development or `test` variables: `provision env --database`
-after a new sandbox profile, otherwise an env-file refresh (`--skip-install --skip-setup`).
+`next:` appears only when the run wrote Development or `test` variables (a Cloudflare app's
+development item): `provision env --database` after a new sandbox profile, otherwise an env-file
+refresh (`--skip-install --skip-setup`).
 
 ```text
 [neon]
@@ -353,7 +458,8 @@ provision factory --checkout ~/src/acme-app --domain app.acme.com --only reports
   (`QSTASH_URL`, `QSTASH_TOKEN`, `QSTASH_CURRENT_SIGNING_KEY`, `QSTASH_NEXT_SIGNING_KEY`) from the
   [Upstash console](https://console.upstash.com/qstash): switch to the team, choose the EU region,
   and copy the block from Quickstart. Input is hidden; each recognized line is confirmed by name. It writes them to Vercel like every other key: `<repo>-dev` to
-  Development, Preview, and `test`; `<repo>-prod` to Production, Sensitive. Press Enter on an
+  Development, Preview, and `test`; `<repo>-prod` to Production, Sensitive (a Cloudflare app: to
+  its development and production items). Press Enter on an
   empty line to skip; without a terminal, or when skipped, it prints a `manual:` line instead.
   Runs ask only while Vercel is missing them:
 
@@ -366,7 +472,7 @@ provision factory --checkout ~/src/acme-app --domain app.acme.com --only reports
     1. Open https://console.upstash.com/qstash and switch to team acme-app-dev
        (team menu, top left), EU region (eu-central-1).
     2. In Quickstart, copy the .env block (all 4 lines) and paste it here, then Enter.
-    Press Enter on an empty line to skip and copy them into Vercel later.
+    Press Enter on an empty line to skip and copy them by hand later.
   QStash .env:
     ✓ QSTASH_URL
     ✓ QSTASH_TOKEN
@@ -472,7 +578,8 @@ link, which writes `.vercel/project.json`, takes the lock and checks again insid
 and prints the result (`platform:` in its summary):
 
 1. `package.json` `provision.platform` (`"vercel"` or `"cloudflare"`), when declared;
-2. **`vercel`** when `package.json` declares `provision.appDir` or `provision.factory`, `--app-dir`
+2. **`vercel`** when `package.json` declares `provision.appDir` or `provision.factory` (unless it
+   declares `factory.github` or the `github` step, which are for Cloudflare apps), `--app-dir`
    or `--vercel-project` is given, the app directory has a committed `vercel.json`, or a Vercel
    link (the app's `.vercel/project.json` or a root `.vercel/repo.json`) exists in this checkout,
    `--source`, or any worktree of the repository;
@@ -693,7 +800,9 @@ item:
    (`op read "op://<vault>/<item>/credential" | provision config dev-token set`); never pass it as
    an argument. `provision config dev-token status` shows what `env` will use.
 4. For each new project: add its item to the vault and `"env": "op://acme-dev/<item>"` to its
-   `package.json`. No new service account.
+   `package.json`. No new service account. For a Cloudflare app, `provision factory` creates and
+   fills the item `<repo>-dev` in the factory's `deploy.dev_vault` (see
+   [Cloudflare apps](#cloudflare-apps)).
 
 ```bash
 provision config dev-token set       # stdin or hidden prompt; a human runs it
@@ -905,22 +1014,26 @@ detects (older versions lack the field and only know Vercel apps), and `retireRe
 
 ## Troubleshooting
 
-| Message                                                             | Fix                                                                                                         |
-| ------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| `vercel.team_id must be an immutable team_* identifier`             | use the team ID (`team_…`), not the slug or URL                                                             |
-| `partial: also fill <field>` in `config add`                        | fill the missing fields, or clear the whole section if the factory does not use it                          |
-| `Resend domain … must be verified in the factory's Resend account`  | verify the domain in Resend, or pass `--email-from` with an already verified domain                         |
-| `factory … serves GitHub owner …, not …`                            | the checkout's `origin` belongs to another owner; pass `--factory` or fix the remote                        |
-| `Vercel project … does not exist; run the vercel step first`        | run without `--only`, or include `vercel`                                                                   |
-| `… already exists and prompting is unavailable; pass --on-existing` | run in a terminal, or choose `--on-existing reuse`                                                          |
-| `systemd-creds is unavailable`                                      | use `op signin` or `OP_SERVICE_ACCOUNT_TOKEN` instead of a stored token                                     |
-| `env` exits 3                                                       | pass `--source <linked checkout>` or `--vercel-project <name>`                                              |
-| `….vercel/project.json is not git-ignored`                          | add `.vercel` to the app's `.gitignore`, then rerun                                                         |
-| `retire`: `checkout path is not canonical`                          | pass the printed canonical path (`realpath <path>`), without a trailing slash                               |
-| `retire`: `refusing the primary checkout`                           | only linked worktrees are retired; clean up a primary checkout by hand                                      |
-| `warning: development values from op://… not pulled`                | a human runs `provision config dev-token set`; `provision config dev-token status` shows the auth in use    |
-| `provision.env (op://…) is for apps not deployed on Vercel`         | remove `provision.env`, or declare `"platform": "cloudflare"` for an app not on Vercel                      |
-| exit 4 `approval_required` in your own terminal                     | the shell inherited an agent's variables (for example started from an agent session); open a fresh terminal |
+| Message                                                             | Fix                                                                                                               |
+| ------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `vercel.team_id must be an immutable team_* identifier`             | use the team ID (`team_…`), not the slug or URL                                                                   |
+| `partial: also fill <field>` in `config add`                        | fill the missing fields, or clear the whole section if the factory does not use it                                |
+| `Resend domain … must be verified in the factory's Resend account`  | verify the domain in Resend, or pass `--email-from` with an already verified domain                               |
+| `factory … serves GitHub owner …, not …`                            | the checkout's `origin` belongs to another owner; pass `--factory` or fix the remote                              |
+| `Vercel project … does not exist; run the vercel step first`        | run without `--only`, or include `vercel`                                                                         |
+| `… already exists and prompting is unavailable; pass --on-existing` | run in a terminal, or choose `--on-existing reuse`                                                                |
+| `systemd-creds is unavailable`                                      | use `op signin` or `OP_SERVICE_ACCOUNT_TOKEN` instead of a stored token                                           |
+| `env` exits 3                                                       | pass `--source <linked checkout>` or `--vercel-project <name>`                                                    |
+| `….vercel/project.json is not git-ignored`                          | add `.vercel` to the app's `.gitignore`, then rerun                                                               |
+| `retire`: `checkout path is not canonical`                          | pass the printed canonical path (`realpath <path>`), without a trailing slash                                     |
+| `retire`: `refusing the primary checkout`                           | only linked worktrees are retired; clean up a primary checkout by hand                                            |
+| `warning: development values from op://… not pulled`                | a human runs `provision config dev-token set`; `provision config dev-token status` shows the auth in use          |
+| `provision.env (op://…) is for apps not deployed on Vercel`         | remove `provision.env`, or declare `"platform": "cloudflare"` for an app not on Vercel                            |
+| `--only r2: not for Cloudflare apps`                                | Alchemy owns a Cloudflare app's Cloudflare resources; leave the step out                                          |
+| `--only github: for Cloudflare apps only`                           | the checkout was detected as a Vercel app; declare `"platform": "cloudflare"` if it is not                        |
+| `Cloudflare apps need the deploy section …`                         | fill the factory item's `deploy` fields, then `provision config verify <name>`                                    |
+| `cannot create 1Password item …` / `cannot write 1Password item …`  | give the factory's service account read and write on that vault (see Cloudflare apps), then `config op-token set` |
+| exit 4 `approval_required` in your own terminal                     | the shell inherited an agent's variables (for example started from an agent session); open a fresh terminal       |
 
 ## Development
 
