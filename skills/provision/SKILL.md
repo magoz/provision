@@ -79,7 +79,7 @@ env files keep whatever database Vercel provides; prefer `--database` for anythi
 - Never print `.env*` files or connection strings; they hold secrets. Check for a key with
   `grep -c '^KEY=' .env.local` instead of reading values.
 
-## Before deleting a worktree
+## Before deleting or moving a worktree
 
 ```bash
 provision retire --repo "$(realpath <worktree>)" --non-interactive --json
@@ -99,6 +99,8 @@ it, since labelled containers may remain.
 - **Broken teardown** (`teardown-failed` and the human agrees the repository's teardown is at
   fault): rerun with `--skip-teardown`; labelled containers, volumes, and leases are still
   removed.
+- **Moving a worktree**: labels and leases are keyed by its path. Run `provision retire` before
+  `git worktree move`, then `provision env` at the new path.
 - For a Cloudflare app, label every container and named volume the repository's setup creates
   with `dev.checkout=<absolute canonical checkout path>`, or declare `provision.teardown`, so
   `retire` cleans it up.

@@ -525,6 +525,10 @@ validated first, and the first failed step stops the run. Every step is idempote
 after a failure resumes, and retiring a clean checkout succeeds with nothing to do. It never
 deletes the checkout or its branch; callers do that after it succeeds.
 
+**Moving a worktree.** Docker labels and lease records are keyed by the checkout's path, so run
+`provision retire` before `git worktree move`, then `provision env` at the new path; otherwise the
+old path's containers, volumes, and leases are orphaned (leases still expire with their TTL).
+
 `--non-interactive` (implied under a coding agent) closes teardown's stdin. With `--json`, stdout
 holds only the result object (progress and teardown output go to stderr), on success and on
 failure:
