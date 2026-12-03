@@ -33,6 +33,38 @@ export const resolveCheckout = (requested: string) =>
   })
 
 /**
+ * The per-checkout lock directory (inside the checkout's Git directory) that `provision env` and
+ * `provision retire` hold, so they never run on the same checkout at once.
+ */
+export const checkoutLockPath = (repo: string) =>
+  Effect.gen(function* () {
+    const path = yield* Path.Path
+    const lockPath = yield* gitOutput(repo, ['rev-parse', '--git-path', 'provision-env.lock'])
+
+    if (Option.isNone(lockPath)) return yield* fail('cannot resolve the checkout lock path')
+
+    return path.resolve(repo, lockPath.value)
+  })
+
+/** Creates the checkout lock directory; fails when another process holds it. */
+export const acquireCheckoutLock = (repo: string, lockDirectory: string) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem
+
+    yield* fs
+      .makeDirectory(lockDirectory)
+      .pipe(
+        Effect.mapError(() =>
+          fail(
+            `another provision env or retire process is already using ${repo}; if none is running, remove stale lock ${lockDirectory}`
+          )
+        )
+      )
+
+    return lockDirectory
+  })
+
+/**
  * Resolves the selected application directory without changing checkout or lease identity. The
  * app must exist, contain `package.json` (unless it is the root), and be reached without symlinks.
  */

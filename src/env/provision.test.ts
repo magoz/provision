@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from '@effect/vitest'
 import { Effect, Layer, Option } from 'effect'
 import { Command } from 'effect/cli'
 import { readLease } from '../db/lease.ts'
+import { captureOutput } from '../testing/console.ts'
 import { fakeNeon, type FakeNeonOptions } from '../testing/fake-neon.ts'
 import { scriptedProcessLayer, type Invocation } from '../testing/scripted-process.ts'
 import { dbEnvironmentLayer, temporaryDirectory } from '../testing/temporary.ts'
@@ -282,6 +283,109 @@ describe('provision env', () => {
       expect(yield* env.read('.env.test')).toBeUndefined()
       expect(Option.isNone(yield* env.lease('default'))).toBe(true)
       expect([...env.neon.branches.keys()]).toEqual(['parent'])
+    })
+  )
+
+  it.live(
+    'installs and runs setup for a Cloudflare app, ignoring --database without warnings',
+    () =>
+      Effect.gen(function* () {
+        const env = yield* fixture({
+          packageJson: {
+            dependencies: { alchemy: '2.0.0' },
+            provision: { setup: ['pnpm env:local'] }
+          },
+          files: { 'alchemy.run.ts': 'export {}\n' },
+          linkPrimary: false,
+          gitignore: 'node_modules\n'
+        })
+
+        const output = yield* captureOutput(
+          env.run('--repo', env.worktree, '--database', '--non-interactive')
+        )
+
+        expect(process.exitCode).toBeUndefined()
+        expect(env.invocations.some(invocation => invocation.command === 'vercel')).toBe(false)
+        expect(env.invocations.find(invocation => invocation.command === 'pnpm')?.args).toEqual([
+          'install',
+          '--frozen-lockfile'
+        ])
+        expect(setupCommands(env.invocations)).toEqual(['pnpm env:local'])
+        expect(yield* env.read('.env.local')).toBeUndefined()
+        expect(yield* env.read('.env.test')).toBeUndefined()
+        expect(Option.isNone(yield* env.lease('default'))).toBe(true)
+        expect([...env.neon.branches.keys()]).toEqual(['parent'])
+        expect(output.stderr).toEqual([])
+        expect(output.stdout).toContainEqual(expect.stringContaining('--database ignored'))
+        expect(output.stdout).toContainEqual(
+          expect.stringContaining('platform:   cloudflare (alchemy.run.ts)')
+        )
+      })
+  )
+
+  it.live('passes the link check for a Cloudflare app', () =>
+    Effect.gen(function* () {
+      const env = yield* fixture({
+        files: { 'wrangler.jsonc': '{}' },
+        linkPrimary: false,
+        gitignore: 'node_modules\n'
+      })
+
+      const output = yield* captureOutput(
+        env.run('--repo', env.worktree, '--check-vercel-link', '--non-interactive')
+      )
+
+      expect(process.exitCode).toBeUndefined()
+      expect(env.invocations).toEqual([])
+      expect(output.stdout).toEqual([
+        'provision env: Cloudflare app (wrangler.jsonc); nothing to link'
+      ])
+    })
+  )
+
+  it.live('fails a Cloudflare app without a lockfile', () =>
+    Effect.gen(function* () {
+      const env = yield* fixture({
+        files: { 'alchemy.run.ts': '' },
+        linkPrimary: false,
+        lockfile: false
+      })
+
+      yield* env.run('--repo', env.worktree, '--non-interactive')
+
+      expect(process.exitCode).toBe(2)
+    })
+  )
+
+  it.live('keeps a Vercel-linked app with an Alchemy stack on Vercel', () =>
+    Effect.gen(function* () {
+      const env = yield* fixture({
+        packageJson: { devDependencies: { alchemy: '2.0.0' } },
+        files: { 'alchemy.run.ts': '' }
+      })
+
+      const output = yield* captureOutput(
+        env.run('--repo', env.worktree, '--check-vercel-link', '--non-interactive')
+      )
+
+      expect(process.exitCode).toBeUndefined()
+      expect(yield* env.read('.vercel/project.json')).toContain('prj_1')
+      expect(output.stdout.at(-1)).toMatch(
+        /^provision env: Vercel app \(Vercel link .*\); link ok$/
+      )
+    })
+  )
+
+  it.live('follows provision.platform "cloudflare" even when a Vercel link exists', () =>
+    Effect.gen(function* () {
+      const env = yield* fixture({ packageJson: { provision: { platform: 'cloudflare' } } })
+
+      yield* env.run('--repo', env.worktree, '--database', '--non-interactive')
+
+      expect(process.exitCode).toBeUndefined()
+      expect(env.invocations.some(invocation => invocation.command === 'vercel')).toBe(false)
+      expect(yield* env.read('.env.local')).toBeUndefined()
+      expect(Option.isNone(yield* env.lease('default'))).toBe(true)
     })
   )
 

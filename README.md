@@ -6,7 +6,8 @@ One CLI to take a web project from an empty GitHub repository to a running local
   Neon, Cloudflare R2, Upstash, Resend) with admin keys kept in 1Password, mints keys scoped to the
   project, and writes them to the project's Vercel environment variables.
 - **`provision env`** makes a checkout runnable: installs dependencies, links Vercel, pulls env
-  files, creates disposable databases, and runs the repository's setup commands.
+  files, creates disposable databases, and runs the repository's setup commands. Cloudflare apps
+  (Alchemy or Wrangler) get dependencies and setup only.
 - **`provision db`** manages those disposable Neon databases.
 
 It is built for a host shared with coding agents: agents can run `env` and `db` on their own, while
@@ -74,6 +75,7 @@ Repositories declare their needs in the root `package.json`. Everything is optio
 {
   "provision": {
     "appDir": "apps/web", // monorepo app directory; default "."
+    "platform": "cloudflare", // "vercel" or "cloudflare"; default: detected (see `provision env`)
     "setup": ["pnpm db:migrate"], // run by `provision env` after provisioning
     "factory": {
       "steps": ["vercel", "neon", "ai-gateway", "r2", "resend", "secrets"], // default: all steps
@@ -436,15 +438,35 @@ setup failure keeps them, since they are valid; fix the cause and rerun to resum
 app, a missing or ambiguous link prints `{"status":"vercel_link_required","directory":…,"reason":…}` on stderr
 and exits 3; rerun with `--source` or `--vercel-project`.
 
-**Checkouts that are not Vercel apps.** The app is a Vercel app when `package.json` declares
-`provision.appDir` or `provision.factory`, `--app-dir` or `--vercel-project` is given, the app
-directory has a committed `vercel.json`, or a Vercel link (the app's `.vercel/project.json` or a
-root `.vercel/repo.json`) exists in this checkout, `--source`, or any worktree of the repository.
-Otherwise (a library or tool) there is nothing to link, pull, or allocate: `env` warns, skips
-steps 4–6 and their path checks, skips the install when there is no lockfile, and still runs
-`provision.setup`; `--check-vercel-link` exits 0. A Vercel app with none of this evidence (no
-`vercel.json`, never linked on this machine) is treated the same way; declare `provision.appDir`
-(`"."` for a single app) to make its link required.
+**Platforms.** `provision env` classifies the selected app from local evidence, in this order,
+and prints the result (`platform:` in its summary):
+
+1. `package.json` `provision.platform` (`"vercel"` or `"cloudflare"`), when declared;
+2. **`vercel`** when `package.json` declares `provision.appDir` or `provision.factory`, `--app-dir`
+   or `--vercel-project` is given, the app directory has a committed `vercel.json`, or a Vercel
+   link (the app's `.vercel/project.json` or a root `.vercel/repo.json`) exists in this checkout,
+   `--source`, or any worktree of the repository;
+3. **`cloudflare`** when the app directory has `alchemy.run.ts` (`.mts`, `.js`) or
+   `wrangler.toml` (`.json`, `.jsonc`), or its `package.json` lists `alchemy` in `dependencies` or
+   `devDependencies`;
+4. **`none`** otherwise (a library or tool).
+
+Vercel evidence wins over Cloudflare evidence, so an app migrating from Vercel to Cloudflare stays
+a Vercel app until its link and declarations go, or until it declares `"platform": "cloudflare"`.
+A Cloudflare monorepo app that declares `provision.appDir` must also declare
+`"platform": "cloudflare"`, since `appDir` alone declares a Vercel app.
+
+**Cloudflare apps.** Deployed stages read their secrets at deploy or dev time (for example
+Alchemy reading 1Password), and the repository's own `provision.setup` creates its local databases
+(for example a Docker PostgreSQL per checkout). So `env` installs dependencies (a lockfile is
+required) and runs `provision.setup`; it never links or pulls Vercel, writes no env files, and
+ignores `--database` with an informational line (exit 0). `--check-vercel-link` exits 0.
+
+**Checkouts that are not apps.** For `none` there is nothing to link, pull, or allocate: `env`
+warns, skips steps 4–6 and their path checks, skips the install when there is no lockfile, and
+still runs `provision.setup`; `--check-vercel-link` exits 0. A Vercel app with none of the Vercel
+evidence (no `vercel.json`, never linked on this machine) is treated the same way; declare
+`provision.appDir` (`"."` for a single app) or `"platform": "vercel"` to make its link required.
 
 **Adding a variable.** Vercel is the source of truth: each run rewrites the env files from it, so
 add new variables to the Vercel project and pull again rather than editing `.env.local`:
@@ -545,12 +567,14 @@ passphrase read from the terminal: an agent that hides its variables still canno
 {
   "contractVersion": 1,
   "provisionVersion": "0.4.1",
-  "commands": ["contract", "config", "factory", "env", "db"]
+  "commands": ["contract", "config", "factory", "env", "db"],
+  "platforms": ["vercel", "cloudflare", "none"]
 }
 ```
 
 `contractVersion` changes only for breaking changes to commands, flags, JSON output, or exit codes.
-Check `commands` for the capabilities you need.
+Check `commands` for the capabilities you need, and `platforms` for the app platforms `provision
+env` detects (older versions lack the field and only know Vercel apps).
 
 | Code | Meaning                                                                                                                                                                                |
 | ---- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

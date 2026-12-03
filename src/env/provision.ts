@@ -11,6 +11,8 @@ import { defaultDatabaseUrlKeys } from '../shared/sandbox-profile.ts'
 import { fail, type EnvConflictPolicy, type EnvError, type EnvOptions } from './domain.ts'
 import { installDependencies } from './install.ts'
 import {
+  acquireCheckoutLock,
+  checkoutLockPath,
   ensureLocalDirectory,
   ensurePrivateMode,
   ensureProvisionPaths,
@@ -18,6 +20,7 @@ import {
   resolveAppDirectory,
   resolveCheckout
 } from './paths.ts'
+import { describePlatform, detectPlatform } from './platform.ts'
 import {
   ensureNoLocalResetConsent,
   keepExistingDatabaseUrls,
@@ -27,14 +30,13 @@ import {
   ensureVercelLink,
   listExplicitVercelKeys,
   pullVercelEnvironment,
-  readVercelIdentity,
-  usesVercel
+  readVercelIdentity
 } from './vercel.ts'
 
 type LeaseSlot = 'default' | 'test'
 
 const notAVercelApp =
-  'not a Vercel app (no provision.appDir/factory, vercel.json, or Vercel link in any checkout)'
+  'not a Vercel or Cloudflare app (no provision.appDir/factory/platform, vercel.json, Vercel link, alchemy.run.ts, alchemy dependency, or wrangler config)'
 
 /** What this invocation created or replaced, so a failed run can restore the previous state. */
 interface RollbackState {
@@ -249,17 +251,28 @@ export const provisionEnvironment = (options: EnvOptions) =>
     const { appDir, directory } = yield* resolveAppDirectory(repo, options.appDir ?? config.appDir)
     const vercelLinkRelative = path.join(appDir, '.vercel', 'project.json')
 
-    const vercel = yield* usesVercel({
+    const detection = yield* detectPlatform({
       checkout: repo,
       appDir,
-      declared: options.appDir !== undefined || config.declaresVercelApp,
+      directory,
+      config,
+      appDirFlag: options.appDir !== undefined,
       source: options.source,
       vercelProject: options.vercelProject
     })
 
+    const vercel = detection.platform === 'vercel'
+    const platform = describePlatform(detection)
+
     // Preflight for callers about to create a worktree: validate or reuse a local link only.
     if (options.checkVercelLink) {
-      if (!vercel) {
+      if (detection.platform === 'cloudflare') {
+        yield* Console.log(`provision env: Cloudflare app (${detection.evidence}); nothing to link`)
+
+        return
+      }
+
+      if (detection.platform === 'none') {
         yield* Console.log(`provision env: ${notAVercelApp}; nothing to link`)
 
         return
@@ -275,15 +288,23 @@ export const provisionEnvironment = (options: EnvOptions) =>
         vercelProject: undefined
       })
       yield* readVercelIdentity(path.join(directory, '.vercel', 'project.json'))
+      yield* Console.log(`provision env: Vercel app (${detection.evidence}); link ok`)
 
       return
     }
 
-    // A checkout that is not a Vercel app has no env files to pull and no database profile.
+    // Only a Vercel app has env files to pull and a database profile. A Cloudflare app reads its
+    // secrets at deploy/dev time and its repository's setup owns local databases.
     const skipVercel = options.skipVercel || !vercel
     const database = options.database && vercel
 
-    if (!vercel && (!options.skipVercel || options.database)) {
+    if (detection.platform === 'cloudflare' && options.database) {
+      yield* Console.log(
+        `provision env: Cloudflare app (${detection.evidence}); --database ignored: provision.setup owns local databases`
+      )
+    }
+
+    if (detection.platform === 'none' && (!options.skipVercel || options.database)) {
       yield* Console.error(
         `provision env: warning: ${notAVercelApp}; skipped Vercel env and databases`
       )
@@ -294,20 +315,8 @@ export const provisionEnvironment = (options: EnvOptions) =>
     const localEnvFile = path.join(directory, '.env.local')
     const testEnvFile = path.join(directory, '.env.test')
     const vercelDirectory = path.join(directory, '.vercel')
-    const lockPath = yield* gitOutput(repo, ['rev-parse', '--git-path', 'provision-env.lock'])
-
-    if (Option.isNone(lockPath)) return yield* fail('cannot resolve the checkout lock path')
-
-    const lockDirectory = path.resolve(repo, lockPath.value)
-
-    const acquireLock = fs.makeDirectory(lockDirectory).pipe(
-      Effect.mapError(() =>
-        fail(
-          `another provision env process is already using ${repo}; if none is running, remove stale lock ${lockDirectory}`
-        )
-      ),
-      Effect.as(lockDirectory)
-    )
+    const lockDirectory = yield* checkoutLockPath(repo)
+    const acquireLock = acquireCheckoutLock(repo, lockDirectory)
 
     const state: RollbackState = {
       createdLocalEnv: false,
@@ -472,7 +481,7 @@ export const provisionEnvironment = (options: EnvOptions) =>
 
       const installed = options.skipInstall
         ? false
-        : yield* installDependencies(repo, vercel ? 'fail' : 'skip')
+        : yield* installDependencies(repo, detection.platform === 'none' ? 'skip' : 'fail')
 
       if (pullVercel) yield* pullEnvironments(localExists, testExists)
 
@@ -578,11 +587,19 @@ export const provisionEnvironment = (options: EnvOptions) =>
 
     const vercelEnv = pulled
       ? '.env.local + .env.test'
-      : !vercel
-        ? 'not a Vercel app'
-        : options.skipVercel
-          ? 'skipped'
-          : 'preserved'
+      : detection.platform === 'cloudflare'
+        ? 'not used (Cloudflare app)'
+        : !vercel
+          ? 'not a Vercel app'
+          : options.skipVercel
+            ? 'skipped'
+            : 'preserved'
+
+    const databases = database
+      ? 'development + test ready'
+      : detection.platform === 'cloudflare'
+        ? 'not provisioned (Cloudflare app: provision.setup owns them)'
+        : 'skipped'
 
     yield* Console.log(
       [
@@ -590,9 +607,10 @@ export const provisionEnvironment = (options: EnvOptions) =>
         'provision env: ready',
         `  repo:       ${repo}`,
         `  app:        ${directory}`,
+        `  platform:   ${platform}`,
         `  install:    ${installed ? 'complete' : options.skipInstall ? 'skipped' : 'skipped (no lockfile)'}`,
         `  vercel env: ${vercelEnv}`,
-        `  databases:  ${database ? 'development + test ready' : 'skipped'}`,
+        `  databases:  ${databases}`,
         `  setup:      ${runsSetup ? `${config.setup.length} command(s)` : 'skipped'}`
       ].join('\n')
     )

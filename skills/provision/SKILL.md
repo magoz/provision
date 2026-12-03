@@ -12,7 +12,7 @@ description: Use the provision CLI to make a checkout or worktree runnable (depe
 - `provision factory`: create a project's provider resources and write scoped keys to Vercel.
 
 Run `provision <mode> --help` for every flag. The repository's root `package.json` `provision` key
-configures it (`appDir`, `setup`, `factory.steps`).
+configures it (`appDir`, `platform`, `setup`, `factory.steps`).
 
 ## What you may run, and what only the human may run
 
@@ -54,10 +54,17 @@ This installs dependencies, links the Vercel project, pulls Development into `.e
 leases), and runs `package.json` `provision.setup` (usually migrations). Without `--database` the
 env files keep whatever database Vercel provides; prefer `--database` for anything that writes data.
 
-- **Not a Vercel app** (warning): no `provision.appDir`/`provision.factory`, `vercel.json`, or
-  Vercel link in any checkout. Env files and databases are skipped; the install (when there is a
-  lockfile) and `provision.setup` still run. Expected for libraries and tools; for a Vercel app,
-  link it (below) or declare `provision.appDir`.
+- **Platform**: the summary's `platform:` line says how the app was classified: `vercel`,
+  `cloudflare`, or `none`. Vercel evidence (`provision.appDir`/`factory`, `vercel.json`, a Vercel
+  link in any checkout) wins over Cloudflare evidence (`alchemy.run.ts`, an `alchemy` dependency,
+  `wrangler.toml`/`.json`/`.jsonc`); `package.json` `provision.platform` overrides both.
+- **Cloudflare app**: dependencies and `provision.setup` only. No Vercel link or pull, no env
+  files, no Neon leases: `--database` is ignored (informational line, exit 0) because deployed
+  secrets come from the deploy tooling and `provision.setup` creates the local databases. Don't
+  run `vercel env` commands for it.
+- **Not a Vercel or Cloudflare app** (warning): env files and databases are skipped; the install
+  (when there is a lockfile) and `provision.setup` still run. Expected for libraries and tools;
+  for a Vercel app, link it (below) or declare `provision.appDir`.
 - **Exit 3** (`{"status":"vercel_link_required",…}` on stderr): the app is not linked and the
   project is ambiguous. Rerun with `--source <already-linked checkout>` or
   `--vercel-project <name>` (a project in the Vercel CLI's current scope, see `vercel switch`);

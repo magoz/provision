@@ -7,7 +7,8 @@ describe('contract', () => {
     expect(contractFor('1.2.3')).toEqual({
       contractVersion: 1,
       provisionVersion: '1.2.3',
-      commands: ['contract', 'config', 'factory', 'env', 'db']
+      commands: ['contract', 'config', 'factory', 'env', 'db'],
+      platforms: ['vercel', 'cloudflare', 'none']
     })
   })
 })

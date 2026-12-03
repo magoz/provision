@@ -75,7 +75,7 @@ const listCheckouts = (checkout: string) =>
   )
 
 /** Whether anything occupies `file`, counting a dangling symlink (validation rejects it later). */
-const occupied = (file: string) =>
+export const occupied = (file: string) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem
 
@@ -91,26 +91,32 @@ export interface VercelEvidenceRequest {
   /** Absolute checkout root. */
   readonly checkout: string
   readonly appDir: string
-  /** Declared explicitly: `provision.appDir`, `provision.factory`, or `--app-dir`. */
-  readonly declared: boolean
+  /**
+   * What declares the app explicitly (`provision.appDir`, `provision.factory`, or `--app-dir`), if
+   * anything.
+   */
+  readonly declared: string | undefined
   readonly source: string | undefined
   readonly vercelProject: string | undefined
 }
 
 /**
- * Whether the selected app is deployed on Vercel, from local evidence only (no network, no env
+ * Why the selected app is deployed on Vercel, from local evidence only (no network, no env
  * files): an explicit declaration or `--vercel-project`; the app's committed `vercel.json`; or a
  * Vercel link (the app's `.vercel/project.json`, or a root `.vercel/repo.json`) in this checkout,
- * `--source`, or any worktree of the repository. Without any (libraries, tools) there is nothing
- * to link, pull, or allocate, so callers skip those steps instead of failing.
+ * `--source`, or any worktree of the repository. `None` without any (libraries, tools, apps on
+ * other platforms): there is nothing to link, pull, or allocate.
  */
-export const usesVercel = (request: VercelEvidenceRequest) =>
+export const findVercelEvidence = (request: VercelEvidenceRequest) =>
   Effect.gen(function* () {
-    if (request.declared || request.vercelProject !== undefined) return true
+    if (request.declared !== undefined) return Option.some(request.declared)
+    if (request.vercelProject !== undefined) return Option.some('--vercel-project')
 
     const path = yield* Path.Path
 
-    if (yield* occupied(path.join(request.checkout, request.appDir, 'vercel.json'))) return true
+    if (yield* occupied(path.join(request.checkout, request.appDir, 'vercel.json'))) {
+      return Option.some('vercel.json')
+    }
 
     const { source } = request
     const sources =
@@ -128,10 +134,12 @@ export const usesVercel = (request: VercelEvidenceRequest) =>
         path.join(checkout, '.vercel', 'repo.json')
       ]
 
-      for (const link of links) if (yield* occupied(link)) return true
+      for (const link of links) {
+        if (yield* occupied(link)) return Option.some(`Vercel link ${link}`)
+      }
     }
 
-    return false
+    return Option.none<string>()
   })
 
 const originUrl = (cwd: string) =>

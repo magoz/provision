@@ -35,7 +35,9 @@ describe('parseRepoConfig', () => {
       expect(config).toEqual({
         appDir: 'apps/web',
         declaresVercelApp: true,
+        platform: undefined,
         setup: ['pnpm db:migrate'],
+        teardown: [],
         factory: { steps: ['neon', 'secrets'], neon: { sandboxParent: 'existing-branch' } }
       })
     })
@@ -75,6 +77,30 @@ describe('parseRepoConfig', () => {
     Effect.gen(function* () {
       yield* failureMessage(packageJson({ provision: { setup: ['  '] } }))
       yield* failureMessage(packageJson({ provision: { setup: [' pnpm db:migrate'] } }))
+    })
+  )
+
+  it.effect('reads the platform override and teardown commands', () =>
+    Effect.gen(function* () {
+      const config = yield* parseRepoConfig(
+        packageJson({
+          provision: { platform: 'cloudflare', teardown: ['pnpm env:local down'] }
+        })
+      )
+
+      expect(config.platform).toBe('cloudflare')
+      expect(config.teardown).toEqual(['pnpm env:local down'])
+      expect(config.declaresVercelApp).toBe(false)
+    })
+  )
+
+  it.effect('rejects unknown platforms and blank teardown commands', () =>
+    Effect.gen(function* () {
+      expect(yield* failureMessage(packageJson({ provision: { platform: 'aws' } }))).toContain(
+        'platform'
+      )
+      yield* failureMessage(packageJson({ provision: { teardown: [''] } }))
+      yield* failureMessage(packageJson({ provision: { teardown: 'pnpm down' } }))
     })
   )
 
