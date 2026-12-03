@@ -1,5 +1,16 @@
 import { randomBytes } from 'node:crypto'
-import { Console, Data, Effect, Option, Redacted, Result, Schema, type Semaphore } from 'effect'
+import {
+  Console,
+  Data,
+  Effect,
+  FileSystem,
+  Option,
+  Path,
+  Redacted,
+  Result,
+  Schema,
+  type Semaphore
+} from 'effect'
 import { envKeyPattern } from '../shared/env-file.ts'
 import { capture } from '../shared/process.ts'
 import { factoryError } from './context.ts'
@@ -17,11 +28,14 @@ import { opEnvironment, type OpAuthSource } from './op-credential.ts'
  * variable names, read by `provision env` (`provision.env`) and by Alchemy at deploy. Written with
  * `op` and the factory's own 1Password credential. Fields and items are never deleted.
  *
- * Item JSON (values included) goes through stdin, never argv, as `op` documents: `op item edit
- * <item>` reads an edited `op item get --format json` result piped to it ("You can also edit an
- * item using piped input: cat updatedLogin.json | op item edit oldLogin"), and `op item create -`
- * reads an item template from stdin ("op item template get Login | op item create --vault
- * personal -"). No temporary file is needed.
+ * Item JSON (values included) never goes into argv: it is written to a private temporary file
+ * (a fresh `mkdtemp` directory, the file mode `0600`) passed as `--template <path>` to both
+ * `op item edit` and `op item create`, and removed whatever happens (see {@link withTemplate}).
+ *
+ * Not stdin: live finding with op 2.39, `op item edit <id> --vault V` ignores JSON on stdin when
+ * stdin is a Node child-process pipe (a Unix socketpair, not a FIFO). It exits 0 and changes
+ * nothing; the read-back caught it as an uncertain write. `--template /dev/stdin` works on macOS,
+ * but on Linux `/dev/stdin` is `/proc/self/fd/0`, which cannot be opened for a socket.
  */
 
 export interface ItemLocation {
@@ -126,10 +140,36 @@ const fieldId = () => randomBytes(16).toString('hex').slice(0, 26)
 const opArgs = (writer: ItemWriter, args: ReadonlyArray<string>) =>
   writer.account === undefined ? args : [...args, '--account', writer.account]
 
-const opOptions = (writer: ItemWriter, input?: string) => ({
-  ...Option.match(opEnvironment(writer.auth), { onNone: () => ({}), onSome: env => ({ env }) }),
-  ...(input === undefined ? {} : { input })
-})
+const opOptions = (writer: ItemWriter) =>
+  Option.match(opEnvironment(writer.auth), { onNone: () => ({}), onSome: env => ({ env }) })
+
+/**
+ * Runs `use` with `json` in a private temporary file: a fresh directory under the OS temporary
+ * directory (`mkdtemp`, mode `0700`), the file created exclusively with mode `0600`, its path never
+ * logged. The directory and file are removed when `use` ends, whatever happens (success, failure,
+ * interruption). A failure before `op` runs is a refusal: nothing was written.
+ */
+const withTemplate = <A, E, R>(json: string, use: (file: string) => Effect.Effect<A, E, R>) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const path = yield* Path.Path
+      const prepare = Effect.gen(function* () {
+        const directory = yield* fs.makeTempDirectoryScoped({ prefix: 'provision-op-' })
+        const file = path.join(directory, 'item.json')
+
+        yield* fs.writeFileString(file, json, { flag: 'wx', mode: 0o600 })
+
+        return file
+      }).pipe(
+        Effect.mapError(() =>
+          factoryError('cannot write the private temporary file op reads the item from')
+        )
+      )
+
+      return yield* use(yield* prepare)
+    })
+  )
 
 /** What the factory's credential needs, for failures; names vaults, never values. */
 const accessHint = (writer: ItemWriter, vault: string, write: boolean) => {
@@ -479,11 +519,11 @@ const runWrite = (
   values: ReadonlyArray<ItemValue>,
   known: ReadonlyArray<string>,
   args: ReadonlyArray<string>,
-  input: string
+  json: string
 ) =>
   Effect.gen(function* () {
-    const result = yield* Effect.result(
-      capture('op', opArgs(writer, args), opOptions(writer, input))
+    const result = yield* withTemplate(json, file =>
+      Effect.result(capture('op', opArgs(writer, [...args, '--template', file]), opOptions(writer)))
     )
 
     if (Result.isFailure(result)) {
@@ -541,7 +581,7 @@ export const writeDeliveryItem = (
           location,
           values,
           sent,
-          ['item', 'create', '--vault', location.vault, '-'],
+          ['item', 'create', '--vault', location.vault],
           JSON.stringify(template)
         )
         yield* verifyWritten(writer, location, values, sent)

@@ -1,3 +1,5 @@
+import { readFileSync, statSync } from 'node:fs'
+import { dirname } from 'node:path'
 import { Effect, Layer, Predicate } from 'effect'
 import { HttpClient, HttpClientResponse } from 'effect/http'
 import type { Invocation, ScriptResult } from './scripted-process.ts'
@@ -123,6 +125,8 @@ export interface FakeWorld {
     failAfterWrite: boolean
     /** When set, an edit keeps only the item's existing sections (fields of new ones are lost). */
     ignoreNewSections: boolean
+    /** Every `--template` file a write read, with its mode and its directory's, when it ran. */
+    readonly templates: Array<{ path: string; mode: number; directoryMode: number }>
   }
   readonly github: {
     readonly environments: Map<string, FakeGitHubEnvironment>
@@ -164,7 +168,8 @@ export const makeWorld = (): FakeWorld => ({
     failReadsAfterWrite: false,
     textOnWrite: false,
     failAfterWrite: false,
-    ignoreNewSections: false
+    ignoreNewSections: false,
+    templates: []
   },
   github: {
     environments: new Map(),
@@ -524,9 +529,26 @@ const onePassword = (world: FakeWorld, invocation: Invocation): ScriptResult => 
       : ok(showOpItem(found.item, vault))
   }
 
+  // As op 2.39 does, item JSON is read from `--template <file>`; JSON on a child-process pipe
+  // (stdin) is ignored: the edit exits 0 and changes nothing.
+  const templatePath = flag(invocation.args, '--template')
+
+  if (templatePath === undefined) {
+    return verb === 'edit' && found !== undefined
+      ? ok(showOpItem(found.item, vault))
+      : opError(`unexpected op ${invocation.args.join(' ')}`)
+  }
+
+  const template = readFileSync(templatePath, 'utf8')
+  world.onepassword.templates.push({
+    path: templatePath,
+    mode: statSync(templatePath).mode & 0o777,
+    directoryMode: statSync(dirname(templatePath)).mode & 0o777
+  })
+
   if (world.onepassword.readOnly) {
     return opError(
-      `${verb === 'create' ? '(101) You do not have permission to perform this action' : "Couldn't update the item."}${world.onepassword.echoInput ? ` ${invocation.input ?? ''}` : ''}`
+      `${verb === 'create' ? '(101) You do not have permission to perform this action' : "Couldn't update the item."}${world.onepassword.echoInput ? ` ${template}` : ''}`
     )
   }
 
@@ -535,8 +557,8 @@ const onePassword = (world: FakeWorld, invocation: Invocation): ScriptResult => 
       ? { ...item, fields: item.fields.map(entry => ({ ...entry, type: 'STRING' })) }
       : item
 
-  if (verb === 'create' && target === '--vault') {
-    const item = stored(parseOpItem(invocation.input ?? '{}', nextId('opitem'), ''))
+  if (verb === 'create') {
+    const item = stored(parseOpItem(template, nextId('opitem'), ''))
     world.mutations.push(`op item create ${vault}/${item.title}`)
 
     if (!world.onepassword.dropWrites) world.onepassword.items.push({ vault, item })
@@ -547,7 +569,7 @@ const onePassword = (world: FakeWorld, invocation: Invocation): ScriptResult => 
   if (verb === 'edit' && found !== undefined) {
     const item = stored(
       parseOpItem(
-        invocation.input ?? '{}',
+        template,
         found.item.id,
         found.item.title,
         world.onepassword.ignoreNewSections

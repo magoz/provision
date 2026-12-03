@@ -177,7 +177,7 @@ const afterImport = (target: DeliveryTarget, result: StageImport): DeliveryTarge
 /**
  * `--import-from vercel`, for an app moving from Vercel to Cloudflare: before the steps, copies the
  * Vercel project `<repo>`'s Production variables into the production item and its Development
- * variables into the development item (decrypted, through `op`'s stdin; never printed), each
+ * variables into the development item (decrypted, through a private template file; never printed), each
  * existing field following `--on-existing`. Preview-only and `test` variables are not imported
  * (Cloudflare apps have no previews), nor those {@link skipReason} names. Sensitive values cannot
  * be read back: each is a `manual:` follow-up, and no step generates a replacement in this run.

@@ -380,8 +380,11 @@ to make it concealed (`provision` never retypes a field).
 
 Writes use the factory's own 1Password credential, which needs write access to both vaults (see
 [Passphrase and 1Password authentication](#passphrase-and-1password-authentication)). The item JSON
-goes through `op`'s stdin, as `op` documents (`op item edit <item>` with piped input,
-`op item create --vault <vault> -`), never its arguments; one run writes one item at a time, reading
+never goes into `op`'s arguments: it is written to a private temporary file (a fresh directory
+under the OS temporary directory, mode `0700`; the file `0600`) passed as `--template <file>` to
+`op item edit` and `op item create`, and both are removed when `op` returns, whatever happened. Not
+stdin: `op` 2.39 ignores JSON piped to `op item edit` from a program like `provision` (it exits 0
+and changes nothing), and `/dev/stdin` cannot be opened for such a pipe on Linux. One run writes one item at a time, reading
 it fresh first, and reads it back after every write to check each written field holds its value
 with its type (concealed for secrets; compared in memory, never printed). A failed `op` write (a
 non-zero exit, or a run whose outcome is lost: a timeout, a broken stream) is not taken as a
@@ -488,7 +491,8 @@ reads the Vercel project `<repo>` on the factory's team (refusing, before any wr
 link is not this repository or cannot be read) and copies its **Production** variables into
 the production item and its **Development** variables into the development item, one field per
 variable (plain values as text, the others concealed), before any step runs. Values are decrypted
-through the Vercel API and written through `op`'s stdin; output names variables only. Each field the
+through the Vercel API and written through a private `--template` file (see
+[Cloudflare apps](#cloudflare-apps)); output names variables only. Each field the
 item already has follows `--on-existing`; a dry run reads no value and lists the names it would
 write.
 

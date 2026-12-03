@@ -1,4 +1,4 @@
-import { Console, Effect, Option, Ref } from 'effect'
+import { Console, Effect, Option, Ref, type FileSystem, type Path } from 'effect'
 import type { ProcessRunner } from '../shared/process.ts'
 import {
   decide,
@@ -67,7 +67,7 @@ export interface Destination {
   ) => Effect.Effect<
     Option.Option<void>,
     FactoryError | ProviderError | UncertainWriteError,
-    ProcessRunner
+    ProcessRunner | FileSystem.FileSystem | Path.Path
   >
 }
 

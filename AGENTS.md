@@ -38,7 +38,10 @@ skills/provision/   agent skill shipped with the package (`npx skills add magoz/
   `credential-boundary.test.ts`).
 - External tools (`git`, `vercel`, `op`, `gh`, `docker`, `systemd-creds`, the user's shell) run
   only through `ProcessRunner` (`src/shared/process.ts`), so tests script them
-  (`src/testing/fake-factory.ts` fakes `vercel api`, `op` items, and `gh`); `ProcessError.failure`
+  (`src/testing/fake-factory.ts` fakes `vercel api`, `op` items, and `gh`). Secret request bodies
+  go through stdin (`vercel api --input -`, `gh secret set`), except `op item create`/`edit`, which
+  ignore JSON on a child-process pipe: those read a private `--template` file (`0600`, removed
+  afterwards; `src/factory/delivery-items.ts`). `ProcessError.failure`
   says whether a tool is not installed, could not run, or exited non-zero. Host facts that decide
   credentials, storage locations, or lock ownership go through services (`DevHost` for the
   development-token auth, `DbEnvironment` for `provision db`, `LockHost` for the checkout lock),

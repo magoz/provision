@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { access, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it } from '@effect/vitest'
 import { Console, Effect, Layer, Option, Redacted } from 'effect'
 import { Command } from 'effect/cli'
@@ -442,7 +442,7 @@ describe('provision factory for a Cloudflare app', () => {
       expect(printed).toMatch(/next: provision env --repo \S+ --skip-install --skip-setup$/)
       expect(printed).not.toContain('provision.env')
 
-      // Values travel through stdin only, never process arguments or output.
+      // Values travel through stdin and private template files only, never arguments or output.
       const argv = JSON.stringify(invocations.map(invocation => invocation.args))
       const values = [
         deployToken,
@@ -2025,6 +2025,93 @@ describe('provision factory: review round 2', () => {
       expect(process.exitCode).toBe(2)
       expect(printed).toContain('resend.sending_domain must be a bare domain')
       expect(printed).not.toContain('M <noreply@acme.test>')
+    })
+  )
+})
+
+describe('provision factory: item JSON through a private template file', () => {
+  it.live(
+    'passes --template to create and edit, 0600 in a private directory, removed afterwards',
+    () =>
+      Effect.gen(function* () {
+        const { world, invocations, output } = yield* setup()
+        addOpItem(world, 'acme-prod', 'acme-app-prod', { KEPT: 'kept-value' })
+
+        yield* output(
+          '--only',
+          'secrets',
+          '--secret',
+          'BETTER_AUTH_SECRET',
+          '--on-existing',
+          'abort'
+        )
+
+        expect(process.exitCode).toBeUndefined()
+        const writes = invocations.filter(
+          invocation =>
+            invocation.command === 'op' &&
+            (invocation.args[1] === 'create' || invocation.args[1] === 'edit')
+        )
+        // The development item is created; the production one gets the secret, then the sender.
+        expect(writes.map(invocation => invocation.args[1])).toEqual(['create', 'edit', 'edit'])
+
+        for (const write of writes) {
+          // Never stdin (op ignores JSON on a child-process pipe), never `-`.
+          expect(write.input).toBeUndefined()
+          expect(write.args).not.toContain('-')
+          expect(write.args).toContain('--template')
+        }
+
+        expect(world.onepassword.templates).toHaveLength(3)
+
+        for (const template of world.onepassword.templates) {
+          expect(template.mode).toBe(0o600)
+          expect(template.directoryMode).toBe(0o700)
+          expect(yield* exists(template.path)).toBe(false)
+          expect(yield* exists(dirname(template.path))).toBe(false)
+        }
+
+        // The values were in the files, never in argv.
+        const argv = JSON.stringify(invocations.map(invocation => invocation.args))
+        for (const value of [dev(world), prod(world)].flatMap(item =>
+          Object.values(item).map(entry => entry.value)
+        )) {
+          if (value !== '') expect(argv).not.toContain(value)
+        }
+      })
+  )
+
+  it.live('removes the template file when the write fails', () =>
+    Effect.gen(function* () {
+      const { world, output } = yield* setup()
+      addOpItem(world, 'acme-dev', 'acme-app-dev', { KEPT: 'kept' })
+      world.onepassword.readOnly = true
+
+      yield* output('--only', 'secrets', '--secret', 'BETTER_AUTH_SECRET', '--on-existing', 'abort')
+
+      expect(process.exitCode).toBe(2)
+      expect(world.onepassword.templates.length).toBeGreaterThan(0)
+
+      for (const template of world.onepassword.templates) {
+        expect(yield* exists(template.path)).toBe(false)
+        expect(yield* exists(dirname(template.path))).toBe(false)
+      }
+    })
+  )
+
+  it.live('removes it when op fails after committing, too', () =>
+    Effect.gen(function* () {
+      const { world, output } = yield* setup()
+      world.onepassword.failAfterWrite = true
+
+      yield* output('--only', 'secrets', '--secret', 'BETTER_AUTH_SECRET', '--on-existing', 'abort')
+
+      expect(process.exitCode).toBe(2)
+      expect(world.onepassword.templates.length).toBeGreaterThan(0)
+
+      for (const template of world.onepassword.templates) {
+        expect(yield* exists(dirname(template.path))).toBe(false)
+      }
     })
   )
 })
