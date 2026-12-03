@@ -1240,6 +1240,24 @@ describe('provision env', () => {
       })
     )
 
+    it.live('still fails on a reset consent in .env.local when the merge is refused', () =>
+      Effect.gen(function* () {
+        const env = yield* cloudflareWithEnv({
+          onePassword: { fields: [{ title: 'K', value: 'new' }] }
+        })
+        const content = "K='m\nF=\\'\nALLOW_E2E_DATABASE_RESET=1\n"
+        yield* Effect.promise(() => writeFile(join(env.worktree, '.env.local'), content))
+
+        const output = yield* captureOutput(env.run('--repo', env.worktree, '--non-interactive'))
+
+        expect(process.exitCode).toBe(2)
+        expect(output.stderr.join('\n')).toContain('not merged')
+        expect(output.stderr.at(-1)).toContain('ALLOW_E2E_DATABASE_RESET is forbidden')
+        expect(yield* env.read('.env.local')).toBe(content)
+        expect(setupCommands(env.invocations)).toEqual([])
+      })
+    )
+
     it.live('skips an unwritable value before --env-conflict=error decides about it', () =>
       Effect.gen(function* () {
         const env = yield* cloudflareWithEnv({

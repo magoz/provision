@@ -728,7 +728,7 @@ seconds) and writes the values into the app's `.env.local`.
 - `ALLOW_E2E_DATABASE_RESET` is never written to `.env.local`: in the item it is dropped with a
   warning, as everywhere else in `env`. An `.env.local` that already declares it in any form a
   reader sees (`export` included, but not a line inside a quoted multi-line value) fails the run
-  before setup.
+  before setup, even when the merge is refused and the file is left as it was.
 - The file is written atomically with mode `0600`, and an existing `.env.local` is made `0600`
   even when no value changes or the merge is refused. Values are never printed; output names keys
   only.

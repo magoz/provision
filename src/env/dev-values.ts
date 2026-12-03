@@ -208,6 +208,8 @@ export const pullDevValues = (request: DevValuesRequest) =>
       yield* warn(
         `development values from ${reference} not merged: .env.local has declarations that dotenv readers disagree on; left unchanged`
       )
+      // What is retained must still never hold the reset consent.
+      yield* ensureNoLocalResetConsent(before ?? '')
 
       return 'skipped (.env.local could not be merged safely)'
     }
