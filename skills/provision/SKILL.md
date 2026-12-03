@@ -68,15 +68,16 @@ env files keep whatever database Vercel provides; prefer `--database` for anythi
   `provision.setup`. No Vercel link or pull, no Neon leases: `--database` is ignored
   (informational line, exit 0) because deployed secrets come from the deploy tooling and
   `provision.setup` creates the local databases. Don't run `vercel env` commands for it.
-- **Development values** (`package.json` `"provision": { "env": "op://dev-provisioning/<item>" }`, not for
+- **Development values** (`package.json` `"provision": { "env": "op://<vault>/<item>" }`, not for
   Vercel apps): every text or concealed field of that 1Password item whose title is a variable
   name is written into `.env.local` before setup; other keys and comments in the file stay.
   `warning: development values … not pulled` means no 1Password credentials (or 1Password could
   not be read): setup still ran with the repository's fallbacks. Tell the human to run
   `provision config dev-token set` in their terminal; you may run
   `provision config dev-token status`. Never ask for, handle, or set the token yourself.
-- **Not a Vercel or Cloudflare app** (warning): env files and databases are skipped; the install
-  (when there is a lockfile) and `provision.setup` still run. Expected for libraries and tools;
+- **Not a Vercel or Cloudflare app** (warning): Vercel env files and databases are skipped; the
+  install (when there is a lockfile), the 1Password values of `provision.env` (when declared), and
+  `provision.setup` still run. Expected for libraries and tools;
   for a Vercel app, link it (below) or declare `provision.appDir`.
 - **Exit 3** (`{"status":"vercel_link_required",…}` on stderr): the app is not linked and the
   project is ambiguous. Rerun with `--source <already-linked checkout>` or
@@ -97,14 +98,19 @@ provision retire --repo "$(realpath <worktree>)" --non-interactive --json
 It runs `package.json` `provision.teardown`, removes Docker containers and named volumes labelled
 `dev.checkout=<worktree path>` (exact match), and releases every `provision db` lease recorded for
 the worktree. It never deletes the worktree or its branch. Delete them only when it exits 0 with
-`"status": "retired"`. `docker.status: "unchecked"` (Docker down) still counts as retired; mention
-it, since labelled containers may remain.
+`"status": "retired"`, and then right away: a `provision env` in between recreates what was
+removed. `docker.status: "unchecked"` (Docker unavailable) still counts as retired; mention it,
+since labelled containers may remain.
 
 - **Exit 2** (`"status": "failed"`): keep the worktree. `reason` is a stable code, `error` the
   explanation. `missing` means the worktree is already gone (nothing to do). Other refusals
-  (`primary`, `relative`, `not-canonical`, `subdirectory`, `locked`, …) changed nothing; failures
-  (`teardown-failed`, `docker-failed`, `leases-failed`) stopped part way. Fix the cause and rerun;
-  it resumes. `locked`: `provision env` (or its setup) is still running there; wait and rerun.
+  (`primary`, `relative`, `not-canonical`, `subdirectory`, `locked`, `lease-records`,
+  `lease-config`, …) changed nothing; failures (`teardown-failed`, `docker-failed`,
+  `leases-failed`) stopped part way. Fix the cause and rerun: it resumes, even after teardown
+  removed `.env.local` (the lease profiles are saved in the Git directory first).
+- **`locked`**: `provision env` (or its setup), another `retire`, or a `provision db create` is
+  running there; wait and rerun. If nothing is running (a killed run left the lock), tell the human
+  the lock directory from `error`; they remove it.
 - **Broken teardown** (`teardown-failed` and the human agrees the repository's teardown is at
   fault): rerun with `--skip-teardown`; labelled containers, volumes, and leases are still
   removed.
@@ -117,7 +123,8 @@ it, since labelled containers may remain.
 ## Add or change an environment variable
 
 For an app with `provision.env` (not on Vercel), the 1Password item is the source of truth: the
-human adds or changes the field (title = variable name, concealed for secrets) in the `dev-provisioning` vault,
+human adds or changes the field (title = variable name, concealed for secrets) in the item
+`provision.env` names (in the development vault),
 then you rerun `provision env --repo <checkout> --skip-install --skip-setup`. Keys the repository
 writes into `.env.local` itself are left alone.
 
@@ -266,7 +273,8 @@ explicit request), `abort`. Data (databases, buckets, teams) is never deleted or
 - Run a passphrase command in a way that gets around the approval: piping input, `script`,
   `expect`, `tmux send-keys`, a pseudo-terminal, or unsetting agent variables such as `AI_AGENT`.
 - Ask the human for the passphrase, a 1Password token, or an admin key; set
-  `OP_SERVICE_ACCOUNT_TOKEN`; run `op`; or read `~/.config/provision/*.cred`.
+  `OP_SERVICE_ACCOUNT_TOKEN`; run `op`; or read anything under `~/.config/provision/` (it holds
+  tokens, one of them possibly in a plain file).
 - Print `.env*` files, connection strings, or keys, or copy them into chat, commits, or logs.
 - Pass `--on-existing overwrite` unless the human asked to rotate: it invalidates sessions and
   encrypted data.

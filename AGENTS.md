@@ -11,10 +11,12 @@ is public); read them when present before changing behavior.
 ```text
 src/cli.ts          entry point; the only place Effects are run (NodeRuntime.runMain)
 src/contract.ts     public machine-readable contract (`provision contract`)
-src/shared/         modules used by more than one mode (repo config, dev token, 1Password items, …)
+src/shared/         modules used by more than one mode (repo config, checkout lock, dev token,
+                    1Password items, .env merge, …)
 src/factory/        factory mode (admin credentials live only here)
 src/env/            env mode (platform.ts: Vercel / Cloudflare / none detection)
-src/retire/         retire mode (teardown, dev.checkout-labelled Docker resources, leases)
+src/retire/         retire mode (teardown, dev.checkout-labelled Docker resources, leases, saved
+                    release profiles)
 src/db/             db mode
 skills/provision/   agent skill shipped with the package (`npx skills add magoz/provision`)
 ```
@@ -31,8 +33,14 @@ skills/provision/   agent skill shipped with the package (`npx skills add magoz/
 - Export Effects from modules; run them only in `src/cli.ts`.
 - `env`, `retire`, `db`, and `shared` never import `factory` (enforced by
   `credential-boundary.test.ts`).
-- External tools (`git`, `vercel`, `docker`, the user's shell) run only through `ProcessRunner`
-  (`src/shared/process.ts`), so tests script them.
+- External tools (`git`, `vercel`, `docker`, `systemd-creds`, the user's shell) run only through
+  `ProcessRunner` (`src/shared/process.ts`), so tests script them; `ProcessError.failure` says
+  whether a tool is not installed, could not run, or exited non-zero. Host facts the code branches
+  on (environment, OS) go through a service (`DevHost`), never `process.env`/`process.platform`
+  directly, so tests are host-independent.
+- Every mutation of a checkout (`env`, `retire`, standalone `db create`, a link reuse) holds the
+  checkout lock (`src/shared/checkout-lock.ts`); `env`'s internal lease creation does not re-take
+  it.
 - Never print, log, or pass secrets as process arguments; use `Redacted` for secret values.
 - The repository is public: no operator, company, factory, vault, or private repository names in
   code, tests, or docs. Use `acme` / `example.test` placeholders.

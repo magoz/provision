@@ -6,8 +6,9 @@ One CLI to take a web project from an empty GitHub repository to a running local
   Neon, Cloudflare R2, Upstash, Resend) with admin keys kept in 1Password, mints keys scoped to the
   project, and writes them to the project's Vercel environment variables.
 - **`provision env`** makes a checkout runnable: installs dependencies, links Vercel, pulls env
-  files, creates disposable databases, and runs the repository's setup commands. Cloudflare apps
-  (Alchemy or Wrangler) get dependencies and setup only.
+  files, creates disposable databases, and runs the repository's setup commands. Apps not on
+  Vercel (Cloudflare apps with Alchemy or Wrangler, tools) get dependencies, development values
+  from a 1Password item, and setup.
 - **`provision retire`** reverses `env` before a worktree is deleted: runs the repository's
   teardown commands, removes the checkout's labelled Docker containers and volumes, and releases
   its databases.
@@ -33,10 +34,10 @@ anything that touches admin keys needs a passphrase typed by a human in a termin
 
 ## Install
 
-Requires Node 24+, the [Vercel CLI](https://vercel.com/docs/cli) (logged in), and for factories the
-[1Password CLI](https://developer.1password.com/docs/cli/) (`op`) and `systemd-creds` (Linux).
-Development values (`provision.env`) use the bundled 1Password SDK and a read-only service-account
-token (or the macOS desktop app).
+Requires Node 24+. Vercel apps and factories need the [Vercel CLI](https://vercel.com/docs/cli)
+(logged in); factories also need the [1Password CLI](https://developer.1password.com/docs/cli/)
+(`op`) and `systemd-creds` (Linux). Development values (`provision.env`) use the bundled 1Password
+SDK and a read-only service-account token (or the macOS desktop app).
 
 ```bash
 npm install -g @magoz/provision
@@ -83,7 +84,7 @@ Repositories declare their needs in the root `package.json`. Everything is optio
   "provision": {
     "appDir": "apps/web", // monorepo app directory; default "."
     "platform": "cloudflare", // "vercel" or "cloudflare"; default: detected (see `provision env`)
-    "env": "op://dev-provisioning/acme-app-dev", // development values from 1Password (not for Vercel apps)
+    "env": "op://acme-dev/acme-app-dev", // development values from 1Password (not for Vercel apps)
     "setup": ["pnpm db:migrate"], // run by `provision env` after provisioning
     "teardown": ["pnpm env:local down"], // run by `provision retire` before it cleans up
     "factory": {
@@ -452,7 +453,8 @@ Under a per-checkout lock, it:
 A failure in steps 1–6 rolls back what the run created (leases, env files, a new Vercel link). A
 failure in steps 7–8 keeps them, since they are valid; fix the cause and rerun to resume. For a Vercel
 app, a missing or ambiguous link prints `{"status":"vercel_link_required","directory":…,"reason":…}` on stderr
-and exits 3; rerun with `--source` or `--vercel-project`.
+and exits 3; rerun with `--source` or `--vercel-project`. `--check-vercel-link` holds the checkout
+lock, since reusing a sibling's link writes `.vercel/project.json`.
 
 **Platforms.** `provision env` classifies the selected app from local evidence, in this order,
 and prints the result (`platform:` in its summary):
@@ -462,11 +464,13 @@ and prints the result (`platform:` in its summary):
    or `--vercel-project` is given, the app directory has a committed `vercel.json`, or a Vercel
    link (the app's `.vercel/project.json` or a root `.vercel/repo.json`) exists in this checkout,
    `--source`, or any worktree of the repository;
-3. **`cloudflare`** when the app directory has a marker file: `alchemy.run.ts` (`.mts`, `.js`) or
-   `wrangler.toml` (`.json`, `.jsonc`). Dependencies are not evidence;
+3. **`cloudflare`** when the app directory has a marker file (a regular file, not a directory or
+   dangling link): `alchemy.run.ts` (`.mts`, `.js`) or `wrangler.toml` (`.json`, `.jsonc`).
+   Dependencies are not evidence;
 4. **`none`** otherwise (a library or tool).
 
-Vercel evidence wins over Cloudflare evidence, so an app migrating from Vercel to Cloudflare stays
+An untracked `vercel.json` still counts as Vercel evidence, but not against a Cloudflare marker.
+Otherwise Vercel evidence wins over Cloudflare evidence, so an app migrating from Vercel to Cloudflare stays
 a Vercel app until its link and declarations go, or until it declares `"platform": "cloudflare"`.
 With both and no `platform`, `env` prints a notice on stderr naming both and suggesting
 `"platform"`.
@@ -477,14 +481,15 @@ A Cloudflare monorepo app that declares `provision.appDir` must also declare
 Alchemy reading 1Password), and the repository's own `provision.setup` creates its local databases
 (for example a Docker PostgreSQL per checkout). So `env` installs dependencies (a lockfile is
 required), writes the development values of `provision.env` when declared, and runs
-`provision.setup`; it never links or pulls Vercel, and `--database` with an informational line (exit 0). `--check-vercel-link` exits 0. Label
+`provision.setup`. It never links or pulls Vercel, and ignores `--database` with an informational
+line (exit 0); `--check-vercel-link` exits 0. Label
 what setup creates per checkout (containers, named volumes) with
 `dev.checkout=<absolute canonical checkout path>` so [`provision retire`](#provision-retire)
 removes it.
 
-**Checkouts that are not apps.** For `none` there is nothing to link, pull, or allocate: `env`
-warns, skips steps 4–6 and their path checks, skips the install when there is no lockfile, and
-still runs `provision.setup`; `--check-vercel-link` exits 0. A Vercel app with none of the Vercel
+**Checkouts that are not apps.** For `none` there is nothing to link, pull from Vercel, or allocate:
+`env` warns, skips steps 4–6 and their path checks, skips the install when there is no lockfile,
+and still writes the values of `provision.env` (when declared) and runs `provision.setup`; `--check-vercel-link` exits 0. A Vercel app with none of the Vercel
 evidence (no `vercel.json`, never linked on this machine) is treated the same way; declare
 `provision.appDir` (`"."` for a single app) or `"platform": "vercel"` to make its link required.
 
@@ -504,7 +509,15 @@ provision retire --repo <absolute-worktree-path> [--skip-teardown] [--non-intera
 ```
 
 Run it before deleting a linked worktree; it is the reverse of `provision env` for every platform.
-Under the same per-checkout lock as `env`, in this order:
+Under the same per-checkout lock as `env` (and a standalone `provision db create`), in this order:
+
+0. reads the checkout's lease records strictly (an unreadable record could be this checkout's: it
+   refuses with `lease-records`) and resolves the Neon profile that releases each lease (from its
+   `.env.local`, or global auth; refuses with `lease-config` otherwise). Profiles read from
+   `.env.local` are saved, mode `0600`, in the checkout's Git directory
+   (`git rev-parse --git-path provision-retire.json`, outside the working tree), so a rerun can
+   still release the leases after teardown removed `.env.local`; the file is deleted once every
+   lease is released;
 
 1. runs `package.json` `provision.teardown` from the checkout root (through `$SHELL -lc`, like
    setup). It runs first, while everything still exists, so the repository can stop its own
@@ -512,26 +525,32 @@ Under the same per-checkout lock as `env`, in this order:
    removed from under them. `--skip-teardown` skips it (an escape hatch for a broken teardown;
    reported as `skipped`), while steps 2 and 3 still run;
 2. removes Docker containers (`docker rm --force --volumes`) and then named volumes
-   (`docker volume rm`) labelled `dev.checkout=<checkout>`. The label value must equal the
-   checkout path exactly: a parent, sibling, or nested path never matches. This catches whatever
-   teardown left, and covers repositories without one. When Docker is not installed or the daemon
-   does not answer, Docker is reported `unchecked` and the run continues; once Docker answers, a
-   failed listing or removal fails the run;
+   (`docker volume rm`) labelled `dev.checkout=<checkout>`, one by one, so the report lists
+   exactly what was removed. The label value must equal the checkout path exactly: a parent,
+   sibling, or nested path never matches. This catches whatever teardown left, and covers
+   repositories without one. Docker is `unchecked` (the run continues) only when it is
+   unavailable: not installed, not runnable, or its daemon does not answer `docker version`. Once
+   the daemon answers, a failed or unreadable listing, or any removal that fails, fails the run;
 3. releases every `provision db` lease recorded for the checkout (any lease name, not only
    `default` and `test`), exactly like `provision db release`: the branch is re-verified and
    deleted, and its URLs are removed from the env file. Leases go last: they are remote, and their
-   TTL bounds them if an earlier step stops the run.
-
-Before step 1 it resolves the Neon profile that releases each lease (from the lease's
-`.env.local`, or global auth), so a teardown that deletes `.env.local` cannot strand a lease; when
-one cannot be resolved it refuses (`lease-config`) before teardown runs.
+   TTL bounds them if an earlier step stops the run. A final strict scan then fails the run if any
+   lease of the checkout is left (for example one created by an older `provision` without the
+   lock).
 
 It fails closed. `--repo` is required and must be the absolute, canonical path (no symlinks, `..`,
 or trailing slash) of a linked worktree's root: the repository's primary checkout, a missing or
-non-Git path, and any other spelling are refused before anything changes. Configuration is
-validated first, and the first failed step stops the run. Every step is idempotent, so rerunning
-after a failure resumes, and retiring a clean checkout succeeds with nothing to do. It never
-deletes the checkout or its branch; callers do that after it succeeds.
+non-Git path, and any other spelling are refused before anything changes. Configuration, lease
+ownership, and the release profiles are established first, and the first failed step stops the
+run. Every step is idempotent and the profiles survive teardown, so rerunning after a failure or an
+interruption resumes, with or without `--skip-teardown`; retiring a clean checkout succeeds with
+nothing to do. It never deletes the checkout or its branch: callers delete both right after
+`retired`, since a `provision env` run in between would recreate resources that nothing retires.
+
+**Stale lock.** A `provision env` or `retire` killed with SIGKILL (or a crash) leaves the lock
+directory behind, and every later run on that checkout refuses with `locked`, naming it. When no
+`provision` process is running on the checkout, remove it by hand
+(`rm -r "$(git -C <checkout> rev-parse --git-path provision-env.lock)"`) and rerun.
 
 **Moving a worktree.** Docker labels and lease records are keyed by the checkout's path, so run
 `provision retire` before `git worktree move`, then `provision env` at the new path; otherwise the
@@ -571,19 +590,21 @@ failure:
 
 Failure `reason`s (also in `provision contract` as `retireReasons`). Refusals changed nothing:
 
-| Refusal          | Meaning                                                                                     |
-| ---------------- | ------------------------------------------------------------------------------------------- |
-| `missing`        | nothing exists at the path: the checkout is already gone                                    |
-| `not-directory`  | the path is a file or cannot be resolved                                                    |
-| `invalid-path`   | the path contains control characters                                                        |
-| `relative`       | the path is not absolute                                                                    |
-| `not-canonical`  | symlinks, `..`, or a trailing slash; `error` names the canonical path                       |
-| `not-git`        | not inside a Git checkout                                                                   |
-| `subdirectory`   | inside a checkout, but not its root                                                         |
-| `primary`        | the repository's primary checkout; only linked worktrees are retired                        |
-| `invalid-config` | `package.json` `provision` is invalid                                                       |
-| `locked`         | `provision env` or another `retire` holds the checkout (for example setup is still running) |
-| `lease-config`   | a recorded lease's Neon profile (its `.env.local`, or global auth) cannot be resolved       |
+| Refusal          | Meaning                                                                                                                            |
+| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `missing`        | nothing exists at the path: the checkout is already gone                                                                           |
+| `not-directory`  | the path is a file or cannot be resolved                                                                                           |
+| `invalid-path`   | the path contains control characters                                                                                               |
+| `relative`       | the path is not absolute                                                                                                           |
+| `not-canonical`  | symlinks, `..`, or a trailing slash; `error` names the canonical path                                                              |
+| `not-git`        | not inside a Git checkout                                                                                                          |
+| `subdirectory`   | inside a checkout, but not its root                                                                                                |
+| `primary`        | the repository's primary checkout; only linked worktrees are retired                                                               |
+| `invalid-config` | `package.json` `provision` is invalid                                                                                              |
+| `locked`         | `provision env`, another `retire`, or `db create` holds the checkout (for example setup is still running), or a stale lock remains |
+| `lock-failed`    | the checkout lock could not be created (for example permissions)                                                                   |
+| `lease-records`  | a lease record (or the lease directory) cannot be read, so ownership cannot be established                                         |
+| `lease-config`   | a recorded lease's Neon profile (its `.env.local`, a saved profile, or global auth) cannot be resolved                             |
 
 Failures stopped part way (the step reports say what already happened; rerun to resume):
 `teardown-failed`, `docker-failed`, `leases-failed`, and `unlock-failed` (every step finished but
@@ -596,31 +617,32 @@ Exit codes: `0` retired (including Docker `unchecked`), `1` usage error (for exa
 ## Development values from 1Password
 
 Apps that are not on Vercel (Cloudflare apps, tools) can get their development values, such as
-third-party API keys for local development, from one 1Password item per project and stage. One machine-wide,
-read-only service account reads them for every project, so adding a project never needs a new
-service account.
+third-party API keys for local development, from one 1Password item per project and stage. One
+machine-wide, read-only service account reads them for every project, so adding a project never
+needs a new service account. (Names below are placeholders: `acme-dev` vault, `acme-app-dev` item,
+`acme-dev-values` service account.)
 
-**Layout.** A vault `dev-provisioning`; in it one item per project and stage, named `<project>-<stage>` (for example a Server item
-`acme-app-dev`, with
-a section "Environment"). Every text or concealed field is a variable: the field's title is the
-variable name (`[A-Za-z_][A-Za-z0-9_]*`). Notes, other field types, other titles, and empty fields
-are ignored with a notice; two fields with the same name fail the run. The repository points at
-its item:
+**Layout.** One vault for development values (`acme-dev`); in it one item per project and stage,
+named `<project>-<stage>` (for example a Server item `acme-app-dev`, with a section
+"Environment"). Every text or concealed field is a variable: the field's title is the variable
+name (`[A-Za-z_][A-Za-z0-9_]*`). Notes, other field types, other titles, and empty fields are
+ignored with a notice; two fields with the same name fail the run. The repository points at its
+item:
 
 ```jsonc
-"provision": { "env": "op://dev-provisioning/acme-app-dev" }
+"provision": { "env": "op://acme-dev/acme-app-dev" }
 ```
 
 **Owner setup, once:**
 
-1. In 1Password, create the vault `dev-provisioning`, and in it one item per project and stage (above).
-2. Create a service account `provision-dev` with read access to `dev-provisioning` only (1Password.com:
-   Developer → Service accounts → New service account, or
-   `op service-account create provision-dev --vault dev-provisioning:read_items`). Save its token.
+1. In 1Password, create the vault (`acme-dev`), and in it one item per project and stage (above).
+2. Create a service account (`acme-dev-values`) with read access to that vault only
+   (1Password.com: Developer → Service accounts → New service account, or
+   `op service-account create acme-dev-values --vault acme-dev:read_items`). Save its token.
 3. On each machine, store the token: `provision config dev-token set` (hidden prompt), or pipe it
    (`op read "op://<vault>/<item>/credential" | provision config dev-token set`); never pass it as
    an argument. `provision config dev-token status` shows what `env` will use.
-4. For each new project: add its item to `dev-provisioning` and `"env": "op://dev-provisioning/<item>"` to its
+4. For each new project: add its item to the vault and `"env": "op://acme-dev/<item>"` to its
    `package.json`. No new service account.
 
 ```bash
@@ -629,35 +651,62 @@ provision config dev-token status [--json]
 provision config dev-token remove    # then revoke the token in 1Password
 ```
 
+`status --json` prints one of (it never reads the token):
+
+```jsonc
+{ "auth": "environment" }                                                  // OP_SERVICE_ACCOUNT_TOKEN
+{ "auth": "stored", "storage": "encrypted", "file": "…/dev-service-account.cred" } // or "plain", "…/dev-service-account.token"
+{ "auth": "desktop", "account": "my.1password.com" }                       // macOS
+{ "auth": "none" }
+```
+
 The development token is **not** protected by the provision passphrase, unlike factory tokens:
 `provision env` must read it unattended (worktree tools, agents), and it can only read the
-`dev-provisioning` vault, whose values end up in plain `.env.local` files on the same machine anyway. It is stored
-under `${XDG_CONFIG_HOME:-~/.config}/provision/` with mode `0600`, encrypted with `systemd-creds
---user` where that is installed (`dev-service-account.cred`; a failing `systemd-creds` stores
-nothing) and otherwise as a plain file (`dev-service-account.token`, macOS). Under a coding agent,
-`set` and `remove` change nothing and exit 4 with the command for the human (agents must never hold
-the token, and removing it breaks every checkout's pull); `status` is open to agents.
+development vault, whose values end up in plain `.env.local` files on the same machine anyway. It
+is stored under `${XDG_CONFIG_HOME:-~/.config}/provision/` (an empty or relative
+`XDG_CONFIG_HOME` counts as unset; without an absolute `HOME` the command fails) with mode `0600`:
+encrypted with `systemd-creds --user` where that is supported (`dev-service-account.cred`), and as
+a plain file (`dev-service-account.token`) only when `systemd-creds` is not installed or rejects
+`--user` (systemd before 256, macOS). Any other `systemd-creds` failure stores nothing and leaves
+the stored token as it was. Under a coding agent, `set` and `remove` change nothing and exit 4
+with the command for the human (agents must never hold the token, and removing it breaks every
+checkout's pull); `status` is open to agents.
 
 **Authentication**, in order: `OP_SERVICE_ACCOUNT_TOKEN` in the environment; the stored token; on
 macOS, the 1Password desktop app (account `OP_ACCOUNT`, default `my.1password.com`; enable
 Settings → Developer → Integrate with other apps); otherwise none.
 
 **What `provision env` does** (after installing dependencies, before `provision.setup`, so setup
-sees the values): reads every field of the item with the 1Password SDK and writes the values into
-the app's `.env.local` (git-ignored and untracked, or the run fails; mode `0600`, atomic). It adds
-or updates only the item's keys, in place, and leaves every other line (keys the repository writes
-itself, such as a database port or a generated secret, and comments) as it is. `--env-conflict`
-decides about keys `.env.local` already sets differently: `overwrite` (default) updates them,
-`preserve` keeps them, `error` stops before setup, `ask` asks (and fails without a terminal).
-Values are quoted only when needed; a value no dotenv reader would read back unchanged (a
-multi-line value with quotes, backslashes, or `$`) is left out with a warning. Values are never
-printed; output names keys only.
+sees the values): reads every field of the item with the 1Password SDK (giving up after 60
+seconds) and writes the values into the app's `.env.local`.
 
-Without credentials, or when 1Password cannot be read (offline, revoked token, missing item),
-`env` warns (naming `provision config dev-token set`), changes nothing, still runs setup, and exits
-0, so repositories can fall back to their own defaults. Install-only runs (`--skip-vercel`) skip
-the pull. Vercel apps get their development values from Vercel: `provision.env` on a Vercel app
-fails before any change (declare `"platform": "cloudflare"` if the app is not on Vercel).
+- Right before writing, it checks again that the app directory, `.env.local`'s git-ignored and
+  untracked status, and the absence of symlinks are what they were before install (lifecycle
+  scripts run in between); otherwise the run fails and the file is left as it was.
+- It parses the file as a whole (multi-line quoted values, `export`, inline comments, CRLF) and
+  compares parsed values. It adds the item's new keys at the end (in the file's line-ending
+  style) and updates changed ones at their effective (last) declaration, keeping `export` and an
+  inline comment and removing earlier duplicates; every other line (keys the repository writes
+  itself, such as a database port or a generated secret, and comments) stays byte for byte.
+- `--env-conflict` decides about keys `.env.local` already sets differently: `overwrite`
+  (default) updates them, `preserve` keeps them, `error` stops before setup, `ask` asks (and fails
+  without a terminal).
+- A value is written only in a form every dotenv reader reads back exactly: Node's
+  `util.parseEnv` (`--env-file`) and the dotenv grammar (dotenv, Vite, Effect's
+  `ConfigProvider.fromDotEnv` used by Alchemy). It is quoted only when needed. A value with `$`
+  (Vite expands it), a carriage return, or quotes no form can keep is left out with a warning
+  naming the key; a merge that would change any other key is refused.
+- `ALLOW_E2E_DATABASE_RESET` is never written to `.env.local` (it is dropped with a warning, as
+  everywhere else in `env`).
+- The file is written atomically with mode `0600`, and an existing `.env.local` is made `0600`
+  even when no value changes. Values are never printed; output names keys only.
+
+Without credentials, or when 1Password cannot be read in time (offline, revoked token, missing
+item), `env` warns (naming `provision config dev-token set`), changes nothing, still runs setup,
+and exits 0, so repositories can fall back to their own defaults. Install-only runs
+(`--skip-vercel`) skip the pull. Vercel apps get their development values from Vercel:
+`provision.env` on a Vercel app fails before any change (declare `"platform": "cloudflare"` if the
+app is not on Vercel).
 
 ## `provision db`
 
@@ -694,7 +743,8 @@ provision db gc --dry-run                  # find leftovers
   and never printed.
 - **Leases** (`default`, `test`, …) record identifiers and paths, never secrets. `create` reuses a
   compatible live lease and refreshes its TTL; `release` re-verifies the exact branch before
-  deleting it.
+  deleting it. A standalone `create` holds the checkout lock (refused with "already using" while
+  `provision env` or `retire` runs on the checkout), so it never races a retirement.
 - **Attestation.** When `package.json` declares `provision.factory.neon.sandboxParent:
   "empty-baseline"`, `create`, `renew`, and `release` first verify that the profile points at the
   `<repo>-dev` project and its protected default `baseline` branch.
@@ -714,9 +764,9 @@ npx skills add magoz/provision -g         # all projects
 
 The skill is also included in the npm package, under `skills/provision/`.
 
-| Agents may run                                                                                        | Only a human runs (needs the passphrase)                                                         |
-| ----------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
-| `env`, `retire`, `db`, `contract`, `config list`, `config op-token status`, `config dev-token status` | `factory`, `config add`, `config verify`, `config op-token set`, `config dev-token set`/`remove` |
+| Agents may run                                                                                        | Only a human runs, with the passphrase                          | Only a human runs, no passphrase                  |
+| ----------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- | ------------------------------------------------- |
+| `env`, `retire`, `db`, `contract`, `config list`, `config op-token status`, `config dev-token status` | `factory`, `config add`, `config verify`, `config op-token set` | `config dev-token set`, `config dev-token remove` |
 
 `provision` detects coding agents from the environment variables they set (`AI_AGENT`,
 `CLAUDECODE`, `OPENCODE`, `CODEX_THREAD_ID`, `CURSOR_AGENT`, `GEMINI_CLI`, and others; the same
@@ -749,7 +799,7 @@ passphrase read from the terminal: an agent that hides its variables still canno
 ```json
 {
   "contractVersion": 1,
-  "provisionVersion": "0.4.1",
+  "provisionVersion": "<the installed version>",
   "commands": ["contract", "config", "factory", "env", "db", "retire"],
   "repoConfig": ["appDir", "platform", "env", "setup", "teardown", "factory"],
   "platforms": ["vercel", "cloudflare", "none"],
@@ -765,6 +815,8 @@ passphrase read from the terminal: an agent that hides its variables still canno
       "primary",
       "invalid-config",
       "locked",
+      "lock-failed",
+      "lease-records",
       "lease-config"
     ],
     "failures": ["teardown-failed", "docker-failed", "leases-failed", "unlock-failed"]
