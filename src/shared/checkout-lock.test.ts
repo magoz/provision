@@ -1,10 +1,11 @@
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { mkdir, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { describe, expect, it } from '@effect/vitest'
 import { Duration, Effect, Fiber, Layer, Option } from 'effect'
 import { captureOutput } from '../testing/console.ts'
+import { scriptedProcessLayer, type Invocation } from '../testing/scripted-process.ts'
 import { nodeTestLayer, temporaryDirectory } from '../testing/temporary.ts'
 import {
   LockHost,
@@ -13,6 +14,7 @@ import {
   parseNestedMarker,
   parsePositiveInteger,
   procStatFields,
+  psProcessStart,
   releaseCheckoutLock,
   walkAncestors,
   withCheckoutLock,
@@ -192,7 +194,7 @@ describe('checkout lock', () => {
       'env',
       host([envPid], [envPid]),
       true,
-      /pid 4242 on host other-host.*cannot check that process.*rm -r '\//
+      /^the lock \/.*provision-env\.lock on .* was taken on another host, other-host, by provision env \(pid 4242 on other-host, .*\); this host cannot check those processes\. Only after verifying on other-host that neither that process nor a provision db create joined to it is running, remove the lock by hand, then rerun: rm -r '\/.*provision-env\.lock'$/
     ],
     [
       'a dead env run',
@@ -280,6 +282,56 @@ describe('checkout lock', () => {
     })
   )
 
+  for (const [name, change] of [
+    [
+      'another run took it',
+      (lock: string) =>
+        writeFileSync(
+          join(lock, 'owner.json'),
+          JSON.stringify({
+            kind: 'retire',
+            pid: 4343,
+            processStart: startOf(4343),
+            host: 'test-host',
+            startedAt: '2026-12-01T10:05:00.000Z',
+            token: 'a-later-acquisition'
+          })
+        )
+    ],
+    [
+      'its holder began releasing it',
+      (lock: string) => renameSync(join(lock, 'owner.json'), join(lock, 'releasing.json'))
+    ]
+  ] as const) {
+    it.live(`never calls a lock stale when ${name} while it was checked`, () =>
+      Effect.gen(function* () {
+        const { repo, lock } = yield* checkout
+        yield* recordedLock(lock, 'env', envPid)
+        const hostShape: LockHostShape = {
+          ...host([], []),
+          isAlive: pid => {
+            // Between reading the holder record and concluding it is stale.
+            if (pid === envPid) change(lock)
+
+            return false
+          }
+        }
+
+        const error = yield* run(
+          hostShape,
+          withCheckoutLock(repo, 'retire', Effect.void).pipe(Effect.flip)
+        )
+
+        expect(error.reason).toBe('held')
+        expect(error.message).toMatch(
+          /^the lock \/.*provision-env\.lock on .* changed hands while it was checked \(provision env \(pid 4242, .*\) recorded it before\); retry$/
+        )
+        expect(error.message).not.toContain('rm -r')
+        expect(error.message).not.toContain('stale')
+      })
+    )
+  }
+
   it.live('refuses to join once the env run began releasing', () =>
     Effect.gen(function* () {
       const { repo, lock } = yield* checkout
@@ -355,7 +407,7 @@ describe('checkout lock', () => {
 
       expect(error?.reason).toBe('failed')
       expect(error?.message).toContain('provision db create (pid 6000) started by setup')
-      expect(error?.message).toContain('renamed to releasing.json')
+      expect(error?.message).toContain('(its holder record kept as releasing.json)')
       expect(error?.message).toContain(`kill 6000), then remove the lock by hand: rm -r '${lock}'`)
       expect(yield* entries(lock)).toEqual([marker(6000), 'releasing.json'])
     })
@@ -427,6 +479,79 @@ describe('checkout lock', () => {
 
       expect(late).toBe(true)
       expect(yield* exists(lock)).toBe(false)
+    })
+  )
+
+  it.live('restores the holder record when a late join outlasts the deadline', () =>
+    Effect.gen(function* () {
+      const { repo, lock } = yield* checkout
+      let late = false
+      const hostShape: LockHostShape = {
+        ...host([], []),
+        pid: envPid,
+        isAlive: pid => {
+          // A join that appears after the first pass and keeps running.
+          if (pid === 6001 && !late) {
+            late = true
+            mkdirSync(join(lock, marker(6003)))
+          }
+
+          return pid === envPid || pid === 6003
+        }
+      }
+      const held = yield* run(hostShape, acquireCheckoutLock(repo, lock, 'env'))
+      yield* Effect.promise(() => mkdir(join(lock, marker(6001))))
+
+      let error: CheckoutLockError | undefined
+      yield* captureOutput(
+        run(hostShape, releaseCheckoutLock(held, Duration.millis(300))).pipe(
+          Effect.flip,
+          Effect.map(failure => {
+            error = failure
+          })
+        )
+      )
+
+      expect(late).toBe(true)
+      expect(error?.reason).toBe('failed')
+      expect(error?.message).toContain('provision db create (pid 6003) started by setup')
+      expect(error?.message).toContain('(its holder record kept as releasing.json)')
+      expect(yield* entries(lock)).toEqual([marker(6003), 'releasing.json'])
+      const record = yield* Effect.promise(() => readFile(join(lock, 'releasing.json'), 'utf8'))
+      expect(JSON.parse(record)).toEqual(held.owner)
+    })
+  )
+
+  it.live('prints a release failure that would otherwise hide behind a failed run', () =>
+    Effect.gen(function* () {
+      const { repo, lock } = yield* checkout
+      let error: unknown
+
+      const output = yield* captureOutput(
+        run(
+          host([], []),
+          withCheckoutLock(
+            repo,
+            'retire',
+            Effect.promise(() =>
+              writeFile(join(lock, 'owner.json'), JSON.stringify({ token: 'another-acquisition' }))
+            ).pipe(Effect.andThen(Effect.fail('the run failed')))
+          )
+        ).pipe(
+          Effect.flip,
+          Effect.map(failure => {
+            error = failure
+          })
+        )
+      )
+
+      expect(error).toBe('the run failed')
+      expect(output.stderr).toEqual([
+        expect.stringMatching(
+          /^provision: cannot release provision lock .*: its owner\.json is missing or records another acquisition than this run's; left in place$/
+        )
+      ])
+      expect(yield* exists(lock)).toBe(true)
     })
   )
 
@@ -529,6 +654,26 @@ describe('process identity', () => {
         reason: 'the ancestors of pid 4242 form a cycle'
       })
       expect(yield* walkAncestors(0, parents({}))).toMatchObject({ kind: 'partial', pids: [] })
+    })
+  )
+
+  it.effect('reads a start time with ps in the C locale and UTC, whatever the caller’s', () =>
+    Effect.gen(function* () {
+      const invocations: Array<Invocation> = []
+      const layer = scriptedProcessLayer(
+        ({ args }) =>
+          args.at(-1) === '4242' ? { stdout: 'Tue Dec  1 10:00:00 2026\n' } : { exitCode: 1 },
+        invocations
+      )
+
+      expect(yield* psProcessStart(4242).pipe(Effect.provide(layer))).toEqual(
+        Option.some('Tue Dec  1 10:00:00 2026')
+      )
+      expect(yield* psProcessStart(4343).pipe(Effect.provide(layer))).toEqual(Option.none())
+      expect(invocations.map(({ command, args, env }) => ({ command, args, env }))).toEqual([
+        { command: 'ps', args: ['-o', 'lstart=', '-p', '4242'], env: { LC_ALL: 'C', TZ: 'UTC' } },
+        { command: 'ps', args: ['-o', 'lstart=', '-p', '4343'], env: { LC_ALL: 'C', TZ: 'UTC' } }
+      ])
     })
   )
 

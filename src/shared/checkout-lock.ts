@@ -9,6 +9,7 @@ import {
   Data,
   Duration,
   Effect,
+  Exit,
   FileSystem,
   Option,
   Path,
@@ -113,7 +114,10 @@ const isAlive = (pid: number) => {
   }
 }
 
-/** The whole trimmed `text` as a positive integer; anything else (a prefix included) is `undefined`. */
+/**
+ * The whole trimmed `text` as a positive integer; anything else (a prefix included) is
+ * `undefined`.
+ */
 export const parsePositiveInteger = (text: string) => {
   const trimmed = text.trim()
 
@@ -153,8 +157,13 @@ const linuxProcessStart = (pid: number) =>
       : Option.none<string>()
   })
 
-const psProcessStart = (pid: number) =>
-  capture('ps', ['-o', 'lstart=', '-p', String(pid)], { env: { LC_ALL: 'C' } }).pipe(
+/**
+ * `ps -o lstart=` (macOS and other non-Linux hosts). It prints local time, so the C locale and UTC
+ * keep the identity the same whatever the caller's locale and timezone (the rest of the
+ * environment is inherited).
+ */
+export const psProcessStart = (pid: number) =>
+  capture('ps', ['-o', 'lstart=', '-p', String(pid)], { env: { LC_ALL: 'C', TZ: 'UTC' } }).pipe(
     Effect.map(result => {
       const start = result.stdout.trim()
 
@@ -279,6 +288,22 @@ const readRecord = (lockDirectory: string, name: string) =>
     return Schema.decodeUnknownOption(LockOwnerFromJson)(content)
   })
 
+/**
+ * The lock's holder: `owner.json`, else `releasing.json` (`finishing`: its release has begun);
+ * `None` when neither is readable.
+ */
+const holderRecord = (lockDirectory: string) =>
+  Effect.gen(function* () {
+    const owner = yield* readRecord(lockDirectory, ownerName)
+
+    if (Option.isSome(owner)) return Option.some({ owner: owner.value, finishing: false })
+
+    return Option.map(yield* readRecord(lockDirectory, releasingName), releasing => ({
+      owner: releasing,
+      finishing: true
+    }))
+  })
+
 const nestedPrefix = 'nested.'
 
 /** A `db create` joined to the `env` run holding the lock. */
@@ -343,18 +368,17 @@ const pidList = (markers: ReadonlyArray<NestedMarker>) =>
 
 /**
  * Why the lock is held: starting (no holder recorded yet), in use, finishing (`releasing.json`),
- * or a `db create` joined to it still running; only a lock whose recorded holder is gone and that
- * no live `db create` joined is called stale, with the command (absolute path) to remove it.
+ * or a `db create` joined to it still running; only a lock whose recorded holder is gone, that no
+ * live `db create` joined, and that still records the same acquisition once that is established is
+ * called stale, with the command (absolute path) to remove it. A lock taken on another host is
+ * never called stale: the operator must check that host before removing it.
  */
 const heldError = (repo: string, lockDirectory: string) =>
   Effect.gen(function* () {
     const host = yield* LockHost
-    const owner = yield* readRecord(lockDirectory, ownerName)
-    const releasing = Option.isSome(owner)
-      ? Option.none<LockOwner>()
-      : yield* readRecord(lockDirectory, releasingName)
-    const record = Option.isSome(owner) ? owner : releasing
-    const finishing = Option.isNone(owner) && Option.isSome(releasing)
+    const observed = yield* holderRecord(lockDirectory)
+    const record = Option.map(observed, ({ owner }) => owner)
+    const finishing = Option.isSome(observed) && observed.value.finishing
     const markers = yield* inspectMarkers(lockDirectory)
     const live = Option.match(markers, { onNone: () => [], onSome: inspected => inspected.live })
     const joined =
@@ -370,12 +394,12 @@ const heldError = (repo: string, lockDirectory: string) =>
         Effect.succeed(
           `a provision run is starting on ${repo} (its lock ${lockDirectory} records no holder yet)${joined}; wait a moment and retry. If this persists while no provision process runs on this checkout, see "Stale lock" in the provision README`
         ),
-      onSome: ({ kind, pid, host: ownerHost, startedAt, processStart: ownerStart }) =>
+      onSome: ({ kind, pid, host: ownerHost, startedAt, processStart: ownerStart, token }) =>
         Effect.gen(function* () {
           const holder = `provision ${kind} (pid ${pid}, started ${startedAt})`
 
           if (ownerHost !== host.hostname) {
-            return `provision ${kind} (pid ${pid} on host ${ownerHost}, started ${startedAt}) ${finishing ? 'is finishing on' : 'is already using'} ${repo}; this host cannot check that process: if it is not running there, remove the stale lock by hand, then rerun: ${removal}`
+            return `the lock ${lockDirectory} on ${repo} was taken on another host, ${ownerHost}, by provision ${kind} (pid ${pid} on ${ownerHost}, started ${startedAt})${finishing ? ', which was releasing it' : ''}; this host cannot check those processes. Only after verifying on ${ownerHost} that neither that process nor a provision db create joined to it is running, remove the lock by hand, then rerun: ${removal}`
           }
 
           if (yield* isRunning(pid, ownerStart)) {
@@ -390,6 +414,18 @@ const heldError = (repo: string, lockDirectory: string) =>
 
           if (live.length > 0) {
             return `provision db create (pid ${pidList(live)}) is still running on ${repo}, joined to ${holder}, which is no longer running; wait for it to finish and retry`
+          }
+
+          // The holder may have released the lock and another run taken it since the first read:
+          // only the same acquisition, in the same state, is stale.
+          const now = yield* holderRecord(lockDirectory)
+
+          if (
+            Option.isNone(now) ||
+            now.value.owner.token !== token ||
+            now.value.finishing !== finishing
+          ) {
+            return `the lock ${lockDirectory} on ${repo} changed hands while it was checked (${holder} recorded it before); retry`
           }
 
           return `${holder} left a stale lock on ${repo}: that process is no longer running${finishing ? ' (it was releasing the lock)' : ''}, and no provision db create joined to it is. Remove the lock by hand, then rerun: ${removal}`
@@ -457,9 +493,16 @@ export const nestedWaitLimit = Duration.minutes(10)
 
 /**
  * Waits until no live `db create` is joined to this run (markers of finished processes are
- * removed; one already gone counts as removed), at most until `deadline`.
+ * removed; one already gone counts as removed), at most until `deadline`. Before it fails, it runs
+ * `keepRecord`, which makes sure the lock still names its holder in `releasing.json` (whether it
+ * does is part of the deadline message).
  */
-const awaitNested = (lock: CheckoutLock, deadline: number, waitLimit: Duration.Duration) =>
+const awaitNested = <R>(
+  lock: CheckoutLock,
+  deadline: number,
+  waitLimit: Duration.Duration,
+  keepRecord: Effect.Effect<boolean, never, R>
+) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem
     const path = yield* Path.Path
@@ -467,10 +510,14 @@ const awaitNested = (lock: CheckoutLock, deadline: number, waitLimit: Duration.D
     let announced = ''
 
     const failed = (message: string) =>
-      new CheckoutLockError({
-        reason: 'failed',
-        message: `cannot release provision lock ${directory}: ${message}`
-      })
+      Effect.flatMap(
+        keepRecord,
+        () =>
+          new CheckoutLockError({
+            reason: 'failed',
+            message: `cannot release provision lock ${directory}: ${message}`
+          })
+      )
 
     while (true) {
       const markers = yield* inspectMarkers(directory)
@@ -480,7 +527,7 @@ const awaitNested = (lock: CheckoutLock, deadline: number, waitLimit: Duration.D
       for (const marker of markers.value.gone) {
         yield* fs
           .remove(path.join(directory, marker.entry), { recursive: true, force: true })
-          .pipe(Effect.mapError(() => failed(`cannot remove ${marker.entry}`)))
+          .pipe(Effect.catch(() => failed(`cannot remove ${marker.entry}`)))
       }
 
       const { live } = markers.value
@@ -497,9 +544,13 @@ const awaitNested = (lock: CheckoutLock, deadline: number, waitLimit: Duration.D
       }
 
       if ((yield* Clock.currentTimeMillis) >= deadline) {
+        const record = (yield* keepRecord)
+          ? `its holder record kept as ${releasingName}`
+          : `its holder record could not be written to ${releasingName}, so refusals will call it starting`
+
         return yield* new CheckoutLockError({
           reason: 'failed',
-          message: `provision db create (pid ${pids}) started by setup is still running after ${Duration.format(waitLimit)}; the checkout lock ${directory} is left in place (its holder record renamed to ${releasingName}), so nothing else runs on the checkout. Stop that process (kill ${live.map(marker => marker.pid).join(' ')}), then remove the lock by hand: rm -r ${shellQuote(directory)}`
+          message: `provision db create (pid ${pids}) started by setup is still running after ${Duration.format(waitLimit)}; the checkout lock ${directory} is left in place (${record}), so nothing else runs on the checkout. Stop that process (kill ${live.map(marker => marker.pid).join(' ')}), then remove the lock by hand: rm -r ${shellQuote(directory)}`
         })
       }
 
@@ -532,7 +583,8 @@ const removeLockDirectory = (directory: string) =>
  * `db create` can join any more, and refusals still name this run), waits for every joined
  * `db create` to finish (at most `waitLimit`; then it fails and leaves the lock), and removes the
  * directory. An entry appearing meanwhile (a late join, refused by its own owner check) gets one
- * more wait-and-remove pass; anything still left fails closed, with the holder record restored.
+ * more wait-and-remove pass (within the same deadline); if that pass fails or anything is still
+ * left, it fails closed with the holder record restored to `releasing.json`.
  */
 export const releaseCheckoutLock = (
   lock: CheckoutLock,
@@ -564,21 +616,28 @@ export const releaseCheckoutLock = (
       .pipe(Effect.mapError(() => failed(`cannot rename ${ownerName} to ${releasingName}`)))
 
     const deadline = (yield* Clock.currentTimeMillis) + Duration.toMillis(waitLimit)
+    // Puts the holder record back once `releasing.json` was removed, so a lock left in place still
+    // names its holder; whether that worked.
+    const restoreRecord = writePrivately(releasingFile, `${JSON.stringify(lock.owner)}\n`).pipe(
+      Effect.as(true),
+      Effect.orElseSucceed(() => false)
+    )
 
-    yield* awaitNested(lock, deadline, waitLimit)
+    // `releasing.json` is still there (renamed above).
+    yield* awaitNested(lock, deadline, waitLimit, Effect.succeed(true))
     yield* fs
       .remove(releasingFile, { force: true })
       .pipe(Effect.mapError(() => failed(`cannot remove ${releasingName}`)))
 
     if ((yield* removeLockDirectory(directory)) === 'removed') return
 
-    yield* awaitNested(lock, deadline, waitLimit)
+    yield* awaitNested(lock, deadline, waitLimit, restoreRecord)
 
     if ((yield* removeLockDirectory(directory)) === 'removed') return
 
     const left = yield* fs.readDirectory(directory).pipe(Effect.orElseSucceed(() => []))
 
-    yield* writePrivately(releasingFile, `${JSON.stringify(lock.owner)}\n`).pipe(Effect.ignore)
+    yield* restoreRecord
 
     return yield* failed(
       `it still holds ${left.join(', ') || 'unknown entries'}; left in place. Once no provision process runs on this checkout, remove it by hand: rm -r ${shellQuote(directory)}`
@@ -662,7 +721,8 @@ const releaseHold = (hold: CheckoutHold) =>
 /**
  * Runs `use` holding `acquire`: acquisition and the release finalizer are registered atomically,
  * so an interruption can never leave the lock behind. A release failure fails a successful `use`;
- * it never replaces a failure of `use`. Only the release's typed failure is captured.
+ * it never replaces a failure of `use`, and is printed to stderr instead. Only the release's typed
+ * failure is captured.
  */
 const holding = <A, E, R, E2, R2>(
   acquire: Effect.Effect<CheckoutHold, E2, R2>,
@@ -674,12 +734,16 @@ const holding = <A, E, R, E2, R2>(
     const result = yield* Effect.acquireUseRelease(
       acquire,
       () => use,
-      hold =>
-        Effect.result(releaseHold(hold)).pipe(
-          Effect.map(outcome => {
-            released = outcome
-          })
-        )
+      (hold, exit) =>
+        Effect.gen(function* () {
+          const outcome = yield* Effect.result(releaseHold(hold))
+
+          released = outcome
+
+          if (Exit.isFailure(exit) && Result.isFailure(outcome)) {
+            yield* Console.error(`provision: ${outcome.failure.message}`)
+          }
+        })
     )
 
     if (Result.isFailure(released)) return yield* Effect.fail(released.failure)

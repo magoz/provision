@@ -119,10 +119,12 @@ since labelled containers may remain.
   link check holds the checkout; `error` says which state it found (from the lock's `owner.json`,
   or `releasing.json` while a run finishes): **starting** (no holder recorded yet), **in use**,
   **finishing** (the holder is releasing the lock), or a `db create` started by `env`'s setup
-  still running (its live `nested.*` marker). In each of these, wait and rerun. Only when `error`
-  calls the lock **stale** (its recorded holder is no longer running, and no joined `db create`
-  is) does it print the removal command, with the lock's absolute path: give it to the human; they
-  run it. A lock that stays "starting" with no `provision` process running: the human removes it
+  still running (its live `nested.*` marker), or the lock **changed hands** while it was checked.
+  In each of these, wait and rerun. Only when `error` calls the lock **stale** (its recorded holder
+  is no longer running, and no joined `db create` is) does it print the removal command, with the
+  lock's absolute path: give it to the human; they run it. A lock **taken on another host** (named
+  in `error`) also prints it: the human runs it only after verifying on that host that neither the
+  holder nor a joined `db create` is running. A lock that stays "starting" with no `provision` process running: the human removes it
   with `rm -r "$(git -C <checkout> rev-parse --path-format=absolute --git-path provision-env.lock)"`.
   Never remove the lock yourself.
 - **`lease-records`**: a lease record cannot be read or is filed under the wrong name. Give the
@@ -190,7 +192,8 @@ while `env`, `retire`, or another `db create` runs there; inside the repository'
 `provision.setup` (run by `provision env`) it joins that run instead (`env` waits for it at most
 10 minutes before releasing the lock; past that it fails, leaves the lock, and names the pids to
 stop). A refusal that says starting, finishing, or a joined `db create` running means wait and
-retry; only one that calls the lock stale prints the removal command: give it to the human.
+retry; only one that calls the lock stale, or taken on another host, prints the removal command:
+give it to the human.
 
 `provision retire` releases every lease of a worktree before it is deleted. Branches expire on
 their own after their TTL; `provision db gc --dry-run` lists stale ones. A database whose TTL ran

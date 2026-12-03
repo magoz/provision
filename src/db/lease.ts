@@ -231,7 +231,8 @@ export const allLeases = Effect.gen(function* () {
  * record that does not decode, or one filed under another identity than the worktree and lease it
  * names means ownership cannot be established (for `provision retire`, which must not miss a lease
  * of the checkout it cleans up). A record removed between listing and reading (a concurrent
- * `release` of another checkout) is simply gone; a dangling symlink is not, and fails. `allLeases` stays lenient for listing.
+ * `release` of another checkout) is simply gone; a dangling symlink is not, and fails.
+ * `allLeases` stays lenient for listing.
  */
 export const allLeasesStrict = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem
