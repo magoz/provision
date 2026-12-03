@@ -26,13 +26,15 @@ const linux: DevAuthHost = { env: {}, platform: 'linux' }
 /**
  * A systemd-creds stand-in: `supported` stores its input as the "encrypted" file; `not-installed`
  * has no executable; `no-user` is an older systemd rejecting `--user`; `broken` cannot be run;
- * `encrypt-exits` / `encrypt-broken` fail only the encryption.
+ * `probe-exits` fails the probe for another reason; `encrypt-exits` / `encrypt-broken` fail only
+ * the encryption.
  */
 type Creds =
   | 'supported'
   | 'not-installed'
   | 'no-user'
   | 'broken'
+  | 'probe-exits'
   | 'encrypt-exits'
   | 'encrypt-broken'
 
@@ -44,7 +46,17 @@ const fakeCreds = (invocations: Array<Invocation>, creds: Creds) =>
 
     const [, verb] = invocation.args
 
-    if (verb === '--help') return creds === 'no-user' ? { exitCode: 1 } : undefined
+    if (verb === '--help') {
+      if (invocation.env?.['LC_ALL'] !== 'C') return { exitCode: 3, stderr: 'localized' }
+      if (creds === 'no-user') {
+        return { exitCode: 1, stderr: "systemd-creds: unrecognized option '--user'\n" }
+      }
+      if (creds === 'probe-exits') {
+        return { exitCode: 1, stderr: 'Failed to connect to user scope bus: No medium found\n' }
+      }
+
+      return undefined
+    }
     if (creds === 'no-user') return { exitCode: 1 }
 
     if (verb === 'encrypt') {
@@ -129,7 +141,7 @@ describe('development token', () => {
     )
   }
 
-  for (const creds of ['broken', 'encrypt-exits', 'encrypt-broken'] as const) {
+  for (const creds of ['broken', 'probe-exits', 'encrypt-exits', 'encrypt-broken'] as const) {
     it.live(`stores nothing and keeps both stored forms when systemd-creds is ${creds}`, () =>
       Effect.gen(function* () {
         const { directory, layer } = yield* setup(creds)

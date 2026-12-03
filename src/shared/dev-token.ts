@@ -18,8 +18,8 @@ import {
  * the development vault, whose values already live in plain `.env.local` files on this host.
  *
  * Stored under `${XDG_CONFIG_HOME:-~/.config}/provision/`, mode `0600`: encrypted with
- * `systemd-creds --user` where it is installed (`dev-service-account.cred`), otherwise a plain
- * file (`dev-service-account.token`, macOS).
+ * `systemd-creds --user` where it is supported (`dev-service-account.cred`), otherwise a plain
+ * file (`dev-service-account.token`: macOS, or systemd before 256).
  */
 export class DevTokenLocation extends Context.Service<
   DevTokenLocation,
@@ -85,9 +85,10 @@ const removeIfPresent = (file: string) =>
 /**
  * Stores the token (it reaches `systemd-creds` through stdin, never argv). It is encrypted with
  * `systemd-creds --user` when that is supported; a plain `0600` file is only the fallback when
- * `systemd-creds` is not installed or does not support `--user` (systemd before 256). Any other
- * failure stores nothing and leaves both stored forms as they were: the encryption goes to a
- * temporary file renamed over the old one only on success.
+ * `systemd-creds` is not installed or rejects `--user` as an unrecognized option (systemd before
+ * 256). Any other failure, including an unexplained failure of the probe, stores nothing and
+ * leaves both stored forms as they were: the encryption goes to a temporary file renamed over the
+ * old one only on success.
  */
 export const storeDevToken = (token: Redacted.Redacted<string>) =>
   Effect.gen(function* () {
@@ -102,7 +103,8 @@ export const storeDevToken = (token: Redacted.Redacted<string>) =>
 
     if (support === 'broken') {
       return yield* new DevTokenError({
-        message: 'systemd-creds could not be run; nothing stored'
+        message:
+          'systemd-creds --user could not be run or failed for an unknown reason; nothing stored'
       })
     }
 

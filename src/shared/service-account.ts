@@ -52,17 +52,33 @@ const run = (args: ReadonlyArray<string>, input?: string) =>
   )
 
 /**
- * Whether per-user credentials (`systemd-creds --user`, systemd 256 and later) can be used:
- * `unavailable` when `systemd-creds` is not installed or rejects `--user` (older systemd), probed
- * with a harmless `--user --help`; `broken` when it could not be run at all.
+ * What `systemd-creds` prints for an option it does not know (getopt, in the C locale), the only
+ * positive evidence that it predates `--user`.
  */
-export const userCredentialsSupport = run(['--user', '--help']).pipe(
-  Effect.map(outcome =>
-    outcome.kind === 'ok'
+const rejectsUserOption = (stderr: string) =>
+  /unrecognized option '--user'|unrecognized option: user|unknown option.*--user/i.test(stderr)
+
+/**
+ * Whether per-user credentials (`systemd-creds --user`, systemd 256 and later) can be used,
+ * probed with a harmless `--user --help`: `unavailable` only on positive evidence, when
+ * `systemd-creds` is not installed or rejects `--user` as an unrecognized option (older systemd);
+ * `broken` for anything else (it could not be run, or failed for another reason), so a working
+ * installation in a bad state never downgrades storage to a plain file.
+ */
+export const userCredentialsSupport = capture('systemd-creds', ['--user', '--help'], {
+  env: { LC_ALL: 'C' }
+}).pipe(
+  Effect.map(result =>
+    result.exitCode === 0
       ? ('supported' as const)
-      : outcome.kind === 'broken'
-        ? ('broken' as const)
-        : ('unavailable' as const)
+      : rejectsUserOption(result.stderr)
+        ? ('unavailable' as const)
+        : ('broken' as const)
+  ),
+  Effect.catchTag('ProcessError', error =>
+    Effect.succeed(
+      error.failure.kind === 'not-found' ? ('unavailable' as const) : ('broken' as const)
+    )
   )
 )
 
