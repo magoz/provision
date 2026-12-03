@@ -1,5 +1,11 @@
 import { Data, Effect, FileSystem, Option, Redacted } from 'effect'
-import { capture } from '../shared/process.ts'
+import {
+  decryptCredential,
+  encryptCredential,
+  environmentToken,
+  readServiceAccountToken,
+  serviceAccountTokenVariable
+} from '../shared/service-account.ts'
 import { Passphrase } from './passphrase.ts'
 import { RegistryLocation } from './registry.ts'
 import { seal, unseal } from './sealed.ts'
@@ -23,7 +29,7 @@ const credentialName = (factory: string) => `provision-op-${factory}`
 
 const credentialPattern = /^op-service-account\.([a-z][a-z0-9-]{0,31})\.cred$/
 
-export const serviceAccountTokenVariable = 'OP_SERVICE_ACCOUNT_TOKEN'
+export { serviceAccountTokenVariable }
 
 const registryDirectory = Effect.gen(function* () {
   const { file } = yield* RegistryLocation
@@ -50,17 +56,16 @@ export const storedTokenFactories = Effect.gen(function* () {
 })
 
 /** Service-account tokens are `ops_` followed by an encoded payload. */
-export const parseServiceAccountToken = (value: string) => {
-  const token = value.trim()
-
-  return /^ops_[A-Za-z0-9_-]{20,}={0,2}$/.test(token)
-    ? Effect.succeed(Redacted.make(token))
-    : Effect.fail(
+export const parseServiceAccountToken = (value: string) =>
+  Option.match(readServiceAccountToken(value), {
+    onNone: () =>
+      Effect.fail(
         new OpCredentialError({
           message: 'not a 1Password service-account token (expected ops_…)'
         })
-      )
-}
+      ),
+    onSome: Effect.succeed
+  })
 
 const unavailable = () =>
   new OpCredentialError({
@@ -70,15 +75,11 @@ const unavailable = () =>
 
 const decryptSealed = (factory: string, file: string) =>
   Effect.gen(function* () {
-    const result = yield* capture('systemd-creds', [
-      '--user',
-      'decrypt',
-      `--name=${credentialName(factory)}`,
-      file,
-      '-'
-    ]).pipe(Effect.mapError(unavailable))
+    const result = yield* decryptCredential(credentialName(factory), file)
 
-    if (result.exitCode !== 0) {
+    if (result.kind === 'unavailable') return yield* unavailable()
+
+    if (result.kind === 'failed') {
       return yield* new OpCredentialError({
         message: `cannot decrypt ${file} (exit ${result.exitCode}); store the token again with \`provision config op-token set --factory ${factory}\``
       })
@@ -138,13 +139,11 @@ export const storeServiceAccountToken = (factory: string, token: Redacted.Redact
       .makeDirectory(file.slice(0, file.lastIndexOf('/')), { recursive: true })
       .pipe(Effect.mapError(() => new OpCredentialError({ message: `cannot create ${file}` })))
 
-    const result = yield* capture(
-      'systemd-creds',
-      ['--user', 'encrypt', `--name=${credentialName(factory)}`, '-', file],
-      { input: sealed }
-    ).pipe(Effect.mapError(unavailable))
+    const result = yield* encryptCredential(credentialName(factory), file, sealed)
 
-    if (result.exitCode !== 0) {
+    if (result.kind === 'unavailable') return yield* unavailable()
+
+    if (result.kind === 'failed') {
       return yield* new OpCredentialError({
         message: `systemd-creds could not encrypt the token (exit ${result.exitCode})`
       })
@@ -188,9 +187,7 @@ export const opAuthKind = (factory: string) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem
 
-    if ((process.env[serviceAccountTokenVariable] ?? '').trim() !== '') {
-      return 'environment' satisfies OpAuthKind
-    }
+    if (Option.isSome(environmentToken())) return 'environment' satisfies OpAuthKind
 
     const file = yield* opCredentialFile(factory)
     const exists = yield* fs.exists(file).pipe(Effect.orElseSucceed(() => false))
@@ -214,9 +211,7 @@ export const resolveOpAuth = (factory: string) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem
 
-    if ((process.env[serviceAccountTokenVariable] ?? '').trim() !== '') {
-      return { kind: 'environment' } satisfies OpAuthSource
-    }
+    if (Option.isSome(environmentToken())) return { kind: 'environment' } satisfies OpAuthSource
 
     const file = yield* opCredentialFile(factory)
     const exists = yield* fs.exists(file).pipe(Effect.orElseSucceed(() => false))
