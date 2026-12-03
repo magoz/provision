@@ -3,7 +3,7 @@ import { Prompt } from 'effect/cli'
 import type { Lease } from '../db/domain.ts'
 import { readLease, writeLease } from '../db/lease.ts'
 import { createLease, releaseLease } from '../db/operations.ts'
-import { acquireCheckoutLock, checkoutLockPath } from '../shared/checkout-lock.ts'
+import { acquireCheckoutLock, checkoutLockPath, withCheckoutLock } from '../shared/checkout-lock.ts'
 import { gitOutput } from '../shared/git.ts'
 import { readPrivately, writePrivately } from '../shared/private-file.ts'
 import { inherit } from '../shared/process.ts'
@@ -313,16 +313,22 @@ export const provisionEnvironment = (options: EnvOptions) =>
         return
       }
 
-      yield* ensureProvisionPaths(directory, ['.vercel/project.json'])
-      yield* ensureSecretPath(repo, vercelLinkRelative)
-      yield* ensureVercelLink({
-        directory,
-        appDir,
-        checkout: repo,
-        source: options.source,
-        vercelProject: undefined
-      })
-      yield* readVercelIdentity(path.join(directory, '.vercel', 'project.json'))
+      // Reusing a sibling's link writes `.vercel/project.json`: under the checkout lock, like env.
+      yield* withCheckoutLock(
+        repo,
+        Effect.gen(function* () {
+          yield* ensureProvisionPaths(directory, ['.vercel/project.json'])
+          yield* ensureSecretPath(repo, vercelLinkRelative)
+          yield* ensureVercelLink({
+            directory,
+            appDir,
+            checkout: repo,
+            source: options.source,
+            vercelProject: undefined
+          })
+          yield* readVercelIdentity(path.join(directory, '.vercel', 'project.json'))
+        })
+      ).pipe(Effect.catchTag('CheckoutLockError', error => Effect.fail(fail(error.message))))
       yield* Console.log(`provision env: Vercel app (${detection.evidence}); link ok`)
 
       return
@@ -495,8 +501,12 @@ export const provisionEnvironment = (options: EnvOptions) =>
         )
       })
 
+    // Only a Vercel pull or a database lease touches `.env.local` and `.env.test` here; other runs
+    // never read them (the 1Password merge reads `.env.local` itself, right before writing).
+    const touchesEnvFiles = !skipVercel || database
+
     const operation = Effect.gen(function* () {
-      if (!skipVercel || database) {
+      if (touchesEnvFiles) {
         yield* ensureProvisionPaths(directory, ['.env.local', '.env.test', '.vercel/project.json'])
         yield* ensureSecretPath(repo, localRelative)
         yield* ensureSecretPath(repo, testRelative)
@@ -507,8 +517,12 @@ export const provisionEnvironment = (options: EnvOptions) =>
         yield* ensureSecretPath(repo, localRelative)
       }
 
-      const localBefore = yield* readPrivately(localEnvFile).pipe(io('cannot read .env.local'))
-      const testBefore = yield* readPrivately(testEnvFile).pipe(io('cannot read .env.test'))
+      const localBefore = touchesEnvFiles
+        ? yield* readPrivately(localEnvFile).pipe(io('cannot read .env.local'))
+        : undefined
+      const testBefore = touchesEnvFiles
+        ? yield* readPrivately(testEnvFile).pipe(io('cannot read .env.test'))
+        : undefined
       const localExists = localBefore !== undefined
       const testExists = testBefore !== undefined
 
@@ -531,8 +545,10 @@ export const provisionEnvironment = (options: EnvOptions) =>
 
       if (pullVercel) yield* pullEnvironments(localExists, testExists)
 
-      const currentLocal = yield* readPrivately(localEnvFile).pipe(io('cannot read .env.local'))
-      yield* ensureNoLocalResetConsent(currentLocal ?? '')
+      if (touchesEnvFiles) {
+        const currentLocal = yield* readPrivately(localEnvFile).pipe(io('cannot read .env.local'))
+        yield* ensureNoLocalResetConsent(currentLocal ?? '')
+      }
 
       if (database) {
         const label =
@@ -624,7 +640,7 @@ export const provisionEnvironment = (options: EnvOptions) =>
     // of a checkout that is not a Vercel app still sets it up, and sees the pulled values. Setup
     // commands must not run `provision env` or `retire` on their own checkout: the lock refuses
     // them.
-    const runsSetup = !options.skipSetup && (!options.skipVercel || options.database)
+    const runsSetup = !options.skipSetup && (!options.skipVercel || database)
     let devValuesSummary = 'skipped'
 
     const afterwards = <A>(result: A) =>

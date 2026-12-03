@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { realpathSync } from 'node:fs'
 import { chmod, mkdir, readFile, stat, symlink, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from '@effect/vitest'
 import { Effect, Layer, Option } from 'effect'
 import { Command } from 'effect/cli'
@@ -281,6 +281,26 @@ describe('provision env', () => {
     )
   }
 
+  it.live('checks and reuses a link under the checkout lock', () =>
+    Effect.gen(function* () {
+      const env = yield* fixture()
+      const lock = execFileSync(
+        'git',
+        ['-C', env.worktree, 'rev-parse', '--git-path', 'provision-env.lock'],
+        { encoding: 'utf8' }
+      ).trim()
+      yield* Effect.promise(() => mkdir(resolve(env.worktree, lock)))
+
+      const output = yield* captureOutput(
+        env.run('--repo', env.worktree, '--check-vercel-link', '--non-interactive')
+      )
+
+      expect(process.exitCode).toBe(2)
+      expect(output.stderr.join('\n')).toContain('already using')
+      expect(yield* env.read('.vercel/project.json')).toBeUndefined()
+    })
+  )
+
   it.live('still fails a Vercel app without a lockfile', () =>
     Effect.gen(function* () {
       const env = yield* fixture({ lockfile: false })
@@ -402,6 +422,44 @@ describe('provision env', () => {
       expect(output.stdout).toEqual([
         'provision env: Cloudflare app (wrangler.jsonc); nothing to link'
       ])
+    })
+  )
+
+  it.live('never reads .env.local or .env.test for a Cloudflare app without provision.env', () =>
+    Effect.gen(function* () {
+      const env = yield* fixture({
+        packageJson: { provision: { setup: ['pnpm env:local'] } },
+        files: { 'alchemy.run.ts': '' },
+        linkPrimary: false,
+        gitignore: 'node_modules\n'
+      })
+      yield* Effect.promise(async () => {
+        await symlink('/nonexistent/.env.test', join(env.worktree, '.env.test'))
+        await symlink('/nonexistent/.env.local', join(env.worktree, '.env.local'))
+      })
+
+      yield* captureOutput(env.run('--repo', env.worktree, '--database', '--non-interactive'))
+
+      expect(process.exitCode).toBeUndefined()
+      expect(setupCommands(env.invocations)).toEqual(['pnpm env:local'])
+    })
+  )
+
+  it.live('treats --skip-vercel --database on a Cloudflare app as install-only', () =>
+    Effect.gen(function* () {
+      const env = yield* fixture({
+        packageJson: { provision: { setup: ['pnpm env:local'] } },
+        files: { 'alchemy.run.ts': '' },
+        linkPrimary: false,
+        gitignore: 'node_modules\n'
+      })
+
+      yield* captureOutput(
+        env.run('--repo', env.worktree, '--skip-vercel', '--database', '--non-interactive')
+      )
+
+      expect(process.exitCode).toBeUndefined()
+      expect(env.invocations.map(invocation => invocation.command)).toEqual(['pnpm'])
     })
   )
 
