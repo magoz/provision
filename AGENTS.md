@@ -35,12 +35,17 @@ skills/provision/   agent skill shipped with the package (`npx skills add magoz/
   `credential-boundary.test.ts`).
 - External tools (`git`, `vercel`, `docker`, `systemd-creds`, the user's shell) run only through
   `ProcessRunner` (`src/shared/process.ts`), so tests script them; `ProcessError.failure` says
-  whether a tool is not installed, could not run, or exited non-zero. Host facts the code branches
-  on (environment, OS) go through a service (`DevHost`), never `process.env`/`process.platform`
-  directly, so tests are host-independent.
+  whether a tool is not installed, could not run, or exited non-zero. Host facts that decide
+  credentials, storage locations, or lock ownership go through services (`DevHost` for the
+  development-token auth, `DbEnvironment` for `provision db`, `LockHost` for the checkout lock),
+  so those tests are host-independent. Not yet routed, and read from `process` directly: `$SHELL`
+  for setup and teardown, TTY detection, coding-agent detection, and the config home
+  (`src/testing/setup.ts` clears agent variables; scripted processes ignore the shell). New
+  host-dependent behavior goes through a service.
 - Every mutation of a checkout (`env`, `retire`, standalone `db create`, a link reuse) holds the
-  checkout lock (`src/shared/checkout-lock.ts`); `env`'s internal lease creation does not re-take
-  it.
+  checkout lock (`src/shared/checkout-lock.ts`), whose `owner.json` records the holder; `env`'s
+  internal lease creation does not re-take it, and a `db create` run by `env`'s setup joins it
+  (a `nested.*` marker `env` waits for before unlocking). Never break a lock automatically.
 - Never print, log, or pass secrets as process arguments; use `Redacted` for secret values.
 - The repository is public: no operator, company, factory, vault, or private repository names in
   code, tests, or docs. Use `acme` / `example.test` placeholders.

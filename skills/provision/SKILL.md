@@ -61,7 +61,8 @@ env files keep whatever database Vercel provides; prefer `--database` for anythi
 - **Platform**: the summary's `platform:` line says how the app was classified: `vercel`,
   `cloudflare`, or `none`. Vercel evidence (`provision.appDir`/`factory`, `vercel.json`, a Vercel
   link in any checkout) wins over Cloudflare marker files at the app root (`alchemy.run.ts`,
-  `wrangler.toml`/`.json`/`.jsonc`); `package.json` `provision.platform` overrides both. A
+  `wrangler.toml`/`.json`/`.jsonc`), except an untracked `vercel.json`, which yields to a marker;
+  `package.json` `provision.platform` overrides both. A
   `notice:` naming both means the app is mid-migration: ask the human which platform it deploys
   to before suggesting `"platform"`.
 - **Cloudflare app**: dependencies, development values (`provision.env`, below), and
@@ -71,6 +72,9 @@ env files keep whatever database Vercel provides; prefer `--database` for anythi
 - **Development values** (`package.json` `"provision": { "env": "op://<vault>/<item>" }`, not for
   Vercel apps): every text or concealed field of that 1Password item whose title is a variable
   name is written into `.env.local` before setup; other keys and comments in the file stay.
+  `ALLOW_E2E_DATABASE_RESET` and values no dotenv form keeps exactly (a `$`, a carriage return)
+  are skipped with a warning naming the key; the rest still applies. Relay the warning; don't
+  copy the value in by hand.
   `warning: development values … not pulled` means no 1Password credentials (or 1Password could
   not be read): setup still ran with the repository's fallbacks. Tell the human to run
   `provision config dev-token set` in their terminal; you may run
@@ -108,9 +112,12 @@ since labelled containers may remain.
   `lease-config`, …) changed nothing; failures (`teardown-failed`, `docker-failed`,
   `leases-failed`) stopped part way. Fix the cause and rerun: it resumes, even after teardown
   removed `.env.local` (the lease profiles are saved in the Git directory first).
-- **`locked`**: `provision env` (or its setup), another `retire`, or a `provision db create` is
-  running there; wait and rerun. If nothing is running (a killed run left the lock), tell the human
-  the lock directory from `error`; they remove it.
+- **`locked`**: `provision env` (or its setup), another `retire`, a `provision db create`, or a
+  link check is running there; `error` names it (from the lock's `owner.json`). Wait and rerun.
+  If `error` says the holder is no longer running (a killed run left the lock), give the human the
+  removal command from `error`; they run it. Never remove the lock yourself.
+- **`lease-records`**: a lease record cannot be read or is filed under the wrong name. Give the
+  human the file path from `error`; never edit, move, or delete lease files yourself.
 - **Broken teardown** (`teardown-failed` and the human agrees the repository's teardown is at
   fault): rerun with `--skip-teardown`; labelled containers, volumes, and leases are still
   removed.
@@ -168,6 +175,11 @@ provision db release --worktree <checkout> --lease default          # delete bra
 provision db release --worktree <checkout> --lease test
 provision db list --json
 ```
+
+A standalone `provision db create` takes the checkout lock, so it is refused (`already using …`)
+while `env`, `retire`, or another `db create` runs there; inside the repository's
+`provision.setup` (run by `provision env`) it joins that run instead. A refusal naming a holder
+that is no longer running is a stale lock: give the human the removal command from the message.
 
 `provision retire` releases every lease of a worktree before it is deleted. Branches expire on
 their own after their TTL; `provision db gc --dry-run` lists stale ones. A database whose TTL ran

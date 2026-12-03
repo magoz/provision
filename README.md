@@ -442,19 +442,26 @@ Under a per-checkout lock, it:
    `.gitignore`;
 5. pulls Vercel Development into `.env.local` and `test` into `.env.test` (mode `0600`), dropping
    deployment-only metadata, `ALLOW_E2E_DATABASE_RESET` from `.env.local`, and, with `--database`,
-   Vercel's database URLs;
+   Vercel's database URLs. Before publishing them it checks again that the checkout root and app
+   directory resolve to the canonical paths pinned before the install (whose lifecycle scripts
+   run repository code), and that both files are still reached without symlinks, untracked, and
+   git-ignored;
 6. with `--database`, creates the `default` and `test` database leases (see `provision db`);
 7. with `provision.env`, writes the 1Password item's development values into `.env.local` (see
    [Development values from 1Password](#development-values-from-1password));
 8. runs `package.json` `provision.setup` (skipped with `--skip-setup`), still holding the lock, so
    `provision retire` cannot clean the checkout up while setup creates resources. A setup command
-   must not run `provision env` or `provision retire` on its own checkout: the lock refuses it.
+   must not run `provision env` or `provision retire` on its own checkout: the lock refuses it. It
+   may run `provision db create`, which joins this `env` run instead of taking the lock (the run is
+   alive on this host and an ancestor of the command); `env` waits for such a `db create` to finish
+   before it releases the lock, so `retire` never overlaps it.
 
 A failure in steps 1–6 rolls back what the run created (leases, env files, a new Vercel link). A
 failure in steps 7–8 keeps them, since they are valid; fix the cause and rerun to resume. For a Vercel
 app, a missing or ambiguous link prints `{"status":"vercel_link_required","directory":…,"reason":…}` on stderr
-and exits 3; rerun with `--source` or `--vercel-project`. `--check-vercel-link` holds the checkout
-lock, since reusing a sibling's link writes `.vercel/project.json`.
+and exits 3; rerun with `--source` or `--vercel-project`. `--check-vercel-link` validates an
+existing link without the checkout lock (so it works while `env` runs); only reusing a sibling's
+link, which writes `.vercel/project.json`, takes the lock and checks again inside it.
 
 **Platforms.** `provision env` classifies the selected app from local evidence, in this order,
 and prints the result (`platform:` in its summary):
@@ -482,7 +489,8 @@ Alchemy reading 1Password), and the repository's own `provision.setup` creates i
 (for example a Docker PostgreSQL per checkout). So `env` installs dependencies (a lockfile is
 required), writes the development values of `provision.env` when declared, and runs
 `provision.setup`. It never links or pulls Vercel, and ignores `--database` with an informational
-line (exit 0); `--check-vercel-link` exits 0. Label
+line (exit 0; with `--skip-vercel` the run is install-only and the line says so);
+`--check-vercel-link` exits 0. Label
 what setup creates per checkout (containers, named volumes) with
 `dev.checkout=<absolute canonical checkout path>` so [`provision retire`](#provision-retire)
 removes it.
@@ -511,13 +519,16 @@ provision retire --repo <absolute-worktree-path> [--skip-teardown] [--non-intera
 Run it before deleting a linked worktree; it is the reverse of `provision env` for every platform.
 Under the same per-checkout lock as `env` (and a standalone `provision db create`), in this order:
 
-0. reads the checkout's lease records strictly (an unreadable record could be this checkout's: it
-   refuses with `lease-records`) and resolves the Neon profile that releases each lease (from its
-   `.env.local`, or global auth; refuses with `lease-config` otherwise). Profiles read from
-   `.env.local` are saved, mode `0600`, in the checkout's Git directory
+0. reads the checkout's lease records strictly (an unreadable record, or one whose file name does
+   not match the worktree and lease it names, could be this checkout's: it refuses with
+   `lease-records`; a record deleted while it reads is skipped) and resolves the Neon profile that
+   releases each lease: from its `.env.local`; else the profile an earlier run saved from it;
+   else global auth (refuses with `lease-config` otherwise). Profiles read from `.env.local` are
+   saved, mode `0600`, in the checkout's Git directory
    (`git rev-parse --git-path provision-retire.json`, outside the working tree), so a rerun can
-   still release the leases after teardown removed `.env.local`; the file is deleted once every
-   lease is released;
+   still release the leases after teardown removed `.env.local`; the file is deleted only once
+   every lease is confirmed released, or when no lease is recorded (with any temporary copy an
+   interrupted write left next to it);
 
 1. runs `package.json` `provision.teardown` from the checkout root (through `$SHELL -lc`, like
    setup). It runs first, while everything still exists, so the repository can stop its own
@@ -547,9 +558,13 @@ interruption resumes, with or without `--skip-teardown`; retiring a clean checko
 nothing to do. It never deletes the checkout or its branch: callers delete both right after
 `retired`, since a `provision env` run in between would recreate resources that nothing retires.
 
-**Stale lock.** A `provision env` or `retire` killed with SIGKILL (or a crash) leaves the lock
-directory behind, and every later run on that checkout refuses with `locked`, naming it. When no
-`provision` process is running on the checkout, remove it by hand
+**Stale lock.** The lock's holder records itself in an `owner.json` inside the lock directory
+(`kind`: `env`, `retire`, `db-create`, or `link-check`; `pid`, `host`, `startedAt`). A
+`provision env`, `retire`, or standalone `db create` killed with SIGKILL (or a crash) leaves the
+lock directory behind, and every later `env`, `retire`, or `db create` on that checkout refuses
+(`locked` for `retire`), naming the holder. When the holder's pid is no longer running on this
+host, the message says so and prints the command that removes the lock; `provision` never removes
+it itself. When no `provision` process is running on the checkout, remove it by hand
 (`rm -r "$(git -C <checkout> rev-parse --git-path provision-env.lock)"`) and rerun.
 
 **Moving a worktree.** Docker labels and lease records are keyed by the checkout's path, so run
@@ -590,25 +605,26 @@ failure:
 
 Failure `reason`s (also in `provision contract` as `retireReasons`). Refusals changed nothing:
 
-| Refusal          | Meaning                                                                                                                            |
-| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `missing`        | nothing exists at the path: the checkout is already gone                                                                           |
-| `not-directory`  | the path is a file or cannot be resolved                                                                                           |
-| `invalid-path`   | the path contains control characters                                                                                               |
-| `relative`       | the path is not absolute                                                                                                           |
-| `not-canonical`  | symlinks, `..`, or a trailing slash; `error` names the canonical path                                                              |
-| `not-git`        | not inside a Git checkout                                                                                                          |
-| `subdirectory`   | inside a checkout, but not its root                                                                                                |
-| `primary`        | the repository's primary checkout; only linked worktrees are retired                                                               |
-| `invalid-config` | `package.json` `provision` is invalid                                                                                              |
-| `locked`         | `provision env`, another `retire`, or `db create` holds the checkout (for example setup is still running), or a stale lock remains |
-| `lock-failed`    | the checkout lock could not be created (for example permissions)                                                                   |
-| `lease-records`  | a lease record (or the lease directory) cannot be read, so ownership cannot be established                                         |
-| `lease-config`   | a recorded lease's Neon profile (its `.env.local`, a saved profile, or global auth) cannot be resolved                             |
+| Refusal          | Meaning                                                                                                                                                                    |
+| ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `missing`        | nothing exists at the path: the checkout is already gone                                                                                                                   |
+| `not-directory`  | the path is a file or cannot be resolved                                                                                                                                   |
+| `invalid-path`   | the path contains control characters                                                                                                                                       |
+| `relative`       | the path is not absolute                                                                                                                                                   |
+| `not-canonical`  | symlinks, `..`, or a trailing slash; `error` names the canonical path                                                                                                      |
+| `not-git`        | not inside a Git checkout                                                                                                                                                  |
+| `subdirectory`   | inside a checkout, but not its root                                                                                                                                        |
+| `primary`        | the repository's primary checkout; only linked worktrees are retired                                                                                                       |
+| `invalid-config` | `package.json` `provision` is invalid                                                                                                                                      |
+| `locked`         | `provision env`, another `retire`, `db create`, or a link check holds the checkout (for example setup is still running), or a stale lock remains; `error` names the holder |
+| `lock-failed`    | the checkout lock could not be created (for example permissions)                                                                                                           |
+| `lease-records`  | a lease record (or the lease directory) cannot be read, or is filed under another name than its worktree and lease, so ownership cannot be established                     |
+| `lease-config`   | a recorded lease's Neon profile (its `.env.local`, a saved profile, or global auth) cannot be resolved                                                                     |
 
 Failures stopped part way (the step reports say what already happened; rerun to resume):
 `teardown-failed`, `docker-failed`, `leases-failed`, and `unlock-failed` (every step finished but
-the checkout lock could not be removed).
+the checkout lock could not be removed). When a step failed and the lock could not be removed
+either, `reason` stays the step's and `error` also names the lock.
 
 Exit codes: `0` retired (including Docker `unchecked`), `1` usage error (for example no `--repo`),
 `2` refused or failed (one `provision retire: …` line on stderr, plus the result object with
@@ -666,9 +682,10 @@ development vault, whose values end up in plain `.env.local` files on the same m
 is stored under `${XDG_CONFIG_HOME:-~/.config}/provision/` (an empty or relative
 `XDG_CONFIG_HOME` counts as unset; without an absolute `HOME` the command fails) with mode `0600`:
 encrypted with `systemd-creds --user` where that is supported (`dev-service-account.cred`), and as
-a plain file (`dev-service-account.token`) only when `systemd-creds` is not installed or rejects
-`--user` (systemd before 256, macOS). Any other `systemd-creds` failure stores nothing and leaves
-the stored token as it was. Under a coding agent, `set` and `remove` change nothing and exit 4
+a plain file (`dev-service-account.token`) only when `systemd-creds` is not installed (macOS) or
+rejects `--user` as an unrecognized option (systemd before 256). Any other `systemd-creds`
+failure, the `--user --help` probe's included, stores nothing and leaves the stored token as it
+was. Under a coding agent, `set` and `remove` change nothing and exit 4
 with the command for the human (agents must never hold the token, and removing it breaks every
 checkout's pull); `status` is open to agents.
 
@@ -680,26 +697,37 @@ Settings → Developer → Integrate with other apps); otherwise none.
 sees the values): reads every field of the item with the 1Password SDK (giving up after 60
 seconds) and writes the values into the app's `.env.local`.
 
-- Right before writing, it checks again that the app directory, `.env.local`'s git-ignored and
-  untracked status, and the absence of symlinks are what they were before install (lifecycle
-  scripts run in between); otherwise the run fails and the file is left as it was.
+- Right before reading and again right before writing `.env.local`, it checks that the checkout
+  root and app directory still resolve to the canonical paths pinned before install (a root
+  replaced by a symlink to another checkout fails), and that `.env.local` is still git-ignored,
+  untracked, and reached without symlinks (lifecycle scripts run in between); otherwise the run
+  fails and the file is left as it was.
 - It parses the file as a whole (multi-line quoted values, `export`, inline comments, CRLF) and
   compares parsed values. It adds the item's new keys at the end (in the file's line-ending
   style) and updates changed ones at their effective (last) declaration, keeping `export` and an
   inline comment and removing earlier duplicates; every other line (keys the repository writes
-  itself, such as a database port or a generated secret, and comments) stays byte for byte.
+  itself, such as a database port or a generated secret, and comments) stays byte for byte, and
+  each reader below must read every other declaration exactly as before, or nothing is merged.
+  This covers literal values: Vite expands `$KEY` and `${KEY}` references, so when another
+  declaration references a key the item adds or updates, `env` warns that its expanded value
+  changes too.
 - `--env-conflict` decides about keys `.env.local` already sets differently: `overwrite`
   (default) updates them, `preserve` keeps them, `error` stops before setup, `ask` asks (and fails
-  without a terminal).
+  without a terminal). Values that cannot be written (below) are set aside first, so they never
+  count as conflicts.
 - A value is written only in a form every dotenv reader reads back exactly: Node's
   `util.parseEnv` (`--env-file`) and the dotenv grammar (dotenv, Vite, Effect's
-  `ConfigProvider.fromDotEnv` used by Alchemy). It is quoted only when needed. A value with `$`
-  (Vite expands it), a carriage return, or quotes no form can keep is left out with a warning
-  naming the key; a merge that would change any other key is refused.
-- `ALLOW_E2E_DATABASE_RESET` is never written to `.env.local` (it is dropped with a warning, as
-  everywhere else in `env`).
+  `ConfigProvider.fromDotEnv` used by Alchemy). It is quoted only when needed (a `~` is always
+  quoted, since a shell sourcing the file would expand it). A value with `$` (Vite expands it), a
+  carriage return, or quotes no form can keep is left out with a warning naming the key, and the
+  rest still applies; a merge that would change any other key is refused.
+- `ALLOW_E2E_DATABASE_RESET` is never written to `.env.local`: in the item it is dropped with a
+  warning, as everywhere else in `env`. An `.env.local` that already declares it in any form a
+  reader sees (`export` included, but not a line inside a quoted multi-line value) fails the run
+  before setup.
 - The file is written atomically with mode `0600`, and an existing `.env.local` is made `0600`
-  even when no value changes. Values are never printed; output names keys only.
+  even when no value changes or the merge is refused. Values are never printed; output names keys
+  only.
 
 Without credentials, or when 1Password cannot be read in time (offline, revoked token, missing
 item), `env` warns (naming `provision config dev-token set`), changes nothing, still runs setup,
@@ -744,7 +772,9 @@ provision db gc --dry-run                  # find leftovers
 - **Leases** (`default`, `test`, …) record identifiers and paths, never secrets. `create` reuses a
   compatible live lease and refreshes its TTL; `release` re-verifies the exact branch before
   deleting it. A standalone `create` holds the checkout lock (refused with "already using" while
-  `provision env` or `retire` runs on the checkout), so it never races a retirement.
+  `provision env` or `retire` runs on the checkout), so it never races a retirement. Inside
+  `provision.setup` it joins the `env` run that holds the lock instead (see
+  [`provision env`](#provision-env), step 8).
 - **Attestation.** When `package.json` declares `provision.factory.neon.sandboxParent:
   "empty-baseline"`, `create`, `renew`, and `release` first verify that the profile points at the
   `<repo>-dev` project and its protected default `baseline` branch.
