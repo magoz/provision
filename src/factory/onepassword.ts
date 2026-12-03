@@ -1,5 +1,7 @@
 import { Data, Effect, Option, Redacted, Schema } from 'effect'
 import { capture } from '../shared/process.ts'
+import { validReferencePart } from '../shared/repo-config.ts'
+import { readServiceAccountToken } from '../shared/service-account.ts'
 import { opEnvironment, type OpAuthSource } from './op-credential.ts'
 import type { FactoryEntry } from './registry.ts'
 
@@ -36,12 +38,74 @@ export const opErrorMessage = (stderr: string) => {
     : line.replace(/^\[ERROR\]\s*\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}:\d{2}\s*/, '').slice(0, 300)
 }
 
+/**
+ * The `op` errors provision recognises. `op`'s output is never shown, not even in part (it may
+ * echo values of the item it was given or read): a recognised error is described with fixed text
+ * written here, anything else with a fixed generic diagnosis.
+ */
+export type OpErrorKind =
+  | 'permission-denied'
+  | 'update-failed'
+  | 'item-not-found'
+  | 'vault-not-visible'
+  | 'not-signed-in'
+  | 'unrecognised'
+
+/** `op`'s prefix on each error line: `[ERROR] YYYY/MM/DD HH:MM:SS `. */
+const opErrorPrefix = /^\[ERROR\]\s*\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}:\d{2}\s*/
+
+/** Recognised messages, matched against each line once its prefix is stripped. */
+const opErrorPatterns: ReadonlyArray<readonly [OpErrorKind, RegExp]> = [
+  ['permission-denied', /^\(101\) You do not have permission to perform this action\.?$/],
+  ['update-failed', /^Couldn't update the item\.?$/],
+  ['item-not-found', /^"[^"]*" isn't an item in the "[^"]*" vault\./],
+  ['vault-not-visible', /^"[^"]*" isn't a vault in this account\./],
+  [
+    'not-signed-in',
+    /^(You are not currently signed in\b|.*\bsession (has )?expired\b|.*\b(invalid|expired) (service account )?token\b|No accounts configured\b)/i
+  ]
+]
+
+/** Which recognised `op` error `stderr` reports, if any. */
+export const classifyOpError = (stderr: string): OpErrorKind => {
+  const lines = stderr
+    // oxlint-disable-next-line no-control-regex
+    .replace(/\u001b\[[0-9;]*m/g, '')
+    .split('\n')
+    .map(line => line.trim().replace(opErrorPrefix, '').trim())
+    .filter(line => line !== '')
+
+  for (const [kind, pattern] of opErrorPatterns) {
+    if (lines.some(line => pattern.test(line))) return kind
+  }
+
+  return 'unrecognised'
+}
+
+/** Fixed text for an `op` error; never any of `op`'s own output. */
+export const describeOpError = (kind: OpErrorKind) => {
+  switch (kind) {
+    case 'permission-denied':
+      return 'op: permission denied'
+    case 'update-failed':
+      return 'op could not update the item'
+    case 'item-not-found':
+      return 'op: no such item in the vault'
+    case 'vault-not-visible':
+      return 'op: the vault does not exist or is not visible to this credential'
+    case 'not-signed-in':
+      return 'op: not signed in, or its session or token is invalid or expired'
+    case 'unrecognised':
+      return "op's message is not shown, since it may echo values"
+  }
+}
+
 /** Item fields keyed `section.label` (or `label` without a section); values stay redacted. */
 export type ItemFields = ReadonlyMap<string, Redacted.Redacted<string>>
 
 /**
  * Reads one factory item as `op` JSON (values revealed; never printed). A failing `op` call
- * reports only its exit code.
+ * reports its exit code and fixed text for a recognised error (see {@link classifyOpError}).
  */
 export const readItemJson = (entry: FactoryEntry, auth: OpAuthSource) =>
   Effect.gen(function* () {
@@ -60,9 +124,9 @@ export const readItemJson = (entry: FactoryEntry, auth: OpAuthSource) =>
     )
 
     if (result.exitCode !== 0) {
-      const reason = opErrorMessage(result.stderr)
+      const kind = classifyOpError(result.stderr)
 
-      if (reason?.includes("isn't an item") === true) {
+      if (kind === 'item-not-found') {
         return yield* new CredentialsError({
           message: `item ${entry.item} does not exist in vault ${entry.vault}`,
           notFound: true
@@ -71,8 +135,7 @@ export const readItemJson = (entry: FactoryEntry, auth: OpAuthSource) =>
 
       return yield* new CredentialsError({
         message:
-          `cannot read 1Password item ${entry.item} in vault ${entry.vault} (op exit ${result.exitCode}` +
-          `${reason === undefined ? '' : `: ${reason}`}); ` +
+          `cannot read 1Password item ${entry.item} in vault ${entry.vault} (op exit ${result.exitCode}; ${describeOpError(kind)}); ` +
           (auth.kind === 'session'
             ? 'sign in with `eval "$(op signin)"` or store a service-account token with `provision config op-token set`'
             : 'check that the service account has read access to this vault')
@@ -128,11 +191,25 @@ export interface FactoryCredentials {
     | {
         readonly apiKey: Redacted.Redacted<string>
         /** Optional default sender domain for `AUTH_EMAIL_FROM` (`noreply@<domain>`). */
-        readonly sendingDomain: string | undefined
+        readonly sendingDomain: SendingDomain | undefined
       }
     | undefined
   readonly reportReceiver:
     | { readonly url: string; readonly factoryKey: Redacted.Redacted<string> }
+    | undefined
+  /**
+   * What Cloudflare apps deploy with (GitHub Actions running Alchemy): the read-only service
+   * account Alchemy reads production values with, the Cloudflare token it deploys with (the account
+   * is `cloudflare.account_id`), and the vaults of the per-project development and production
+   * items. Required for Cloudflare apps; no defaults.
+   */
+  readonly deploy:
+    | {
+        readonly opServiceAccountToken: Redacted.Redacted<string>
+        readonly cloudflareApiToken: Redacted.Redacted<string>
+        readonly devVault: string
+        readonly prodVault: string
+      }
     | undefined
 }
 
@@ -148,7 +225,11 @@ export const credentialSections: ReadonlyArray<SectionSpec> = [
   { section: 'cloudflare', required: ['api_token', 'account_id'] },
   { section: 'upstash', required: ['email', 'api_key'] },
   { section: 'resend', required: ['api_key'] },
-  { section: 'report_receiver', required: ['url', 'factory_key'] }
+  { section: 'report_receiver', required: ['url', 'factory_key'] },
+  {
+    section: 'deploy',
+    required: ['op_service_account_token', 'cloudflare_api_token', 'dev_vault', 'prod_vault']
+  }
 ]
 
 /** Which sections are complete, partial, or absent: reported by `provision config verify`. */
@@ -167,6 +248,24 @@ export const describeSections = (fields: ItemFields) =>
       missing: spec.required.filter(name => !present.includes(name))
     }
   })
+
+/**
+ * `resend.sending_domain`: a bare domain, or something else (an address, a whole sender), which
+ * fails only where it is used (composing `AUTH_EMAIL_FROM`) and which `config verify` reports.
+ */
+export type SendingDomain =
+  | { readonly kind: 'domain'; readonly domain: string }
+  | { readonly kind: 'invalid' }
+
+export const sendingDomainProblem =
+  'resend.sending_domain must be a bare domain such as mail.example.com, not an address or a sender name (AUTH_EMAIL_FROM is composed from it as noreply@<domain>)'
+
+/** Problems in a decoded item that only matter where the value is used (names, never values). */
+export const credentialWarnings = (credentials: FactoryCredentials) =>
+  credentials.resend?.sendingDomain?.kind === 'invalid' ? [sendingDomainProblem] : []
+
+/** A lower-case host name such as `mail.example.com`. */
+const sendingDomainPattern = /^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/
 
 export const decodeCredentials = (fields: ItemFields) =>
   Effect.gen(function* () {
@@ -209,9 +308,41 @@ export const decodeCredentials = (fields: ItemFields) =>
     const upstashEmail = text('upstash.email')
     const upstashKey = field('upstash.api_key')
     const resendKey = field('resend.api_key')
-    const sendingDomain = text('resend.sending_domain')
+    const sendingDomain = text('resend.sending_domain')?.toLowerCase()
     const receiverUrl = text('report_receiver.url')
     const receiverKey = field('report_receiver.factory_key')
+    const deployOpToken = text('deploy.op_service_account_token')
+    const deployCloudflareToken = field('deploy.cloudflare_api_token')
+    const devVault = text('deploy.dev_vault')
+    const prodVault = text('deploy.prod_vault')
+    // A bare domain: `AUTH_EMAIL_FROM` becomes `"<sender> <noreply@<domain>>"`, so an address or a
+    // whole sender here would compose into nonsense (and fail Resend's domain check confusingly).
+    const sending: SendingDomain | undefined =
+      sendingDomain === undefined
+        ? undefined
+        : sendingDomainPattern.test(sendingDomain)
+          ? { kind: 'domain', domain: sendingDomain }
+          : { kind: 'invalid' }
+
+    const deployToken =
+      deployOpToken === undefined ? undefined : readServiceAccountToken(deployOpToken)
+
+    if (deployToken !== undefined && Option.isNone(deployToken)) {
+      return yield* new CredentialsError({
+        message: 'deploy.op_service_account_token must be a 1Password service-account token (ops_…)'
+      })
+    }
+
+    for (const [label, vault] of [
+      ['deploy.dev_vault', devVault],
+      ['deploy.prod_vault', prodVault]
+    ] as const) {
+      if (vault !== undefined && (vault.includes('/') || !validReferencePart(vault))) {
+        return yield* new CredentialsError({
+          message: `${label} must be a 1Password vault name or ID`
+        })
+      }
+    }
 
     return {
       githubOwner,
@@ -222,8 +353,17 @@ export const decodeCredentials = (fields: ItemFields) =>
           ? { apiToken: cloudflareToken, accountId: cloudflareAccount }
           : undefined,
       upstash: upstashEmail && upstashKey ? { email: upstashEmail, apiKey: upstashKey } : undefined,
-      resend: resendKey ? { apiKey: resendKey, sendingDomain } : undefined,
+      resend: resendKey ? { apiKey: resendKey, sendingDomain: sending } : undefined,
       reportReceiver:
-        receiverUrl && receiverKey ? { url: receiverUrl, factoryKey: receiverKey } : undefined
+        receiverUrl && receiverKey ? { url: receiverUrl, factoryKey: receiverKey } : undefined,
+      deploy:
+        deployToken !== undefined && deployCloudflareToken && devVault && prodVault
+          ? {
+              opServiceAccountToken: deployToken.value,
+              cloudflareApiToken: deployCloudflareToken,
+              devVault,
+              prodVault
+            }
+          : undefined
     } satisfies FactoryCredentials
   })

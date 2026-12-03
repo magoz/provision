@@ -9,10 +9,12 @@ import {
   requireProject,
   writeGroup,
   withTerminal,
+  type CloudflarePlatform,
   type FactoryContext,
   type FactoryError,
   type ProjectHandle
 } from '../context.ts'
+import { held, itemDestination } from '../destination.ts'
 import {
   connectionUri,
   createProject,
@@ -515,9 +517,143 @@ const connectStep = (
   })
 
 /**
+ * A Cloudflare app's databases: `<repo>-dev` with its protected default branch `baseline` (what
+ * local databases start from) and `<repo>-prod` with its protected `production`. Hyperdrive pools
+ * connections, so each item gets its branch owner's direct (non-pooler) URL:
+ * `BASELINE_DATABASE_URL` in the development item, `DATABASE_URL` in the production item. No
+ * sandbox key, pooled URL, or Vercel integration.
+ */
+const cloudflareNeon = (context: FactoryContext, admin: NeonAdmin, platform: CloudflarePlatform) =>
+  Effect.gen(function* () {
+    const targets = [
+      {
+        project: context.names.development,
+        branch: 'baseline',
+        options: { renameDefault: true },
+        key: 'BASELINE_DATABASE_URL',
+        destination: itemDestination(context, platform, 'development')
+      },
+      {
+        project: context.names.production,
+        branch: 'production',
+        options: { historyRetentionSeconds: neonProductionHistoryRetentionSeconds },
+        key: 'DATABASE_URL',
+        destination: itemDestination(context, platform, 'production')
+      }
+    ]
+
+    for (const target of targets) {
+      const branch = yield* namedBranch(
+        context,
+        admin,
+        target.project,
+        target.branch,
+        target.options
+      )
+
+      // Values an import decided, or fields of another type, are never written here.
+      if (yield* held(target.destination, target.key, [target.key])) continue
+
+      if (target.destination.state([target.key]) !== 'none') {
+        const decision = yield* decide(
+          context,
+          'setting',
+          `${target.key} (${target.destination.label})`
+        )
+
+        if (decision === 'reuse') continue
+      }
+
+      if (Option.isNone(branch)) {
+        yield* Console.log(`  would write ${target.key} to ${target.destination.place}`)
+        continue
+      }
+
+      const url = yield* connectionUri(admin, branch.value.projectId, branch.value.branchId, false)
+
+      yield* target.destination.write([{ key: target.key, value: url, type: 'sensitive' }])
+    }
+  })
+
+/**
+ * The project `name` and its protected branch named `branchName`, found BY NAME, never as
+ * "whichever branch is the default": a production URL must come from `production`. A missing
+ * branch is the default branch renamed when `renameDefault` (a dev project's Neon default
+ * `production` becomes `baseline`), otherwise a failure before anything is written, as are several
+ * branches of that name. `None` in a dry run that would create the project (or rename the
+ * branch).
+ */
+const namedBranch = (
+  context: FactoryContext,
+  admin: NeonAdmin,
+  name: string,
+  branchName: string,
+  options: { readonly historyRetentionSeconds?: number; readonly renameDefault?: boolean }
+) =>
+  Effect.gen(function* () {
+    const existing = yield* findProject(admin, name)
+
+    if (Option.isNone(existing)) {
+      const created = yield* ensureProject(context, admin, name, branchName, options)
+
+      return Option.map(created, project => ({
+        projectId: project.projectId,
+        branchId: project.branch.id
+      }))
+    }
+
+    yield* decide(context, 'data', `Neon project ${name}`)
+    const projectId = existing.value.id
+    const branches = yield* listBranches(admin, projectId)
+    const named = branches.filter(branch => branch.name === branchName)
+
+    if (named.length > 1) {
+      return yield* factoryError(
+        `Neon project ${name} has ${named.length} branches named ${branchName}; rename all but one in Neon, then rerun`
+      )
+    }
+
+    const [found] = named
+    const fallback =
+      found === undefined && options.renameDefault === true
+        ? branches.find(branch => branch.default === true)
+        : undefined
+
+    if (found === undefined && fallback === undefined) {
+      return yield* factoryError(
+        `Neon project ${name} has no branch named ${branchName}; create or rename it in Neon, then rerun (nothing was written)`
+      )
+    }
+
+    const branch = found ?? fallback
+
+    if (branch === undefined) return Option.none<{ projectId: string; branchId: string }>()
+
+    const renamed =
+      branch.name === branchName
+        ? Option.some(branch)
+        : yield* mutate(
+            context,
+            `rename Neon branch ${name}/${branch.name} to ${branchName}`,
+            renameBranch(admin, projectId, branch.id, branchName)
+          ).pipe(Effect.map(Option.as(branch)))
+
+    if (branch.protected !== true) {
+      yield* mutate(
+        context,
+        `protect Neon branch ${name}/${branchName}`,
+        protectBranch(admin, projectId, branch.id)
+      )
+    }
+
+    return Option.map(renamed, ({ id }) => ({ projectId, branchId: id }))
+  })
+
+/**
  * `<repo>-dev`: the sandbox project whose parent branch disposable databases clone, plus a
  * project-scoped key, written to Vercel Development as the `SANDBOX_DB_*` profile.
  * `<repo>-prod`: the production project, written to Vercel Production as `DATABASE_URL(_UNPOOLED)`.
+ * A Cloudflare app gets {@link cloudflareNeon} instead.
  */
 export const neonStep = (context: FactoryContext) =>
   Effect.gen(function* () {
@@ -525,6 +661,10 @@ export const neonStep = (context: FactoryContext) =>
 
     if (admin === undefined) {
       return yield* factoryError('the factory item has no neon section')
+    }
+
+    if (context.platform.kind === 'cloudflare') {
+      return yield* cloudflareNeon(context, admin, context.platform)
     }
 
     const handle = yield* requireProject(context)
@@ -575,7 +715,8 @@ export const neonStep = (context: FactoryContext) =>
       yield* ensureScopedKey(context, {
         description: `Neon key ${keyName}`,
         existing: yield* findApiKey(admin, keyName),
-        vercelComplete: groupHasKeys(records, groups.development, sandboxProfileKeys),
+        store: 'Vercel',
+        complete: groupHasKeys(records, groups.development, sandboxProfileKeys),
         createAndWrite: Effect.gen(function* () {
           if (parentBranch === undefined) {
             return yield* factoryError(

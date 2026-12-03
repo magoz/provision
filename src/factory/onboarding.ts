@@ -96,7 +96,13 @@ const ensureVault = (env: SessionEnv, vault: string, options: OnboardingOptions)
     yield* Console.log(`created vault ${vault}`)
   })
 
-const secretFields = new Set(['api_key', 'api_token', 'factory_key'])
+const secretFields = new Set([
+  'api_key',
+  'api_token',
+  'factory_key',
+  'op_service_account_token',
+  'cloudflare_api_token'
+])
 
 /** An empty item with every factory field, ready to be filled in the 1Password app. */
 export const templateFields = [

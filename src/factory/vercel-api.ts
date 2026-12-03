@@ -327,6 +327,27 @@ export const createEnvRecord = (
     }
   ).pipe(Effect.asVoid)
 
+const EnvValue = Schema.Struct({ value: Schema.optional(Schema.NullOr(Schema.String)) })
+
+/**
+ * One record's decrypted value; `None` when Vercel does not return it (Sensitive values are never
+ * readable back). The value is never printed.
+ */
+export const readEnvValue = (teamId: string, projectId: string, recordId: string) =>
+  vercelApi(
+    teamId,
+    'environment variable read',
+    `/v1/projects/${encodeURIComponent(projectId)}/env/${encodeURIComponent(recordId)}`
+  ).pipe(
+    Effect.flatMap(value => required('environment variable read', value)),
+    Effect.flatMap(value => decode('environment variable read', EnvValue, value)),
+    Effect.map(record =>
+      record.value === undefined || record.value === null
+        ? Option.none<Redacted.Redacted<string>>()
+        : Option.some(Redacted.make(record.value))
+    )
+  )
+
 // ---------------------------------------------------------------------------
 // integrations
 // ---------------------------------------------------------------------------

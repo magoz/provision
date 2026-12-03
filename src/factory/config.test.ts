@@ -1,13 +1,19 @@
 import { readFile, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from '@effect/vitest'
-import { Effect, Layer, Redacted } from 'effect'
+import { Console, Effect, Layer, Redacted } from 'effect'
 import { Command } from 'effect/cli'
 import { scriptedProcessLayer, type Invocation } from '../testing/scripted-process.ts'
 import { passphraseLayer, temporaryDirectory } from '../testing/temporary.ts'
 import { DevHost, DevTokenLocation } from '../shared/dev-token.ts'
 import { configCommand } from './config-commands.ts'
-import { decodeCredentials, opErrorMessage } from './onepassword.ts'
+import {
+  classifyOpError,
+  credentialWarnings,
+  decodeCredentials,
+  describeOpError,
+  opErrorMessage
+} from './onepassword.ts'
 import { RegistryLocation } from './registry.ts'
 
 const fields = (entries: Record<string, string>) =>
@@ -60,6 +66,61 @@ describe('decodeCredentials', () => {
         Effect.flip
       )
       expect(slug.message).toContain('team_*')
+    })
+  )
+
+  it.effect('reads resend.sending_domain as a bare domain, or warns without failing', () =>
+    Effect.gen(function* () {
+      const domain = yield* decodeCredentials(
+        fields({ ...base, 'resend.api_key': 'key', 'resend.sending_domain': 'Mail.Example.test' })
+      )
+      expect(domain.resend?.sendingDomain).toEqual({ kind: 'domain', domain: 'mail.example.test' })
+      expect(credentialWarnings(domain)).toEqual([])
+
+      for (const invalid of ['M <noreply@example.test>', 'noreply@example.test', 'localhost']) {
+        const credentials = yield* decodeCredentials(
+          fields({ ...base, 'resend.api_key': 'key', 'resend.sending_domain': invalid })
+        )
+        expect(credentials.resend?.sendingDomain).toEqual({ kind: 'invalid' })
+        const [warning] = credentialWarnings(credentials)
+        expect(warning).toContain('resend.sending_domain must be a bare domain')
+        expect(warning).not.toContain(invalid)
+      }
+    })
+  )
+
+  it.effect('reads the deploy section only when all four fields are filled, with no defaults', () =>
+    Effect.gen(function* () {
+      const deploy = {
+        'deploy.op_service_account_token': `ops_${'d'.repeat(40)}`,
+        'deploy.cloudflare_api_token': 'cf-deploy',
+        'deploy.dev_vault': 'acme-dev',
+        'deploy.prod_vault': 'acme-prod'
+      }
+      const credentials = yield* decodeCredentials(fields({ ...base, ...deploy }))
+
+      expect(credentials.deploy?.devVault).toBe('acme-dev')
+      expect(credentials.deploy?.prodVault).toBe('acme-prod')
+      expect(Redacted.value(credentials.deploy?.cloudflareApiToken ?? Redacted.make(''))).toBe(
+        'cf-deploy'
+      )
+      expect((yield* decodeCredentials(fields(base))).deploy).toBeUndefined()
+
+      const { 'deploy.prod_vault': _prodVault, ...withoutProdVault } = deploy
+      const partial = yield* decodeCredentials(fields({ ...base, ...withoutProdVault })).pipe(
+        Effect.flip
+      )
+      expect(partial.message).toContain('deploy (missing prod_vault)')
+
+      const token = yield* decodeCredentials(
+        fields({ ...base, ...deploy, 'deploy.op_service_account_token': 'not-a-token' })
+      ).pipe(Effect.flip)
+      expect(token.message).toContain('deploy.op_service_account_token')
+
+      const vault = yield* decodeCredentials(
+        fields({ ...base, ...deploy, 'deploy.dev_vault': 'acme/dev' })
+      ).pipe(Effect.flip)
+      expect(vault.message).toContain('deploy.dev_vault')
     })
   )
 })
@@ -241,6 +302,14 @@ describe('provision config add', () => {
         'provision'
       ])
       expect(onePassword.state.creates[0]).toContain('neon.api_key[password]=')
+      for (const assignment of [
+        'deploy.op_service_account_token[password]=',
+        'deploy.cloudflare_api_token[password]=',
+        'deploy.dev_vault[text]=',
+        'deploy.prod_vault[text]='
+      ]) {
+        expect(onePassword.state.creates[0]).toContain(assignment)
+      }
 
       const signin = invocations.find(invocation => invocation.args[0] === 'signin')
       expect(signin?.interactive).toBe(true)
@@ -389,6 +458,98 @@ describe('provision config add', () => {
     })
   )
 
+  it.live('reports the deploy section in verify --json, absent or complete', () =>
+    Effect.gen(function* () {
+      const { onePassword, run } = yield* setup({ vault: true, item: base })
+      yield* run(...add)
+      expect(process.exitCode).toBeUndefined()
+
+      const verify = Effect.gen(function* () {
+        const lines: Array<string> = []
+        const console = yield* Console.Console
+        yield* run('verify', 'acme', '--json').pipe(
+          Effect.provideService(Console.Console, {
+            ...console,
+            log: (...values: ReadonlyArray<unknown>) => {
+              lines.push(values.map(String).join(' '))
+            }
+          })
+        )
+        const parsed: unknown = JSON.parse(lines.join('\n'))
+
+        return parsed
+      })
+
+      expect(yield* verify).toMatchObject([
+        {
+          factory: 'acme',
+          ok: true,
+          sections: expect.arrayContaining([
+            {
+              section: 'deploy',
+              status: 'absent',
+              missing: [
+                'op_service_account_token',
+                'cloudflare_api_token',
+                'dev_vault',
+                'prod_vault'
+              ]
+            }
+          ])
+        }
+      ])
+
+      onePassword.state.item = {
+        ...onePassword.state.item,
+        'deploy.op_service_account_token': `ops_${'d'.repeat(40)}`,
+        'deploy.cloudflare_api_token': 'cf-deploy',
+        'deploy.dev_vault': 'acme-dev',
+        'deploy.prod_vault': 'acme-prod'
+      }
+
+      expect(yield* verify).toMatchObject([
+        {
+          ok: true,
+          sections: expect.arrayContaining([{ section: 'deploy', status: 'complete', missing: [] }])
+        }
+      ])
+    })
+  )
+
+  it.live('warns in verify --json about a malformed sending domain, exiting 1', () =>
+    Effect.gen(function* () {
+      const item = {
+        ...base,
+        'resend.api_key': 'key',
+        'resend.sending_domain': 'M <noreply@a.test>'
+      }
+      const { run } = yield* setup({ vault: true, item })
+      yield* run(...add)
+      expect(process.exitCode).toBeUndefined()
+
+      const lines: Array<string> = []
+      const console = yield* Console.Console
+      yield* run('verify', 'acme', '--json').pipe(
+        Effect.provideService(Console.Console, {
+          ...console,
+          log: (...values: ReadonlyArray<unknown>) => {
+            lines.push(values.map(String).join(' '))
+          }
+        })
+      )
+      const parsed: unknown = JSON.parse(lines.join('\n'))
+
+      expect(parsed).toMatchObject([
+        {
+          ok: true,
+          warnings: [expect.stringContaining('resend.sending_domain must be a bare domain')]
+        }
+      ])
+      expect(lines.join('\n')).not.toContain('noreply@a.test')
+      expect(process.exitCode).toBe(1)
+    })
+  )
+
   it.live('hands config add and verify to the human when an agent runs them', () =>
     Effect.gen(function* () {
       const { invocations, run, registry } = yield* setup({ vault: true, item: base })
@@ -418,4 +579,47 @@ describe('provision config add', () => {
       expect(invocations).toEqual([])
     })
   )
+})
+
+describe('classifyOpError', () => {
+  const stamp = '[ERROR] 2026/12/03 21:00:00 '
+
+  it('recognises the op errors it knows, after the timestamp prefix', () => {
+    for (const [stderr, kind] of [
+      [`${stamp}(101) You do not have permission to perform this action\n`, 'permission-denied'],
+      [`${stamp}Couldn't update the item.`, 'update-failed'],
+      [
+        `${stamp}"acme-app-dev" isn't an item in the "acme-dev" vault. Specify the item with its UUID, name, or domain.`,
+        'item-not-found'
+      ],
+      [
+        `${stamp}"acme-dev" isn't a vault in this account. Specify the vault with its ID or name.`,
+        'vault-not-visible'
+      ],
+      [`${stamp}You are not currently signed in. Please run \`op signin --help\``, 'not-signed-in'],
+      [`${stamp}authentication failed: session expired, sign in again`, 'not-signed-in'],
+      [`${stamp}invalid service account token`, 'not-signed-in']
+    ] as const) {
+      expect(classifyOpError(stderr)).toBe(kind)
+    }
+  })
+
+  it('maps everything else to a generic diagnosis, never repeating op', () => {
+    const echoed = `${stamp}Couldn't update the item. {"value":"secret-value"}`
+
+    expect(classifyOpError(echoed)).toBe('unrecognised')
+    expect(classifyOpError('')).toBe('unrecognised')
+
+    for (const kind of [
+      'permission-denied',
+      'update-failed',
+      'item-not-found',
+      'vault-not-visible',
+      'not-signed-in',
+      'unrecognised'
+    ] as const) {
+      expect(describeOpError(kind)).not.toContain('secret-value')
+      expect(describeOpError(kind)).not.toContain('[ERROR]')
+    }
+  })
 })

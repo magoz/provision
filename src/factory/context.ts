@@ -1,6 +1,7 @@
 import { Console, Data, Effect, Option, Ref, Semaphore, type Redacted } from 'effect'
 import { Prompt } from 'effect/cli'
 import type { RepoConfig } from '../shared/repo-config.ts'
+import type { DeliveryItem, ItemLocation, ItemWriter } from './delivery-items.ts'
 import type { FactoryCredentials } from './onepassword.ts'
 import type { SecretSpec } from './steps/secrets.ts'
 import {
@@ -33,9 +34,43 @@ export type OnExisting = (typeof onExistingPolicies)[number]
  */
 export type ResourceKind = 'data' | 'key' | 'secret' | 'setting'
 
+/**
+ * One of a Cloudflare app's 1Password items, as it was when the steps started (after any import
+ * from Vercel).
+ */
+export interface DeliveryTarget {
+  readonly location: ItemLocation
+  /** `None`: the item does not exist yet (the first write creates it). */
+  readonly item: Option.Option<DeliveryItem>
+  /** Variables this run imported from Vercel (`--import-from vercel`): steps never replace them. */
+  readonly imported: ReadonlySet<string>
+  /**
+   * Variables the import could not read (Vercel never returns Sensitive values): steps never
+   * generate a replacement; they are `manual:` follow-ups.
+   */
+  readonly unreadable: ReadonlySet<string>
+}
+
+/**
+ * A Cloudflare app (see `platform.ts`): Alchemy deploys it from GitHub Actions, so values go to
+ * its development and production 1Password items instead of Vercel.
+ */
+export interface CloudflarePlatform {
+  readonly kind: 'cloudflare'
+  /** Why the checkout is a Cloudflare app, e.g. `alchemy.run.ts`. */
+  readonly evidence: string
+  readonly deploy: NonNullable<FactoryCredentials['deploy']>
+  readonly writer: ItemWriter
+  readonly items: {
+    readonly development: DeliveryTarget
+    readonly production: DeliveryTarget
+  }
+}
+
 export interface FactoryContext {
   readonly factory: string
   readonly credentials: FactoryCredentials
+  readonly platform: { readonly kind: 'vercel' } | CloudflarePlatform
   readonly checkout: {
     readonly root: string
     readonly owner: string
@@ -55,7 +90,10 @@ export interface FactoryContext {
   readonly secrets: ReadonlyArray<SecretSpec>
   readonly dryRun: boolean
   readonly onExisting: OnExisting
-  /** Keys this run wrote to Development or `test`: what local env files pull. */
+  /**
+   * Keys this run wrote to Development or `test` (Vercel), or to the development item (Cloudflare):
+   * what local env files pull.
+   */
   readonly localEnvKeys: Ref.Ref<ReadonlySet<string>>
   readonly names: {
     readonly project: string

@@ -1,7 +1,12 @@
 import { posix } from 'node:path'
 import { Data, Effect, FileSystem, Path, Predicate, Schema } from 'effect'
 
-/** Factory steps in execution order. `--only` and `provision.factory.steps` select a subset. */
+/**
+ * Factory steps in execution order. `--only` and `provision.factory.steps` select a subset of the
+ * app's platform's steps (see `src/factory/platform.ts`): `github` is for Cloudflare apps only,
+ * `vercel`, `r2`, and `domain` for Vercel apps only, and the rest (`ai-gateway` included) for
+ * both.
+ */
 export const factorySteps = [
   'vercel',
   'neon',
@@ -11,7 +16,8 @@ export const factorySteps = [
   'resend',
   'reports',
   'secrets',
-  'domain'
+  'domain',
+  'github'
 ] as const
 
 export type FactoryStep = (typeof factorySteps)[number]
@@ -52,7 +58,8 @@ const isControl = (character: string) => {
   return code < 0x20 || code === 0x7f
 }
 
-const validReferencePart = (part: string) =>
+/** One `op://` path segment: no surrounding whitespace, `.`/`..`, or control characters. */
+export const validReferencePart = (part: string) =>
   part === part.trim() && part !== '.' && part !== '..' && ![...part].some(isControl)
 
 /**
@@ -78,7 +85,8 @@ export interface RepoConfig {
   readonly appDir: string
   /**
    * Whether `provision.appDir` or `provision.factory` is declared: explicit evidence that the app is
-   * deployed on Vercel (the factory creates its Vercel project; `appDir` is its Root Directory).
+   * deployed on Vercel (the factory creates its Vercel project; `appDir` is its Root Directory). A
+   * `factory` with Cloudflare-only declarations (`factory.github` or the `github` step) is not.
    */
   readonly declaresVercelApp: boolean
   /**
@@ -93,8 +101,17 @@ export interface RepoConfig {
   /** Commands run by `provision retire` before it removes the checkout's resources. */
   readonly teardown: ReadonlyArray<string>
   readonly factory: {
-    readonly steps: ReadonlyArray<FactoryStep>
+    /** `provision.factory.steps` in canonical order; `undefined`: the platform's default steps. */
+    readonly steps: ReadonlyArray<FactoryStep> | undefined
     readonly neon: { readonly sandboxParent: SandboxParentMode | undefined }
+    readonly github: {
+      /**
+       * Status checks (CI job names) the `main` ruleset requires, from
+       * `provision.factory.github.requiredChecks`; `undefined`: pull requests only, plus a manual
+       * follow-up.
+       */
+      readonly requiredChecks: ReadonlyArray<string> | undefined
+    }
   }
 }
 
@@ -118,6 +135,13 @@ const ProvisionInput = Schema.Struct({
       neon: Schema.optionalKey(
         Schema.Struct({
           sandboxParent: Schema.optionalKey(Schema.Literals(sandboxParentModes))
+        })
+      ),
+      github: Schema.optionalKey(
+        Schema.Struct({
+          requiredChecks: Schema.optionalKey(
+            Schema.NonEmptyArray(Schema.Trimmed.check(Schema.isNonEmpty())).check(Schema.isUnique())
+          )
         })
       )
     })
@@ -156,7 +180,11 @@ export const defaultRepoConfig: RepoConfig = {
   platform: undefined,
   setup: [],
   teardown: [],
-  factory: { steps: factorySteps, neon: { sandboxParent: undefined } }
+  factory: {
+    steps: undefined,
+    neon: { sandboxParent: undefined },
+    github: { requiredChecks: undefined }
+  }
 }
 
 /** Parses root `package.json` text into a resolved {@link RepoConfig}. */
@@ -198,21 +226,28 @@ export const parseRepoConfig = (packageJsonText: string) =>
       )
     }
 
-    const selected = input.factory?.steps
+    const factory = input.factory
+    const selected = factory?.steps
+    // `factory.github` and the `github` step are for Cloudflare apps only, so a `factory` that
+    // declares either is no Vercel evidence; any other `factory` is, as before Cloudflare apps had
+    // factory steps.
+    const factoryDeclaresVercel =
+      factory !== undefined &&
+      factory.github === undefined &&
+      factory.steps?.includes('github') !== true
 
     return {
       appDir,
-      declaresVercelApp: input.appDir !== undefined || input.factory !== undefined,
+      declaresVercelApp: input.appDir !== undefined || factoryDeclaresVercel,
       devValues,
       platform: input.platform,
       setup: input.setup ?? [],
       teardown: input.teardown ?? [],
       factory: {
         steps:
-          selected === undefined
-            ? factorySteps
-            : factorySteps.filter(step => selected.includes(step)),
-        neon: { sandboxParent: input.factory?.neon?.sandboxParent }
+          selected === undefined ? undefined : factorySteps.filter(step => selected.includes(step)),
+        neon: { sandboxParent: factory?.neon?.sandboxParent },
+        github: { requiredChecks: factory?.github?.requiredChecks }
       }
     } satisfies RepoConfig
   })

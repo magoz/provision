@@ -44,7 +44,11 @@ describe('parseRepoConfig', () => {
         platform: undefined,
         setup: ['pnpm db:migrate'],
         teardown: [],
-        factory: { steps: ['neon', 'secrets'], neon: { sandboxParent: 'existing-branch' } }
+        factory: {
+          steps: ['neon', 'secrets'],
+          neon: { sandboxParent: 'existing-branch' },
+          github: { requiredChecks: undefined }
+        }
       })
     })
   )
@@ -54,6 +58,32 @@ describe('parseRepoConfig', () => {
       expect(yield* declares({ appDir: '.' })).toBe(true)
       expect(yield* declares({ factory: {} })).toBe(true)
       expect(yield* declares({ setup: ['pnpm build'] })).toBe(false)
+    })
+  )
+
+  it.effect('reads factory.github.requiredChecks, which alone declares no Vercel app', () =>
+    Effect.gen(function* () {
+      const github = { requiredChecks: ['static', 'test', 'e2e'] }
+      const config = yield* parseRepoConfig(packageJson({ provision: { factory: { github } } }))
+
+      expect(config.factory.github.requiredChecks).toEqual(['static', 'test', 'e2e'])
+      expect(config.factory.steps).toBeUndefined()
+      expect(config.declaresVercelApp).toBe(false)
+      expect(yield* declares({ factory: { github, steps: ['neon', 'secrets'] } })).toBe(false)
+      expect(yield* declares({ factory: { steps: ['neon', 'github'] } })).toBe(false)
+      expect(yield* declares({ factory: { steps: ['neon', 'secrets'] } })).toBe(true)
+
+      for (const requiredChecks of [[], [''], [' static'], ['static', 'static'], 'static']) {
+        expect(
+          yield* failureMessage(
+            packageJson({ provision: { factory: { github: { requiredChecks } } } })
+          )
+        ).toContain('provision')
+      }
+
+      expect(
+        yield* failureMessage(packageJson({ provision: { factory: { github: { checks: [] } } } }))
+      ).toContain('checks')
     })
   )
 

@@ -10,10 +10,12 @@ description: Use the provision CLI to make a checkout or worktree runnable (depe
 - `provision env`: make a checkout runnable.
 - `provision retire`: clean up a linked worktree before it is deleted (the reverse of `env`).
 - `provision db`: manage disposable Neon database branches for local checkouts.
-- `provision factory`: create a project's provider resources and write scoped keys to Vercel.
+- `provision factory`: create a project's provider resources and write scoped keys to Vercel (a
+  Cloudflare app: to its 1Password items, plus its GitHub deploy environment and `main` ruleset).
 
 Run `provision <mode> --help` for every flag. The repository's root `package.json` `provision` key
-configures it (`appDir`, `platform`, `env`, `setup`, `teardown`, `factory.steps`).
+configures it (`appDir`, `platform`, `env`, `setup`, `teardown`, `factory.steps`,
+`factory.github.requiredChecks`).
 
 ## What you may run, and what only the human may run
 
@@ -59,8 +61,8 @@ leases), and runs `package.json` `provision.setup` (usually migrations). Without
 env files keep whatever database Vercel provides; prefer `--database` for anything that writes data.
 
 - **Platform**: the summary's `platform:` line says how the app was classified: `vercel`,
-  `cloudflare`, or `none`. Vercel evidence (`provision.appDir`/`factory`, `vercel.json`, a Vercel
-  link in any checkout) wins over Cloudflare marker files at the app root (`alchemy.run.ts`,
+  `cloudflare`, or `none`. Vercel evidence (`provision.appDir`/`factory`, unless `factory` has
+  `github` config or step; `vercel.json`; a Vercel link in any checkout) wins over Cloudflare marker files at the app root (`alchemy.run.ts`,
   `wrangler.toml`/`.json`/`.jsonc`), except an untracked `vercel.json`, which yields to a marker;
   `package.json` `provision.platform` overrides both. A
   `notice:` naming both means the app is mid-migration: ask the human which platform it deploys
@@ -115,9 +117,9 @@ since labelled containers may remain.
 - **`unlock-failed`**: every step finished, but the checkout lock could not be removed (for
   example it no longer records this run's acquisition); it is left in place. Keep the worktree;
   relay `error` to the human.
-- **`locked`**: `provision env` (or its setup), another `retire`, a `provision db create`, or a
-  link check holds the checkout; `error` says which state it found (from the lock's `owner.json`,
-  or `releasing.json` while a run finishes): **starting** (no holder recorded yet), **in use**,
+- **`locked`**: `provision env` (or its setup), another `retire`, a `provision db create`, a link
+  check, or a `provision factory` run holds the checkout; `error` says which state it found (from
+  the lock's `owner.json`, or `releasing.json` while a run finishes): **starting** (no holder recorded yet), **in use**,
   **finishing** (the holder is releasing the lock), or a `db create` started by `env`'s setup
   still running (its live `nested.*` marker), or the lock **changed hands** while it was checked.
   In each of these, wait and rerun. Only when `error` calls the lock **stale** (its recorded holder
@@ -144,7 +146,9 @@ For an app with `provision.env` (not on Vercel), the 1Password item is the sourc
 human adds or changes the field (title = variable name, concealed for secrets) in the item
 `provision.env` names (in the development vault),
 then you rerun `provision env --repo <checkout> --skip-install --skip-setup`. Keys the repository
-writes into `.env.local` itself are left alone.
+writes into `.env.local` itself are left alone. A Cloudflare app's deployed values live in its
+production item (`<prod_vault>/<repo>-prod`, read by Alchemy at deploy): the human adds the field
+there too; the next deploy picks it up.
 
 For a Vercel app, Vercel is the source of truth. `provision env` rewrites `.env.local` and `.env.test` from Vercel on
 every run, so a value added only to a local file is lost. Add it to the Vercel project, then pull:
@@ -170,7 +174,9 @@ Sensitive values.
 - **Variables `provision factory` manages** (`DATABASE_URL*`, `SANDBOX_DB_*`, `AI_GATEWAY_API_KEY`,
   `R2_*`, `QSTASH_*`, `RESEND_API_KEY`, `REPORT_RECEIVER_*`, `BETTER_AUTH_SECRET`,
   `INTEGRATION_CREDENTIAL_ENCRYPTION_KEY`, `CRON_SECRET`, `VAPID_*`, `AUTH_EMAIL_FROM`,
-  `AI_PROVIDER_USAGE_ALERT_THRESHOLDS`, `ALLOW_E2E_DATABASE_RESET`): don't edit them by hand. Have the human rerun the step, e.g.
+  `AI_PROVIDER_USAGE_ALERT_THRESHOLDS`, `ALLOW_E2E_DATABASE_RESET`; for Cloudflare apps also
+  `BASELINE_DATABASE_URL` and the GitHub `production` secrets `OP_SERVICE_ACCOUNT_TOKEN`,
+  `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`): don't edit them by hand. Have the human rerun the step, e.g.
   `--only resend --on-existing overwrite` to rotate a key.
 - Deployments only see variables added before they were built; redeploy to pick up a change.
 
@@ -293,6 +299,55 @@ Root Directory and regions are still corrected), `overwrite`
 (rotate keys and regenerate secrets: invalidates sessions and encrypted data; only on the human's
 explicit request), `abort`. Data (databases, buckets, teams) is never deleted or replaced.
 `--only <steps>` reruns a subset, e.g. `--only reports` after the factory gains a report receiver.
+
+### Cloudflare apps
+
+The factory detects a Cloudflare app like `provision env` does (`platform:` line). It runs `neon`,
+`ai-gateway`, `upstash`, `resend`, `reports`, `secrets`, and `github` (no `--domain` needed);
+`vercel`, `r2` (apps use Alchemy's R2 binding), and `domain` fail, since Alchemy owns everything
+on Cloudflare. Values go to 1Password items instead of Vercel: `<dev_vault>/<repo>-dev` (what
+`provision env` pulls: `BASELINE_DATABASE_URL`, `AI_GATEWAY_API_KEY` of `<repo>-dev`, development
+secrets, QStash, reports) and `<prod_vault>/<repo>-prod` (what Alchemy deploys with:
+`DATABASE_URL` (Neon's direct URL), `AI_GATEWAY_API_KEY` of `<repo>`, `RESEND_API_KEY`,
+`AUTH_EMAIL_FROM`, production secrets, QStash, reports). The vaults come from the factory item's
+`deploy` section.
+
+- Read the code as above, but compare with the two items (the human checks field names in
+  1Password; you never read them) instead of `vercel env ls`. Third-party keys and plain settings
+  are fields the human adds to those items.
+- `package.json` `provision.env` must be `op://<dev_vault>/<repo>-dev`; the run prints a `manual:`
+  line otherwise. Suggest the edit.
+- `provision.factory.github.requiredChecks`: the CI job names `main` must pass (read the workflow
+  files: the jobs branch protection should wait for). Without it the ruleset requires pull
+  requests only and the run prints a `manual:` line.
+- The `github` step needs the human's `gh` logged in with admin access. It delivers the deploy
+  secrets only to a `production` environment verified deployable from `main` only; `manual: …
+  deploy secrets are withheld` names what to change (by hand, or `--on-existing overwrite`, which
+  keeps reviewers and wait timers but never removes other branch policies). A `manual:` line about
+  rulesets (HTTP 403) means the plan lacks them: relay what to set by hand.
+- `two producers would write the same variable` (for example `--secret RESEND_API_KEY` with the
+  `resend` step): drop the `--secret`. `resend.sending_domain must be a bare domain`: the human
+  fixes the factory item field (`mail.acme.com`, not an address).
+- A non-dry run holds the checkout lock like `provision env`, and a lock for the repository shared
+  by every clone: don't run `env` on that checkout, or another factory run for the repository,
+  while it is going.
+- `manual: kept the new … (id …)` and `kept the previous … (id …) too`: a 1Password write could not
+  be verified, so both keys were kept; the human checks which one the item holds and deletes the
+  other. A `manual:` line about a text field: the human makes it concealed.
+- **Moving a live app from Vercel**: add `--import-from vercel` (with the same `--secret` flags).
+  It copies the Vercel project's Production and Development variables into the items first, and
+  the steps keep them (never regenerating an imported secret). Vercel cannot return Sensitive
+  values: relay each `manual: copy <NAME> into … by hand` line; never ask for the value in chat.
+  `not imported (…)` lines name what it skipped and why (`VERCEL_*`, database variables, Preview
+  only).
+- A `cannot create|write 1Password item …` failure means the factory's service account cannot
+  write that vault: the human recreates it (the README has the `op service-account create`
+  command) and stores it with `provision config op-token set --factory <name>`.
+
+```bash
+provision factory --checkout <checkout> --sender-name <App name> --email-from login@<verified-domain> \
+  --secret BETTER_AUTH_SECRET --dry-run
+```
 
 ## Never
 
