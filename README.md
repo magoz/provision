@@ -545,11 +545,31 @@ failure:
 
 | Field             | Values                                                                                                                                                   |
 | ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `status`          | `retired` (delete the checkout now) or `failed` (keep it; `error` says why)                                                                              |
+| `status`          | `retired` (delete the checkout now) or `failed` (keep it; `reason` and `error` say why)                                                                  |
 | `teardown.status` | `ran`, `none` (no `provision.teardown`), `failed`, or `not-run`; `commands` counts the declared commands                                                 |
 | `docker.status`   | `checked`, `unchecked` (Docker unavailable; `reason`), `failed` (`reason`), or `not-run`; `containers` and `volumes` list what was removed               |
 | `leases.status`   | `checked`, `failed` (`reason`), or `not-run`; `released` lists each released lease (`status`: `released`, or `already-gone` when its branch had expired) |
-| `error`           | only when `failed`                                                                                                                                       |
+| `reason`          | only when `failed`: a stable code (below)                                                                                                                |
+| `error`           | only when `failed`: a human-readable message (not stable)                                                                                                |
+
+Failure `reason`s (also in `provision contract` as `retireReasons`). Refusals changed nothing:
+
+| Refusal          | Meaning                                                                                     |
+| ---------------- | ------------------------------------------------------------------------------------------- |
+| `missing`        | nothing exists at the path: the checkout is already gone                                    |
+| `not-directory`  | the path is a file or cannot be resolved                                                    |
+| `invalid-path`   | the path contains control characters                                                        |
+| `relative`       | the path is not absolute                                                                    |
+| `not-canonical`  | symlinks, `..`, or a trailing slash; `error` names the canonical path                       |
+| `not-git`        | not inside a Git checkout                                                                   |
+| `subdirectory`   | inside a checkout, but not its root                                                         |
+| `primary`        | the repository's primary checkout; only linked worktrees are retired                        |
+| `invalid-config` | `package.json` `provision` is invalid                                                       |
+| `locked`         | `provision env` or another `retire` holds the checkout (for example setup is still running) |
+
+Failures stopped part way (the step reports say what already happened; rerun to resume):
+`teardown-failed`, `docker-failed`, `leases-failed`, and `unlock-failed` (every step finished but
+the checkout lock could not be removed).
 
 Exit codes: `0` retired (including Docker `unchecked`), `1` usage error (for example no `--repo`),
 `2` refused or failed (one `provision retire: …` line on stderr, plus the result object with
@@ -647,13 +667,29 @@ passphrase read from the terminal: an agent that hides its variables still canno
   "contractVersion": 1,
   "provisionVersion": "0.4.1",
   "commands": ["contract", "config", "factory", "env", "db", "retire"],
-  "platforms": ["vercel", "cloudflare", "none"]
+  "platforms": ["vercel", "cloudflare", "none"],
+  "retireReasons": {
+    "refusals": [
+      "missing",
+      "not-directory",
+      "invalid-path",
+      "relative",
+      "not-canonical",
+      "not-git",
+      "subdirectory",
+      "primary",
+      "invalid-config",
+      "locked"
+    ],
+    "failures": ["teardown-failed", "docker-failed", "leases-failed", "unlock-failed"]
+  }
 }
 ```
 
 `contractVersion` changes only for breaking changes to commands, flags, JSON output, or exit codes.
-Check `commands` for the capabilities you need, and `platforms` for the app platforms `provision
-env` detects (older versions lack the field and only know Vercel apps).
+Check `commands` for the capabilities you need, `platforms` for the app platforms `provision env`
+detects (older versions lack the field and only know Vercel apps), and `retireReasons` for the
+`reason` codes of a failed `provision retire --json` (see [`provision retire`](#provision-retire)).
 
 | Code | Meaning                                                                                                                                                                                |
 | ---- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

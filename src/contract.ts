@@ -1,4 +1,5 @@
 import { platforms } from './env/platform.ts'
+import { retireRefusals, retireStepFailures } from './retire/domain.ts'
 
 /**
  * The machine-readable contract other tools (for example `worktree`) rely on.
@@ -17,11 +18,20 @@ export interface Contract {
   readonly commands: ReadonlyArray<string>
   /** The platforms `provision env` detects and reports for a checkout's app. */
   readonly platforms: ReadonlyArray<string>
+  /**
+   * `provision retire --json` failure `reason`s: `refusals` changed nothing (`missing`: the
+   * checkout is already gone); `failures` stopped part way.
+   */
+  readonly retireReasons: {
+    readonly refusals: ReadonlyArray<string>
+    readonly failures: ReadonlyArray<string>
+  }
 }
 
 export const contractFor = (provisionVersion: string): Contract => ({
   contractVersion,
   provisionVersion,
   commands: contractCommands,
-  platforms
+  platforms,
+  retireReasons: { refusals: retireRefusals, failures: retireStepFailures }
 })

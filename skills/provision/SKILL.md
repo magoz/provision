@@ -91,9 +91,11 @@ the worktree. It never deletes the worktree or its branch. Delete them only when
 `"status": "retired"`. `docker.status: "unchecked"` (Docker down) still counts as retired; mention
 it, since labelled containers may remain.
 
-- **Exit 2** (`"status": "failed"`, `error` says why): keep the worktree. Fix the cause and rerun;
-  it resumes. The primary checkout, relative paths, symlinked paths, and subdirectories are
-  refused before anything changes.
+- **Exit 2** (`"status": "failed"`): keep the worktree. `reason` is a stable code, `error` the
+  explanation. `missing` means the worktree is already gone (nothing to do). Other refusals
+  (`primary`, `relative`, `not-canonical`, `subdirectory`, `locked`, …) changed nothing; failures
+  (`teardown-failed`, `docker-failed`, `leases-failed`) stopped part way. Fix the cause and rerun;
+  it resumes. `locked`: `provision env` (or its setup) is still running there; wait and rerun.
 - For a Cloudflare app, label every container and named volume the repository's setup creates
   with `dev.checkout=<absolute canonical checkout path>`, or declare `provision.teardown`, so
   `retire` cleans it up.

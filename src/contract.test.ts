@@ -8,7 +8,22 @@ describe('contract', () => {
       contractVersion: 1,
       provisionVersion: '1.2.3',
       commands: ['contract', 'config', 'factory', 'env', 'db', 'retire'],
-      platforms: ['vercel', 'cloudflare', 'none']
+      platforms: ['vercel', 'cloudflare', 'none'],
+      retireReasons: {
+        refusals: [
+          'missing',
+          'not-directory',
+          'invalid-path',
+          'relative',
+          'not-canonical',
+          'not-git',
+          'subdirectory',
+          'primary',
+          'invalid-config',
+          'locked'
+        ],
+        failures: ['teardown-failed', 'docker-failed', 'leases-failed', 'unlock-failed']
+      }
     })
   })
 })

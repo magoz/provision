@@ -1,10 +1,45 @@
 import { Data } from 'effect'
 
+/**
+ * Why `provision retire` refused before changing anything (public contract). `missing` means
+ * nothing exists at the path: the checkout is already gone.
+ */
+export const retireRefusals = [
+  'missing',
+  'not-directory',
+  'invalid-path',
+  'relative',
+  'not-canonical',
+  'not-git',
+  'subdirectory',
+  'primary',
+  'invalid-config',
+  'locked'
+] as const
+
+export type RetireRefusal = (typeof retireRefusals)[number]
+
+/** Why a started run failed part way; the step reports say what already happened. */
+export const retireStepFailures = [
+  'teardown-failed',
+  'docker-failed',
+  'leases-failed',
+  'unlock-failed'
+] as const
+
+export type RetireStepFailure = (typeof retireStepFailures)[number]
+
+/** The machine-readable `reason` of a failed `provision retire --json` result. */
+export type RetireReason = RetireRefusal | RetireStepFailure
+
+/** A refusal: nothing was changed. */
 export class RetireError extends Data.TaggedError('RetireError')<{
+  readonly reason: RetireRefusal
   readonly message: string
 }> {}
 
-export const fail = (message: string) => new RetireError({ message })
+export const refuse = (reason: RetireRefusal, message: string) =>
+  new RetireError({ reason, message })
 
 export interface RetireOptions {
   /** The linked worktree to retire: absolute and canonical. */
@@ -87,12 +122,17 @@ interface RetireSteps {
 
 /**
  * The `provision retire --json` result (public contract). `retired`: every step finished (Docker
- * may be `unchecked`), so callers may delete the checkout. `failed`: keep the checkout; `error`
- * says why, the steps say what already happened, and a rerun resumes.
+ * may be `unchecked`), so callers may delete the checkout. `failed`: keep the checkout; `reason`
+ * (stable) and `error` (free text) say why, the steps say what already happened, and a rerun
+ * resumes.
  */
 export type RetireResult =
   | ({ readonly status: 'retired' } & RetireSteps)
-  | ({ readonly status: 'failed'; readonly error: string } & RetireSteps)
+  | ({
+      readonly status: 'failed'
+      readonly reason: RetireReason
+      readonly error: string
+    } & RetireSteps)
 
 export const notRun = {
   teardown: (commands: number): TeardownReport => ({ status: 'not-run', commands }),

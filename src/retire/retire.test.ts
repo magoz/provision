@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { mkdir, readFile, realpath, symlink, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from '@effect/vitest'
-import { Effect, Layer, Option } from 'effect'
+import { Effect, Layer, Option, Predicate } from 'effect'
 import { Command } from 'effect/cli'
 import { dbCommand } from '../db/commands.ts'
 import { readLease } from '../db/lease.ts'
@@ -353,6 +353,7 @@ describe('provision retire', () => {
         expect(process.exitCode).toBe(2)
         expect(parse(output.stdout)).toMatchObject({
           status: 'failed',
+          reason: 'docker-failed',
           docker: {
             status: 'failed',
             containers: failRemoval === 'volumes' ? [{ id: 'c1', name: 'feature-pg' }] : []
@@ -374,9 +375,17 @@ describe('provision retire', () => {
       })
 
       const output = yield* env.retire('--repo', env.worktree)
+      const json = yield* env.retire('--repo', env.worktree, '--json')
 
       expect(process.exitCode).toBe(2)
-      expect(env.invocations.map(invocation => invocation.args[1])).toEqual(['pnpm env:local down'])
+      expect(parse(json.stdout)).toMatchObject({
+        status: 'failed',
+        reason: 'teardown-failed',
+        teardown: { status: 'failed', commands: 2 }
+      })
+      expect(
+        env.invocations.filter(invocation => invocation.args[0] === '-lc').map(i => i.args[1])
+      ).toEqual(['pnpm env:local down', 'pnpm env:local down'])
       expect(env.containers).toHaveLength(5)
       expect(Option.isSome(yield* env.lease(env.worktree, 'default'))).toBe(true)
       expect(output.stdout.join('\n')).toContain('teardown: failed')
@@ -400,6 +409,7 @@ describe('provision retire', () => {
         teardown: { status: 'not-run' },
         docker: { status: 'not-run' },
         leases: { status: 'not-run' },
+        reason: 'primary',
         error: expect.stringContaining('refusing the primary checkout')
       })
       expect(env.invocations).toEqual([])
@@ -416,26 +426,36 @@ describe('provision retire', () => {
         await mkdir(join(env.worktree, 'apps'))
       })
 
-      const refused = [
-        'feature',
-        `${env.worktree}/`,
-        `${env.worktree}/apps/..`,
-        link,
-        join(env.worktree, 'apps'),
-        `${env.worktree}-missing`,
-        `${env.worktree}\nother`
+      const plainFile = join(env.worktree, 'package.json')
+      const outside = join(env.worktree, '..')
+
+      const refused: ReadonlyArray<readonly [string, string]> = [
+        ['feature', 'relative'],
+        [`${env.worktree}/`, 'not-canonical'],
+        [`${env.worktree}/apps/..`, 'not-canonical'],
+        [link, 'not-canonical'],
+        [join(env.worktree, 'apps'), 'subdirectory'],
+        [`${env.worktree}-missing`, 'missing'],
+        [plainFile, 'not-directory'],
+        [outside, 'not-git'],
+        [`${env.worktree}\nother`, 'invalid-path'],
+        [env.primary, 'primary']
       ]
 
-      const exitCodes: Array<readonly [string, typeof process.exitCode]> = []
+      const outcomes: Array<readonly [string, unknown, typeof process.exitCode]> = []
 
-      for (const path of refused) {
-        yield* env.retire('--repo', path)
-        exitCodes.push([path, process.exitCode])
+      for (const [path] of refused) {
+        const output = yield* env.retire('--repo', path, '--json')
+        const result: unknown = parse(output.stdout)
+        outcomes.push([
+          path,
+          Predicate.hasProperty(result, 'reason') ? result.reason : undefined,
+          process.exitCode
+        ])
         process.exitCode = undefined
       }
 
-      expect(exitCodes).toEqual(refused.map(path => [path, 2]))
-
+      expect(outcomes).toEqual(refused.map(([path, reason]) => [path, reason, 2]))
       expect(env.invocations).toEqual([])
     })
   )
@@ -444,9 +464,10 @@ describe('provision retire', () => {
     Effect.gen(function* () {
       const env = yield* fixture({ packageJson: { provision: { teardown: 'pnpm down' } } })
 
-      yield* env.retire('--repo', env.worktree)
+      const output = yield* env.retire('--repo', env.worktree, '--json')
 
       expect(process.exitCode).toBe(2)
+      expect(parse(output.stdout)).toMatchObject({ status: 'failed', reason: 'invalid-config' })
       expect(env.invocations).toEqual([])
     })
   )
@@ -461,9 +482,10 @@ describe('provision retire', () => {
       ).trim()
       yield* Effect.promise(() => mkdir(resolve(env.worktree, gitPath)))
 
-      const output = yield* env.retire('--repo', env.worktree)
+      const output = yield* env.retire('--repo', env.worktree, '--json')
 
       expect(process.exitCode).toBe(2)
+      expect(parse(output.stdout)).toMatchObject({ status: 'failed', reason: 'locked' })
       expect(output.stderr.at(-1)).toContain('already using')
       expect(env.invocations).toEqual([])
     })

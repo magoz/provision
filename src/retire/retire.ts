@@ -8,10 +8,12 @@ import { resolveRetiredCheckout } from './checkout.ts'
 import { removeCheckoutDocker } from './docker.ts'
 import {
   notRun,
+  refuse,
   type DockerReport,
   type LeasesReport,
   type ReleasedLease,
   type RetireOptions,
+  type RetireReason,
   type RetireResult,
   type TeardownReport
 } from './domain.ts'
@@ -110,12 +112,18 @@ interface ReachedSteps {
   readonly leases?: LeasesReport
 }
 
-const failure = (checkout: string, error: string, steps: ReachedSteps): RetireResult => ({
+const failure = (
+  checkout: string,
+  reason: RetireReason,
+  error: string,
+  steps: ReachedSteps
+): RetireResult => ({
   status: 'failed',
   checkout,
   teardown: steps.teardown,
   docker: steps.docker ?? notRun.docker,
   leases: steps.leases ?? notRun.leases,
+  reason,
   error
 })
 
@@ -140,15 +148,23 @@ export const retireCheckout = (options: RetireOptions) =>
     const prepared = yield* Effect.result(
       Effect.gen(function* () {
         const checkout = yield* resolveRetiredCheckout(options.repo)
-        const config = yield* readRepoConfig(checkout)
-        const lockDirectory = yield* checkoutLockPath(checkout)
+
+        const config = yield* readRepoConfig(checkout).pipe(
+          Effect.mapError(error => refuse('invalid-config', error.message))
+        )
+
+        const lockDirectory = yield* checkoutLockPath(checkout).pipe(
+          Effect.mapError(error => refuse('not-git', error.message))
+        )
 
         return { checkout, config, lockDirectory }
       })
     )
 
     if (Result.isFailure(prepared)) {
-      return failure(options.repo, prepared.failure.message, { teardown: notRun.teardown(0) })
+      return failure(options.repo, prepared.failure.reason, prepared.failure.message, {
+        teardown: notRun.teardown(0)
+      })
     }
 
     const { checkout, config, lockDirectory } = prepared.success
@@ -156,7 +172,9 @@ export const retireCheckout = (options: RetireOptions) =>
     const locked = yield* Effect.result(acquireCheckoutLock(checkout, lockDirectory))
 
     if (Result.isFailure(locked)) {
-      return failure(checkout, locked.failure.message, { teardown: notRun.teardown(declared) })
+      return failure(checkout, 'locked', locked.failure.message, {
+        teardown: notRun.teardown(declared)
+      })
     }
 
     let lockReleased = true
@@ -165,19 +183,24 @@ export const retireCheckout = (options: RetireOptions) =>
       const teardown = yield* runTeardown(checkout, config.teardown, options)
 
       if (Option.isSome(teardown.error)) {
-        return failure(checkout, teardown.error.value, { teardown: teardown.report })
+        return failure(checkout, 'teardown-failed', teardown.error.value, {
+          teardown: teardown.report
+        })
       }
 
       const docker: DockerReport = yield* removeCheckoutDocker(checkout)
 
       if (docker.status === 'failed') {
-        return failure(checkout, `docker: ${docker.reason}`, { teardown: teardown.report, docker })
+        return failure(checkout, 'docker-failed', `docker: ${docker.reason}`, {
+          teardown: teardown.report,
+          docker
+        })
       }
 
       const leases = yield* releaseCheckoutLeases(checkout)
 
       if (leases.status === 'failed') {
-        return failure(checkout, `leases: ${leases.reason}`, {
+        return failure(checkout, 'leases-failed', `leases: ${leases.reason}`, {
           teardown: teardown.report,
           docker,
           leases
@@ -211,6 +234,7 @@ export const retireCheckout = (options: RetireOptions) =>
       const unlocked: RetireResult = {
         ...result,
         status: 'failed',
+        reason: 'unlock-failed',
         error: `cannot release provision lock ${locked.success}`
       }
 

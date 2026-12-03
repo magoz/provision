@@ -577,6 +577,7 @@ describe('provision env', () => {
           exitCode: 2,
           result: expect.objectContaining({
             status: 'failed',
+            reason: 'locked',
             error: expect.stringContaining('already using'),
             teardown: expect.objectContaining({ status: 'not-run' }),
             docker: expect.objectContaining({ status: 'not-run' })
