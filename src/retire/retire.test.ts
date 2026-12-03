@@ -161,6 +161,8 @@ interface Fixture {
   readonly teardownRemovesEnv?: boolean
   /** Runs during each teardown command, after the built-in behaviours. */
   readonly onTeardown?: (context: TeardownContext) => Effect.Effect<void>
+  /** Global auth (`NEON_AGENTS_SANDBOX_*`) for the same project, with its own key. */
+  readonly globalAuth?: boolean
 }
 
 const fixture = (options: Fixture = {}) =>
@@ -260,7 +262,19 @@ const fixture = (options: Fixture = {}) =>
       Layer.Success<ReturnType<typeof scriptedProcessLayer>> | DbEnvironment | HttpClient.HttpClient
     > = Layer.mergeAll(
       scriptedProcessLayer(script, invocations),
-      dbEnvironmentLayer({ configHome, stateHome }),
+      dbEnvironmentLayer({
+        configHome,
+        stateHome,
+        ...(options.globalAuth === true
+          ? {
+              variables: {
+                NEON_AGENTS_SANDBOX_API_KEY: 'global-key',
+                NEON_AGENTS_SANDBOX_PROJECT_ID: 'project',
+                NEON_AGENTS_SANDBOX_PARENT_BRANCH: 'parent'
+              }
+            }
+          : {})
+      }),
       neon.layer
     )
 
@@ -312,6 +326,14 @@ const fixture = (options: Fixture = {}) =>
   })
 
 const parse = (stdout: ReadonlyArray<string>): unknown => JSON.parse(stdout.join('\n'))
+
+const exists = (file: string) =>
+  Effect.promise(() =>
+    stat(file).then(
+      () => true,
+      () => false
+    )
+  )
 
 afterEach(() => {
   process.exitCode = undefined
@@ -555,6 +577,103 @@ describe('provision retire', () => {
     })
   )
 
+  it.live('prefers the saved profile over global auth once .env.local is gone', () =>
+    Effect.gen(function* () {
+      const env = yield* fixture({
+        packageJson: { provision: { teardown: ['pnpm env:local down'] } },
+        teardownRemovesEnv: true,
+        leases: ['default'],
+        globalAuth: true
+      })
+      env.failing.add('c1')
+
+      yield* env.retire('--repo', env.worktree, '--json')
+      expect(process.exitCode).toBe(2)
+      process.exitCode = undefined
+      env.failing.clear()
+
+      const saved = env.gitPath('provision-retire.json')
+      // An atomic write a SIGKILL interrupted: a private copy of the profiles, key included.
+      const interrupted = `${saved}.4242.0a1b2c3d4e5f.tmp`
+      yield* Effect.promise(() => writeFile(interrupted, '{}', { mode: 0o600 }))
+
+      const second = yield* env.retire('--repo', env.worktree, '--json', '--skip-teardown')
+
+      expect(process.exitCode).toBeUndefined()
+      expect(parse(second.stdout)).toMatchObject({
+        status: 'retired',
+        leases: { released: [{ lease: 'default', status: 'released' }] }
+      })
+      // The lease's own profile released it, not the global key.
+      expect(env.neon.deletedWith).toEqual(['project-key'])
+      for (const file of [saved, interrupted]) {
+        expect(yield* exists(file)).toBe(false)
+      }
+    })
+  )
+
+  it.live('removes stale saved state when no lease is recorded', () =>
+    Effect.gen(function* () {
+      const env = yield* fixture()
+      const saved = env.gitPath('provision-retire.json')
+      const interrupted = `${saved}.4242.0a1b2c3d4e5f.tmp`
+      yield* Effect.promise(async () => {
+        await writeFile(saved, 'stale', { mode: 0o600 })
+        await writeFile(interrupted, 'stale', { mode: 0o600 })
+      })
+
+      const output = yield* env.retire('--repo', env.worktree, '--json')
+
+      expect(process.exitCode).toBeUndefined()
+      expect(parse(output.stdout)).toMatchObject({ status: 'retired' })
+      for (const file of [saved, interrupted]) {
+        expect(yield* exists(file)).toBe(false)
+      }
+    })
+  )
+
+  it.live.skipIf(process.getuid?.() === 0)(
+    'reports a lock it cannot remove together with the failed step',
+    () =>
+      Effect.gen(function* () {
+        const gitDirectories: Array<string> = []
+        const env = yield* fixture({
+          packageJson: { provision: { teardown: ['pnpm env:local down'] } },
+          leases: ['default'],
+          // Teardown makes the Git directory read-only, so the lock cannot be removed.
+          onTeardown: context =>
+            Effect.promise(async () => {
+              const lock = execFileSync(
+                'git',
+                ['-C', context.worktree, 'rev-parse', '--git-path', 'provision-env.lock'],
+                { encoding: 'utf8' }
+              ).trim()
+              const directory = dirname(resolve(context.worktree, lock))
+              gitDirectories.push(directory)
+              await chmod(directory, 0o500)
+            })
+        })
+        // Runs before the temporary directories are removed.
+        yield* Effect.addFinalizer(() =>
+          Effect.promise(() =>
+            Promise.all(gitDirectories.map(directory => chmod(directory, 0o755)))
+          )
+        )
+        env.failing.add('c1')
+
+        const output = yield* env.retire('--repo', env.worktree, '--json')
+
+        expect(process.exitCode).toBe(2)
+        expect(parse(output.stdout)).toMatchObject({
+          status: 'failed',
+          reason: 'docker-failed',
+          error: expect.stringMatching(
+            /^docker: docker rm failed for feature-pg; also cannot release provision lock /
+          )
+        })
+      })
+  )
+
   it.live('resumes after an interrupted run, rerunning teardown too', () =>
     Effect.gen(function* () {
       const env = yield* fixture({
@@ -661,7 +780,7 @@ describe('provision retire', () => {
 
       const output = yield* env.retire('--repo', env.worktree, '--json')
 
-      // Released after the first listing, then found by the final scan.
+      // Recorded after the preflight listing, found by the re-list that starts the lease step.
       expect(process.exitCode).toBeUndefined()
       expect(parse(output.stdout)).toMatchObject({
         status: 'retired',
@@ -670,21 +789,24 @@ describe('provision retire', () => {
     })
   )
 
-  it.live('reports a lock it cannot create as lock-failed, not locked', () =>
-    Effect.gen(function* () {
-      const env = yield* fixture()
-      const gitDirectory = dirname(env.gitPath('provision-env.lock'))
-      yield* Effect.acquireRelease(
-        Effect.promise(() => chmod(gitDirectory, 0o500)),
-        () => Effect.promise(() => chmod(gitDirectory, 0o755))
-      )
+  // Root ignores directory permissions, so the lock could still be created.
+  it.live.skipIf(process.getuid?.() === 0)(
+    'reports a lock it cannot create as lock-failed, not locked',
+    () =>
+      Effect.gen(function* () {
+        const env = yield* fixture()
+        const gitDirectory = dirname(env.gitPath('provision-env.lock'))
+        yield* Effect.acquireRelease(
+          Effect.promise(() => chmod(gitDirectory, 0o500)),
+          () => Effect.promise(() => chmod(gitDirectory, 0o755))
+        )
 
-      const output = yield* env.retire('--repo', env.worktree, '--json')
+        const output = yield* env.retire('--repo', env.worktree, '--json')
 
-      expect(process.exitCode).toBe(2)
-      expect(parse(output.stdout)).toMatchObject({ status: 'failed', reason: 'lock-failed' })
-      expect(env.invocations).toEqual([])
-    })
+        expect(process.exitCode).toBe(2)
+        expect(parse(output.stdout)).toMatchObject({ status: 'failed', reason: 'lock-failed' })
+        expect(env.invocations).toEqual([])
+      })
   )
 
   it.live('refuses a standalone db create while env or retire holds the checkout lock', () =>

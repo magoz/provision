@@ -36,9 +36,11 @@ export const fakeNeon = (projectName: string, options: FakeNeonOptions = {}) => 
   }
   const branches = new Map<string, FakeBranch>([[baseline.id, baseline]])
   const calls: Array<string> = []
+  /** The API key of each branch deletion, in order. */
+  const deletedWith: Array<string> = []
   let created = 0
 
-  const respond = (method: string, url: URL, body: unknown): Response => {
+  const respond = (method: string, url: URL, body: unknown, apiKey: string): Response => {
     const path = url.pathname.replace('/api/v2/projects/project', '')
     calls.push(`${method} ${path}`)
 
@@ -87,6 +89,7 @@ export const fakeNeon = (projectName: string, options: FakeNeonOptions = {}) => 
 
     if (method === 'DELETE') {
       branches.delete(id)
+      deletedWith.push(apiKey)
 
       return new Response(null, { status: 204 })
     }
@@ -115,10 +118,12 @@ export const fakeNeon = (projectName: string, options: FakeNeonOptions = {}) => 
           ? JSON.parse(new TextDecoder().decode(request.body.body))
           : undefined
 
-        return HttpClientResponse.fromWeb(request, respond(request.method, url, body))
+        const apiKey = (request.headers['authorization'] ?? '').replace(/^Bearer /, '')
+
+        return HttpClientResponse.fromWeb(request, respond(request.method, url, body, apiKey))
       })
     )
   )
 
-  return { layer, branches, calls }
+  return { layer, branches, calls, deletedWith }
 }

@@ -1,4 +1,4 @@
-import { Console, Effect, Exit, Option, Result } from 'effect'
+import { Console, Effect, Option, Result } from 'effect'
 import type { SandboxConfig } from '../db/config.ts'
 import type { Lease } from '../db/domain.ts'
 import { allLeasesStrict } from '../db/lease.ts'
@@ -90,18 +90,30 @@ const checkoutLeases = (checkout: string) =>
   )
 
 /**
- * The Neon profile that releases `lease`: its config env file's (or global auth), else the one a
- * previous run saved before its teardown removed `.env.local`. Either must match the lease.
+ * The Neon profile that releases `lease`, each candidate checked against it: the one in its config
+ * env file; else the one a previous run saved from that file before its teardown removed it; else
+ * global auth. The saved profile goes before global auth because it is the lease's own.
  */
 const releaseConfig = (lease: Lease, saved: ReadonlyMap<string, SandboxConfig>) =>
-  resolveReleaseConfig(lease).pipe(
-    Effect.catch(error => {
-      const fallback = saved.get(lease.leaseName)
+  Effect.gen(function* () {
+    const resolved = yield* Effect.result(resolveReleaseConfig(lease))
 
-      return fallback === undefined
-        ? Effect.fail(error)
-        : ensureLeaseProfile(fallback, lease).pipe(Effect.as(fallback))
-    }),
+    if (Result.isSuccess(resolved) && resolved.success.backend === 'worktree-env') {
+      return resolved.success
+    }
+
+    const fallback = saved.get(lease.leaseName)
+
+    if (fallback !== undefined) {
+      yield* ensureLeaseProfile(fallback, lease)
+
+      return fallback
+    }
+
+    if (Result.isFailure(resolved)) return yield* Effect.fail(resolved.failure)
+
+    return resolved.success
+  }).pipe(
     Effect.mapError(error =>
       refuse(
         'lease-config',
@@ -113,19 +125,27 @@ const releaseConfig = (lease: Lease, saved: ReadonlyMap<string, SandboxConfig>) 
 /**
  * Before anything changes: the checkout's leases (strictly) and the profile releasing each one,
  * saved (0600, in the checkout's Git directory) so a rerun can release them after teardown removed
- * `.env.local`. Refuses when ownership or a profile cannot be established.
+ * `.env.local`. Refuses when ownership or a profile cannot be established. With no lease recorded,
+ * any state an earlier run saved is stale and removed.
  */
 const prepareLeases = (checkout: string) =>
   Effect.gen(function* () {
     const leases = yield* checkoutLeases(checkout).pipe(
       Effect.mapError(error => refuse('lease-records', error.message))
     )
-    const saved = yield* readSavedProfiles(checkout)
     const configs = new Map<string, SandboxConfig>()
+
+    if (leases.length === 0) {
+      yield* removeSavedProfiles(checkout)
+
+      return configs
+    }
+
+    const saved = yield* readSavedProfiles(checkout)
 
     for (const lease of leases) configs.set(lease.leaseName, yield* releaseConfig(lease, saved))
 
-    if (configs.size > 0) yield* saveProfiles(checkout, configs)
+    yield* saveProfiles(checkout, configs)
 
     return configs
   })
@@ -315,16 +335,17 @@ export const retireCheckout = (options: RetireOptions) =>
     }
 
     const { checkout, config, lockDirectory } = prepared.success
-    let unlocked: Exit.Exit<void, CheckoutLockError> = Exit.void
+    // Only the lock's typed failure is captured; a defect while unlocking stays a defect.
+    let unlocked: Result.Result<void, CheckoutLockError> = Result.succeed(undefined)
 
     const locked = yield* Effect.result(
       Effect.acquireUseRelease(
         acquireCheckoutLock(checkout, lockDirectory),
         () => retireSteps(checkout, config.teardown, options),
         lock =>
-          Effect.exit(releaseCheckoutLock(lock)).pipe(
-            Effect.map(exit => {
-              unlocked = exit
+          Effect.result(releaseCheckoutLock(lock)).pipe(
+            Effect.map(result => {
+              unlocked = result
             })
           )
       )
@@ -341,16 +362,26 @@ export const retireCheckout = (options: RetireOptions) =>
 
     const result = locked.success
 
-    if (Exit.isFailure(unlocked) && result.status === 'retired') {
+    if (Result.isSuccess(unlocked)) return result
+
+    const unlockError = unlocked.failure.message
+
+    if (result.status === 'retired') {
       const failedUnlock: RetireResult = {
         ...result,
         status: 'failed',
         reason: 'unlock-failed',
-        error: `cannot release provision lock ${lockDirectory}`
+        error: unlockError
       }
 
       return failedUnlock
     }
 
-    return result
+    // The step's failure stays the reason; the lock left behind is reported with it.
+    const failedBoth: RetireResult = {
+      ...result,
+      error: `${result.error}; also ${unlockError}`
+    }
+
+    return failedBoth
   })
