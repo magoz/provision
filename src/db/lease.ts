@@ -231,7 +231,7 @@ export const allLeases = Effect.gen(function* () {
  * record that does not decode, or one filed under another identity than the worktree and lease it
  * names means ownership cannot be established (for `provision retire`, which must not miss a lease
  * of the checkout it cleans up). A record removed between listing and reading (a concurrent
- * `release` of another checkout) is simply gone. `allLeases` stays lenient for listing.
+ * `release` of another checkout) is simply gone; a dangling symlink is not, and fails. `allLeases` stays lenient for listing.
  */
 export const allLeasesStrict = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem
@@ -252,12 +252,23 @@ export const allLeasesStrict = Effect.gen(function* () {
     if (!entry.endsWith('.json')) continue
 
     const file = path.join(directory, entry)
+    const unreadable = new LeaseError({ message: `cannot read lease record ${file}` })
     const content = yield* fs.readFileString(file).pipe(
       Effect.map(Option.some),
       Effect.catch(error =>
         Predicate.isTagged(error.reason, 'NotFound')
-          ? Effect.succeed(Option.none<string>())
-          : Effect.fail(new LeaseError({ message: `cannot read lease record ${file}` }))
+          ? // Skipped only when the entry itself is gone; a dangling symlink (or anything else
+            // still there) is a record that cannot be read.
+            fs.readLink(file).pipe(
+              Effect.matchEffect({
+                onFailure: linkError =>
+                  Predicate.isTagged(linkError.reason, 'NotFound')
+                    ? Effect.succeed(Option.none<string>())
+                    : Effect.fail(unreadable),
+                onSuccess: () => Effect.fail(unreadable)
+              })
+            )
+          : Effect.fail(unreadable)
       )
     )
 

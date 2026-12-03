@@ -1,8 +1,18 @@
 import { createHash } from 'node:crypto'
-import { chmod, mkdir, readdir, readFile, rename, stat, symlink, writeFile } from 'node:fs/promises'
+import {
+  chmod,
+  mkdir,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  stat,
+  symlink,
+  writeFile
+} from 'node:fs/promises'
 import { join } from 'node:path'
 import { describe, expect, it } from '@effect/vitest'
-import { Cause, Effect, Exit, Fiber, Option } from 'effect'
+import { Cause, Effect, Exit, Fiber, FileSystem, Option } from 'effect'
 import { dbTestLayer, temporaryDirectory } from '../testing/temporary.ts'
 import { LeaseError, type Lease } from './domain.ts'
 import {
@@ -229,12 +239,56 @@ describe('allLeasesStrict', () => {
       Effect.gen(function* () {
         const worktree = '/worktrees/repo/feature'
         yield* writeLease(makeLease(worktree, 'default', `${worktree}/.env.local`))
-        // Listed, but reading it finds nothing (ENOENT), as after a concurrent release.
-        yield* Effect.promise(() =>
-          symlink(join(stateHome, 'gone.json'), join(directoryOf(stateHome), 'vanished.json'))
+        yield* writeLease(makeLease('/worktrees/repo/other', 'default', '/x/.env.local'))
+        const fs = yield* FileSystem.FileSystem
+        const directory = directoryOf(stateHome)
+        const names = yield* Effect.promise(() => readdir(directory))
+        const other = yield* Effect.promise(async () => {
+          for (const name of names) {
+            const content = await readFile(join(directory, name), 'utf8')
+            if (content.includes('/worktrees/repo/other')) return join(directory, name)
+          }
+
+          return ''
+        })
+        const removed: Array<string> = []
+        // Listed, then removed right before it is read, as by a concurrent release.
+        const releasing: FileSystem.FileSystem = {
+          ...fs,
+          readFileString: (file, encoding) =>
+            Effect.gen(function* () {
+              if (file === other) {
+                removed.push(file)
+                yield* Effect.promise(() => rm(file))
+              }
+
+              return yield* fs.readFileString(file, encoding)
+            })
+        }
+
+        const leases = yield* allLeasesStrict.pipe(
+          Effect.provideService(FileSystem.FileSystem, releasing)
         )
 
-        expect((yield* allLeasesStrict).map(lease => lease.leaseName)).toEqual(['default'])
+        expect(removed).toEqual([other])
+        expect(leases.map(lease => lease.worktree)).toEqual([worktree])
+      })
+    )
+  )
+
+  it.live('fails on a dangling symlink in place of a record', () =>
+    withStateHome(stateHome =>
+      Effect.gen(function* () {
+        const worktree = '/worktrees/repo/feature'
+        yield* writeLease(makeLease(worktree, 'default', `${worktree}/.env.local`))
+        yield* Effect.promise(() =>
+          symlink(join(stateHome, 'gone.json'), join(directoryOf(stateHome), 'dangling.json'))
+        )
+
+        const error = yield* Effect.flip(allLeasesStrict)
+
+        expect(error.message).toContain('cannot read lease record')
+        expect(error.message).toContain('dangling.json')
       })
     )
   )

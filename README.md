@@ -525,7 +525,8 @@ Under the same per-checkout lock as `env` (and a standalone `provision db create
 
 0. reads the checkout's lease records strictly (an unreadable record, or one whose file name does
    not match the worktree and lease it names, could be this checkout's: it refuses with
-   `lease-records`; a record deleted while it reads is skipped) and resolves the Neon profile that
+   `lease-records`; a record whose entry is deleted while it reads is skipped, but a dangling
+   symlink in its place is not) and resolves the Neon profile that
    releases each lease: from its `.env.local`; else the profile an earlier run saved from it;
    else global auth (refuses with `lease-config` otherwise). Profiles read from `.env.local` are
    saved, mode `0600`, in the checkout's Git directory
