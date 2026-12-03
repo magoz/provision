@@ -492,7 +492,7 @@ provision env --skip-install --skip-setup          # refresh .env.local and .env
 ## `provision retire`
 
 ```bash
-provision retire --repo <absolute-worktree-path> [--non-interactive] [--json]
+provision retire --repo <absolute-worktree-path> [--skip-teardown] [--non-interactive] [--json]
 ```
 
 Run it before deleting a linked worktree; it is the reverse of `provision env` for every platform.
@@ -501,7 +501,8 @@ Under the same per-checkout lock as `env`, in this order:
 1. runs `package.json` `provision.teardown` from the checkout root (through `$SHELL -lc`, like
    setup). It runs first, while everything still exists, so the repository can stop its own
    processes and services cleanly (a dev server, `docker compose down`) before anything is
-   removed from under them;
+   removed from under them. `--skip-teardown` skips it (an escape hatch for a broken teardown;
+   reported as `skipped`), while steps 2 and 3 still run;
 2. removes Docker containers (`docker rm --force --volumes`) and then named volumes
    (`docker volume rm`) labelled `dev.checkout=<checkout>`. The label value must equal the
    checkout path exactly: a parent, sibling, or nested path never matches. This catches whatever
@@ -550,7 +551,7 @@ failure:
 | Field             | Values                                                                                                                                                   |
 | ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `status`          | `retired` (delete the checkout now) or `failed` (keep it; `reason` and `error` say why)                                                                  |
-| `teardown.status` | `ran`, `none` (no `provision.teardown`), `failed`, or `not-run`; `commands` counts the declared commands                                                 |
+| `teardown.status` | `ran`, `none` (no `provision.teardown`), `skipped` (`--skip-teardown`), `failed`, or `not-run`; `commands` counts the declared commands                  |
 | `docker.status`   | `checked`, `unchecked` (Docker unavailable; `reason`), `failed` (`reason`), or `not-run`; `containers` and `volumes` list what was removed               |
 | `leases.status`   | `checked`, `failed` (`reason`), or `not-run`; `released` lists each released lease (`status`: `released`, or `already-gone` when its branch had expired) |
 | `reason`          | only when `failed`: a stable code (below)                                                                                                                |

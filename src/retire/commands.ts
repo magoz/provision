@@ -13,6 +13,8 @@ const describeTeardown = (teardown: TeardownReport) => {
       return `${teardown.commands} command(s)`
     case 'none':
       return 'none declared'
+    case 'skipped':
+      return `skipped (${teardown.commands} command(s), --skip-teardown)`
     case 'failed':
       return 'failed'
     case 'not-run':
@@ -75,6 +77,10 @@ export const retireCommand = Command.make(
       Flag.withDescription('the linked worktree to retire, as its absolute canonical path')
     ),
     nonInteractive: booleanFlag('non-interactive', 'teardown commands get no terminal input'),
+    skipTeardown: booleanFlag(
+      'skip-teardown',
+      'do not run package.json provision.teardown (when it is broken); labelled Docker resources and leases are still removed'
+    ),
     json: booleanFlag(
       'json',
       'print only the result object on stdout; progress and teardown output go to stderr'

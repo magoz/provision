@@ -423,6 +423,27 @@ describe('provision retire', () => {
     })
   )
 
+  it.live('skips a broken teardown on request and still cleans up', () =>
+    Effect.gen(function* () {
+      const env = yield* fixture({
+        packageJson: { provision: { teardown: ['pnpm env:local down'] } },
+        failingTeardown: ['pnpm env:local down'],
+        leases: ['default']
+      })
+
+      const output = yield* env.retire('--repo', env.worktree, '--skip-teardown', '--json')
+
+      expect(process.exitCode).toBeUndefined()
+      expect(parse(output.stdout)).toMatchObject({
+        status: 'retired',
+        teardown: { status: 'skipped', commands: 1 },
+        docker: { status: 'checked', containers: [{ id: 'c1', name: 'feature-pg' }] },
+        leases: { status: 'checked', released: [{ lease: 'default', status: 'released' }] }
+      })
+      expect(env.invocations.some(invocation => invocation.args[0] === '-lc')).toBe(false)
+    })
+  )
+
   it.live('stops at a failed teardown command before touching Docker or leases', () =>
     Effect.gen(function* () {
       const env = yield* fixture({

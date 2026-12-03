@@ -47,16 +47,19 @@ export interface RetireOptions {
   readonly repo: string
   /** Teardown commands get no terminal input. */
   readonly nonInteractive: boolean
+  /** Do not run `provision.teardown` (escape hatch for a broken teardown). */
+  readonly skipTeardown: boolean
   /** Our own stdout carries only the JSON result; progress and teardown output go to stderr. */
   readonly json: boolean
 }
 
 /**
- * `provision.teardown`: `ran` (every command succeeded), `none` (none declared), `failed` (a
- * command failed; later steps did not run), or `not-run` (an earlier check failed).
+ * `provision.teardown`: `ran` (every command succeeded), `none` (none declared), `skipped`
+ * (`--skip-teardown`), `failed` (a command failed; later steps did not run), or `not-run` (an
+ * earlier check failed).
  */
 export interface TeardownReport {
-  readonly status: 'ran' | 'none' | 'failed' | 'not-run'
+  readonly status: 'ran' | 'none' | 'skipped' | 'failed' | 'not-run'
   /** Declared commands (all of them ran when `ran`). */
   readonly commands: number
 }

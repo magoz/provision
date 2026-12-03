@@ -35,6 +35,13 @@ const runTeardown = (checkout: string, commands: ReadonlyArray<string>, options:
       return { report: none, error: Option.none<string>() }
     }
 
+    if (options.skipTeardown) {
+      yield* progress(options.json, `teardown: skipped ${commands.length} command(s)`)
+      const skipped: TeardownReport = { status: 'skipped', commands: commands.length }
+
+      return { report: skipped, error: Option.none<string>() }
+    }
+
     for (const command of commands) {
       yield* progress(options.json, `teardown: ${command}`)
 

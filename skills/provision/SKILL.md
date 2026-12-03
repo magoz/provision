@@ -96,6 +96,9 @@ it, since labelled containers may remain.
   (`primary`, `relative`, `not-canonical`, `subdirectory`, `locked`, …) changed nothing; failures
   (`teardown-failed`, `docker-failed`, `leases-failed`) stopped part way. Fix the cause and rerun;
   it resumes. `locked`: `provision env` (or its setup) is still running there; wait and rerun.
+- **Broken teardown** (`teardown-failed` and the human agrees the repository's teardown is at
+  fault): rerun with `--skip-teardown`; labelled containers, volumes, and leases are still
+  removed.
 - For a Cloudflare app, label every container and named volume the repository's setup creates
   with `dev.checkout=<absolute canonical checkout path>`, or declare `provision.teardown`, so
   `retire` cleans it up.
