@@ -183,8 +183,9 @@ export interface EnvMerge {
   /** Values no form reads back exactly through every reader; the file is unchanged for them. */
   readonly unwritable: ReadonlyArray<string>
   /**
-   * Added or updated keys another declaration references as `$KEY` or `${KEY}`: Vite
-   * (dotenv-expand) expands references, so what it reads for those declarations changes too.
+   * Added or updated keys another declaration's parsed (dotenv) value references as `$KEY` or
+   * `${KEY}`: Vite (dotenv-expand) expands references, so what it reads for those declarations
+   * changes too. Comments are not values, so a reference in one does not count.
    */
   readonly referenced: ReadonlyArray<string>
 }
@@ -307,11 +308,12 @@ export const mergeEnvValues = (
     return got.size === wanted.size && [...wanted].every(([key, value]) => got.get(key) === value)
   })
 
+  // What dotenv-expand (Vite) expands: the values dotenv parses (any declaration form, comments
+  // dropped), not the raw lines.
   const changed = [...added, ...updated]
+  const parsed = [...parseDotenv(result)]
   const referenced = changed.filter(key =>
-    segments(result).some(
-      part => part.kind === 'declaration' && part.key !== key && references(part.text, key)
-    )
+    parsed.some(([other, value]) => other !== key && references(value, key))
   )
 
   return {

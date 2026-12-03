@@ -201,4 +201,26 @@ describe('mergeEnvValues', () => {
 
     expect(merged.referenced).toEqual(['PORT', 'HOST'])
   })
+
+  it('finds references in any declaration form dotenv parses, such as KEY: value', () => {
+    const merged = mergeEnvValues(
+      'OTHER: $HOST/api\nexport NEXT=${PORT:-80}\n',
+      values(['HOST', 'new'], ['PORT', '1']),
+      'update'
+    )
+
+    expect(merged.content).toBeDefined()
+    expect(merged.referenced).toEqual(['HOST', 'PORT'])
+  })
+
+  it('ignores references in comments, which no reader expands', () => {
+    const merged = mergeEnvValues(
+      '# URL=https://$HOST/api\nURL=https://example.test # was ${HOST}\n',
+      values(['HOST', 'new']),
+      'update'
+    )
+
+    expect(merged.content).toBeDefined()
+    expect(merged.referenced).toEqual([])
+  })
 })

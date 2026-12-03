@@ -715,8 +715,9 @@ seconds) and writes the values into the app's `.env.local`.
   itself, such as a database port or a generated secret, and comments) stays byte for byte, and
   each reader below must read every other declaration exactly as before, or nothing is merged.
   This covers literal values: Vite expands `$KEY` and `${KEY}` references, so when another
-  declaration references a key the item adds or updates, `env` warns that its expanded value
-  changes too.
+  declaration's value (as dotenv parses it, in any form such as `OTHER: $KEY`; comments do not
+  count) references a key the item adds or updates, `env` warns that its expanded value changes
+  too.
 - `--env-conflict` decides about keys `.env.local` already sets differently: `overwrite`
   (default) updates them, `preserve` keeps them, `error` stops before setup, `ask` asks (and fails
   without a terminal). Values that cannot be written (below) are set aside first, so they never
