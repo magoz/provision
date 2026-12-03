@@ -1561,6 +1561,7 @@ describe('selectSteps', () => {
       expect(platformSteps('vercel')).not.toContain('github')
       expect(yield* selectSteps('cloudflare', undefined, Option.none())).toEqual([
         'neon',
+        'ai-gateway',
         'upstash',
         'resend',
         'reports',
@@ -1572,7 +1573,7 @@ describe('selectSteps', () => {
 
   it.effect("refuses the other platform's steps, requested or declared", () =>
     Effect.gen(function* () {
-      for (const step of ['vercel', 'ai-gateway', 'r2', 'domain']) {
+      for (const step of ['vercel', 'r2', 'domain']) {
         const error = yield* selectSteps('cloudflare', undefined, Option.some(step)).pipe(
           Effect.flip
         )

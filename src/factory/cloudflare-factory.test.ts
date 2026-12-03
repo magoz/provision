@@ -187,6 +187,10 @@ const handMade = (world: FakeWorld, options: { readonly ruleset?: boolean } = {}
     { team_id: 'team-prod', team_name: 'acme-app-prod' }
   )
   world.resend.keys.push({ id: 're-prod', name: 'acme-app-prod' })
+  world.vercel.apiKeys.push(
+    { id: 'key_prod', name: 'acme-app', purpose: 'ai-gateway', value: 'vck_prod' },
+    { id: 'key_dev', name: 'acme-app-dev', purpose: 'ai-gateway', value: 'vck_dev' }
+  )
   world.reports.tokens.push(
     { id: 'rt-dev', name: 'acme-app-dev', revokedAt: null },
     { id: 'rt-prod', name: 'acme-app-prod', revokedAt: null }
@@ -203,12 +207,14 @@ const handMade = (world: FakeWorld, options: { readonly ruleset?: boolean } = {}
   }
   addOpItem(world, 'acme-dev', 'acme-app-dev', {
     BASELINE_DATABASE_URL: 'postgres://hand/baseline',
+    AI_GATEWAY_API_KEY: 'vck_dev',
     BETTER_AUTH_SECRET: 'dev-secret',
     ...qstash,
     ...reports
   })
   addOpItem(world, 'acme-prod', 'acme-app-prod', {
     DATABASE_URL: 'postgres://hand/production',
+    AI_GATEWAY_API_KEY: 'vck_prod',
     BETTER_AUTH_SECRET: 'prod-secret',
     RESEND_API_KEY: 're_hand',
     AUTH_EMAIL_FROM: 'Acme <hi@acme.test>',
@@ -248,12 +254,22 @@ describe('provision factory for a Cloudflare app', () => {
       expect(printed).toContain(
         'platform: cloudflare (alchemy.run.ts); values go to 1Password item acme-dev/acme-app-dev and 1Password item acme-prod/acme-app-prod'
       )
-      expect(printed).toContain('steps: neon, upstash, resend, reports, secrets, github')
+      expect(printed).toContain(
+        'steps: neon, ai-gateway, upstash, resend, reports, secrets, github'
+      )
 
-      // Alchemy owns Cloudflare, and there is no Vercel project.
+      // Alchemy owns Cloudflare, and there is no Vercel project: only AI Gateway keys.
       expect(world.vercel.projects.size).toBe(0)
       expect(world.cloudflare.buckets.size).toBe(0)
-      expect(invocations.some(invocation => invocation.command === 'vercel')).toBe(false)
+      expect(
+        invocations
+          .filter(invocation => invocation.command === 'vercel')
+          .every(invocation => invocation.args[1]?.startsWith('/v1/api-keys') === true)
+      ).toBe(true)
+      expect(world.vercel.apiKeys.map(key => key.name).toSorted()).toEqual([
+        'acme-app',
+        'acme-app-dev'
+      ])
 
       expect(world.neon.projects.map(project => project.name)).toEqual([
         'acme-app-dev',
@@ -271,6 +287,7 @@ describe('provision factory for a Cloudflare app', () => {
       const production = prod(world)
 
       expect(Object.keys(development).toSorted()).toEqual([
+        'AI_GATEWAY_API_KEY',
         'BASELINE_DATABASE_URL',
         'BETTER_AUTH_SECRET',
         'QSTASH_CURRENT_SIGNING_KEY',
@@ -281,6 +298,7 @@ describe('provision factory for a Cloudflare app', () => {
         'REPORT_RECEIVER_URL'
       ])
       expect(Object.keys(production).toSorted()).toEqual([
+        'AI_GATEWAY_API_KEY',
         'AUTH_EMAIL_FROM',
         'BETTER_AUTH_SECRET',
         'DATABASE_URL',
@@ -299,6 +317,13 @@ describe('provision factory for a Cloudflare app', () => {
         type: 'STRING'
       })
       expect(production['RESEND_API_KEY']?.type).toBe('CONCEALED')
+      // Deploys spend on <repo>, local runs on <repo>-dev.
+      const gateway = (name: string) => world.vercel.apiKeys.find(key => key.name === name)?.value
+      expect(production['AI_GATEWAY_API_KEY']).toEqual({
+        value: gateway('acme-app'),
+        type: 'CONCEALED'
+      })
+      expect(development['AI_GATEWAY_API_KEY']?.value).toBe(gateway('acme-app-dev'))
       expect(development['BETTER_AUTH_SECRET']?.value).not.toBe(
         production['BETTER_AUTH_SECRET']?.value
       )
@@ -392,6 +417,7 @@ describe('provision factory for a Cloudflare app', () => {
         'exists: BASELINE_DATABASE_URL (1Password item acme-dev/acme-app-dev)',
         'exists: DATABASE_URL (1Password item acme-prod/acme-app-prod)',
         'exists: Resend key acme-app-prod',
+        'exists: AI Gateway key acme-app (AI_GATEWAY_API_KEY: 1Password item acme-prod/acme-app-prod)',
         'exists: report token acme-app-dev',
         'exists: BETTER_AUTH_SECRET (1Password item acme-prod/acme-app-prod)',
         'exists: AUTH_EMAIL_FROM (1Password item acme-prod/acme-app-prod)',
@@ -474,6 +500,41 @@ describe('provision factory for a Cloudflare app', () => {
       yield* output('--on-existing', 'overwrite', '--only', 'resend')
       expect(world.resend.keys.map(key => key.name)).toEqual(['acme-app-prod'])
       expect(prod(world)['RESEND_API_KEY']?.value).not.toBe('re_hand')
+    })
+  )
+
+  it.live('rotates an AI Gateway key whose value its item lacks, only on overwrite', () =>
+    Effect.gen(function* () {
+      const { world, output } = yield* setup()
+      world.vercel.apiKeys.push({
+        id: 'key_prod',
+        name: 'acme-app',
+        purpose: 'ai-gateway',
+        value: 'vck_prod'
+      })
+      addOpItem(world, 'acme-dev', 'acme-app-dev', { AI_GATEWAY_API_KEY: 'vck_hand' })
+
+      const planned = yield* output('--dry-run', '--only', 'ai-gateway')
+      expect(planned).toContain(
+        'exists: AI Gateway key acme-app (AI_GATEWAY_API_KEY: 1Password item acme-prod/acme-app-prod) (its value is missing from 1Password item acme-prod/acme-app-prod and cannot be recovered)'
+      )
+      expect(planned).toContain(
+        'exists: 1Password item acme-dev/acme-app-dev values set without AI Gateway key acme-app-dev'
+      )
+
+      yield* output('--on-existing', 'reuse', '--only', 'ai-gateway')
+      expect(process.exitCode).toBe(2)
+      expect(world.vercel.apiKeys.map(key => key.id)).toEqual(['key_prod'])
+
+      process.exitCode = undefined
+      yield* output('--on-existing', 'overwrite', '--only', 'ai-gateway')
+      expect(process.exitCode).toBeUndefined()
+      const prodKey = world.vercel.apiKeys.find(key => key.name === 'acme-app')
+      expect(prodKey?.id).not.toBe('key_prod')
+      expect(prod(world)['AI_GATEWAY_API_KEY']?.value).toBe(prodKey?.value)
+      expect(dev(world)['AI_GATEWAY_API_KEY']?.value).toBe(
+        world.vercel.apiKeys.find(key => key.name === 'acme-app-dev')?.value
+      )
     })
   )
 
@@ -615,7 +676,7 @@ describe('provision factory for a Cloudflare app', () => {
       Effect.gen(function* () {
         const { world, invocations, output } = yield* setup()
 
-        for (const step of ['vercel', 'r2', 'ai-gateway', 'domain']) {
+        for (const step of ['vercel', 'r2', 'domain']) {
           process.exitCode = undefined
           const printed = yield* output('--only', step, '--domain', 'app.acme.test')
           expect(process.exitCode).toBe(2)

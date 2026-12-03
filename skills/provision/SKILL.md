@@ -303,11 +303,12 @@ explicit request), `abort`. Data (databases, buckets, teams) is never deleted or
 ### Cloudflare apps
 
 The factory detects a Cloudflare app like `provision env` does (`platform:` line). It runs `neon`,
-`upstash`, `resend`, `reports`, `secrets`, and `github` (no `--domain` needed); `vercel`,
-`ai-gateway`, `r2`, and `domain` fail, since Alchemy owns everything on Cloudflare. Values go to
-1Password items instead of Vercel: `<dev_vault>/<repo>-dev` (what `provision env` pulls:
-`BASELINE_DATABASE_URL`, development secrets, QStash, reports) and `<prod_vault>/<repo>-prod`
-(what Alchemy deploys with: `DATABASE_URL` (Neon's direct URL), `RESEND_API_KEY`,
+`ai-gateway`, `upstash`, `resend`, `reports`, `secrets`, and `github` (no `--domain` needed);
+`vercel`, `r2` (apps use Alchemy's R2 binding), and `domain` fail, since Alchemy owns everything
+on Cloudflare. Values go to 1Password items instead of Vercel: `<dev_vault>/<repo>-dev` (what
+`provision env` pulls: `BASELINE_DATABASE_URL`, `AI_GATEWAY_API_KEY` of `<repo>-dev`, development
+secrets, QStash, reports) and `<prod_vault>/<repo>-prod` (what Alchemy deploys with:
+`DATABASE_URL` (Neon's direct URL), `AI_GATEWAY_API_KEY` of `<repo>`, `RESEND_API_KEY`,
 `AUTH_EMAIL_FROM`, production secrets, QStash, reports). The vaults come from the factory item's
 `deploy` section.
 

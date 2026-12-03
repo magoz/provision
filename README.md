@@ -271,7 +271,8 @@ narrowed by `--only`) for the checkout's GitHub repository `<owner>/<repo>`. Res
 `<repo>` (Vercel project), `<repo>-dev` (pre-production), and `<repo>-prod` (production).
 
 The platform is detected as for [`provision env`](#provision-env). A **Cloudflare app** runs
-`neon`, `upstash`, `resend`, `reports`, `secrets`, and `github`, and writes 1Password items instead
+`neon`, `ai-gateway`, `upstash`, `resend`, `reports`, `secrets`, and `github`, and writes 1Password
+items instead
 of Vercel (see [Cloudflare apps](#cloudflare-apps)); everything else, including a repository with no
 evidence yet, is a **Vercel app** and runs every step but `github`. `--domain` is required only for
 `r2` and `domain`.
@@ -329,8 +330,9 @@ evidence yet, is a **Vercel app** and runs every step but `github`. `--domain` i
 
 Alchemy deploys a Cloudflare app from GitHub Actions on every push to `main`, and owns everything on
 Cloudflare (Workers, Durable Objects, Hyperdrive, R2, domains): the factory creates no Cloudflare
-resource and no Vercel project, so `vercel`, `ai-gateway`, `r2`, and `domain` fail, requested with
-`--only` or declared in `provision.factory.steps`. Values go to two 1Password Server items, one
+resource and no Vercel project (only AI Gateway keys on the factory's Vercel team), so `vercel`,
+`r2` (apps use Alchemy's R2 binding), and `domain` fail, requested with `--only` or declared in
+`provision.factory.steps`. Values go to two 1Password Server items, one
 field per variable (the field title is the name; concealed for secrets, text for plain values):
 
 - **`<deploy.dev_vault>/<repo>-dev`**: what [`provision env`](#development-values-from-1password)
@@ -347,14 +349,15 @@ factory's own 1Password credential, which needs write access to both vaults (see
 [Passphrase and 1Password authentication](#passphrase-and-1password-authentication)); values travel
 through `op`'s stdin, never its arguments.
 
-| Step      | Creates                                                                                    | Development item (`<repo>-dev`)                  | Production item (`<repo>-prod`)                                         |
-| --------- | ------------------------------------------------------------------------------------------ | ------------------------------------------------ | ----------------------------------------------------------------------- |
-| `neon`    | `<repo>-dev` (protected `baseline`), `<repo>-prod` (protected `production`, 7-day history) | `BASELINE_DATABASE_URL`: `baseline`'s direct URL | `DATABASE_URL`: `production`'s direct URL (Hyperdrive pools; no pooler) |
-| `upstash` | `<repo>-dev`/`-prod` teams                                                                 | `QSTASH_*`, pasted by you                        | `QSTASH_*`, pasted by you                                               |
-| `resend`  | sending-only key `<repo>-prod` (local development sends no email)                          | —                                                | `RESEND_API_KEY`                                                        |
-| `reports` | report tokens                                                                              | `REPORT_RECEIVER_*`                              | `REPORT_RECEIVER_*`                                                     |
-| `secrets` | the `--secret` values, separate per item                                                   | those                                            | those, plus `AUTH_EMAIL_FROM` (text)                                    |
-| `github`  | see below                                                                                  | —                                                | —                                                                       |
+| Step         | Creates                                                                                    | Development item (`<repo>-dev`)                  | Production item (`<repo>-prod`)                                         |
+| ------------ | ------------------------------------------------------------------------------------------ | ------------------------------------------------ | ----------------------------------------------------------------------- |
+| `neon`       | `<repo>-dev` (protected `baseline`), `<repo>-prod` (protected `production`, 7-day history) | `BASELINE_DATABASE_URL`: `baseline`'s direct URL | `DATABASE_URL`: `production`'s direct URL (Hyperdrive pools; no pooler) |
+| `ai-gateway` | Vercel AI Gateway keys `<repo>` and `<repo>-dev` on the factory's team                     | `AI_GATEWAY_API_KEY` (`<repo>-dev`)              | `AI_GATEWAY_API_KEY` (`<repo>`)                                         |
+| `upstash`    | `<repo>-dev`/`-prod` teams                                                                 | `QSTASH_*`, pasted by you                        | `QSTASH_*`, pasted by you                                               |
+| `resend`     | sending-only key `<repo>-prod` (local development sends no email)                          | —                                                | `RESEND_API_KEY`                                                        |
+| `reports`    | report tokens                                                                              | `REPORT_RECEIVER_*`                              | `REPORT_RECEIVER_*`                                                     |
+| `secrets`    | the `--secret` values, separate per item                                                   | those                                            | those, plus `AUTH_EMAIL_FROM` (text)                                    |
+| `github`     | see below                                                                                  | —                                                | —                                                                       |
 
 Database URLs are the branch owner role's direct (non-pooler) connection strings; there is no
 sandbox key, `DATABASE_URL_UNPOOLED`, or Neon Vercel integration for Cloudflare apps.
@@ -384,7 +387,7 @@ provision factory --checkout ~/src/acme-edge --sender-name Acme --email-from nor
 ```text
 provision factory: acme/acme-edge with factory acme (dry run: nothing is changed)
   platform: cloudflare (alchemy.run.ts); values go to 1Password item acme-dev/acme-edge-dev and 1Password item acme-prod/acme-edge-prod
-  steps: neon, upstash, resend, reports, secrets, github
+  steps: neon, ai-gateway, upstash, resend, reports, secrets, github
 
 [neon]
   exists: Neon project acme-edge-dev (on-existing=ask)

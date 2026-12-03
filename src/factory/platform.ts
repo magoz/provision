@@ -6,7 +6,8 @@ import { factoryError } from './context.ts'
 /**
  * What the factory provisions for, from `provision env`'s platform detection:
  * - `cloudflare`: deployed with Alchemy from GitHub Actions. Alchemy owns every Cloudflare
- *   resource, so the factory creates none and no Vercel project; values go to 1Password items;
+ *   resource, so the factory creates none and no Vercel project (only AI Gateway keys on the
+ *   factory's Vercel team); values go to 1Password items;
  * - `vercel`: everything else, including a repository with no evidence yet (the `vercel` step
  *   creates its project), as before Cloudflare apps.
  */
@@ -17,7 +18,8 @@ export type FactoryPlatform =
 /** Steps only one platform runs; every other step runs on both. */
 const cloudflareOnlySteps: ReadonlyArray<FactoryStep> = ['github']
 
-const vercelOnlySteps: ReadonlyArray<FactoryStep> = ['vercel', 'ai-gateway', 'r2', 'domain']
+/** Alchemy owns a Cloudflare app's Cloudflare resources (R2 through its binding, domains). */
+const vercelOnlySteps: ReadonlyArray<FactoryStep> = ['vercel', 'r2', 'domain']
 
 /** The steps a platform runs, in canonical order: its default when none are declared. */
 export const platformSteps = (platform: FactoryPlatform['kind']) =>
