@@ -83,7 +83,7 @@ Repositories declare their needs in the root `package.json`. Everything is optio
   "provision": {
     "appDir": "apps/web", // monorepo app directory; default "."
     "platform": "cloudflare", // "vercel" or "cloudflare"; default: detected (see `provision env`)
-    "env": "op://dev-provisioning/acme-app", // development values from 1Password (not for Vercel apps)
+    "env": "op://dev-provisioning/acme-app-dev", // development values from 1Password (not for Vercel apps)
     "setup": ["pnpm db:migrate"], // run by `provision env` after provisioning
     "teardown": ["pnpm env:local down"], // run by `provision retire` before it cleans up
     "factory": {
@@ -596,23 +596,24 @@ Exit codes: `0` retired (including Docker `unchecked`), `1` usage error (for exa
 ## Development values from 1Password
 
 Apps that are not on Vercel (Cloudflare apps, tools) can get their development values, such as
-third-party API keys for local development, from one 1Password item per project. One box-wide,
+third-party API keys for local development, from one 1Password item per project and stage. One box-wide,
 read-only service account reads them for every project, so adding a project never needs a new
 service account.
 
-**Layout.** A vault `dev-provisioning`; in it one item per project (for example a Server item `acme-app`, with
+**Layout.** A vault `dev-provisioning`; in it one item per project and stage, named `<project>-<stage>` (for example a Server item
+`acme-app-dev`, with
 a section "Environment"). Every text or concealed field is a variable: the field's title is the
 variable name (`[A-Za-z_][A-Za-z0-9_]*`). Notes, other field types, other titles, and empty fields
 are ignored with a notice; two fields with the same name fail the run. The repository points at
 its item:
 
 ```jsonc
-"provision": { "env": "op://dev-provisioning/acme-app" }
+"provision": { "env": "op://dev-provisioning/acme-app-dev" }
 ```
 
 **Owner setup, once:**
 
-1. In 1Password, create the vault `dev-provisioning`, and in it one item per project (above).
+1. In 1Password, create the vault `dev-provisioning`, and in it one item per project and stage (above).
 2. Create a service account `provision-dev` with read access to `dev-provisioning` only (1Password.com:
    Developer → Service accounts → New service account, or
    `op service-account create provision-dev --vault dev-provisioning:read_items`). Save its token.
