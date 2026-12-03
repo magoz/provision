@@ -1,5 +1,5 @@
 import { Effect } from 'effect'
-import { parseEnvFile } from '../shared/env-file.ts'
+import { declaredEnvKeys } from '../shared/env-merge.ts'
 import { fail } from './domain.ts'
 
 /** Variables Vercel adds to pulls of deployment targets that do not belong in local env files. */
@@ -109,7 +109,11 @@ export const keepExistingDatabaseUrls = (pulled: string, existing: string) => {
   return `${lines.join('\n')}${trailingNewline ? '\n' : ''}`
 }
 
+/**
+ * Fails when any dotenv reader would find the reset consent in `.env.local`: parsed with the same
+ * grammars as the 1Password merge (`export`, multi-line quoted values), not line by line.
+ */
 export const ensureNoLocalResetConsent = (localContent: string) =>
-  parseEnvFile(localContent).has(resetConsentKey)
+  declaredEnvKeys(localContent).has(resetConsentKey)
     ? Effect.fail(fail(`${resetConsentKey} is forbidden in .env.local`))
     : Effect.void

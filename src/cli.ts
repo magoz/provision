@@ -14,6 +14,10 @@ import { PassphraseLive } from './factory/passphrase.ts'
 import { RegistryLocationLive } from './factory/registry.ts'
 import { SecretInputLive } from './factory/secret-input.ts'
 import { readPackageInfo } from './package-info.ts'
+import { retireCommand } from './retire/commands.ts'
+import { DevHostLive, DevTokenLocationLive } from './shared/dev-token.ts'
+import { exitWhenDone } from './shared/exit.ts'
+import { OnePasswordItemsLive } from './shared/onepassword-items.ts'
 import { ProcessRunnerLive } from './shared/process.ts'
 
 // Private configuration, lease, and env files are protected from their first write.
@@ -28,9 +32,16 @@ const contract = Command.make('contract', {}, () =>
 
 const provision = Command.make('provision').pipe(
   Command.withDescription(
-    'Provision projects (factory), local checkouts (env), and databases (db)'
+    'Provision projects (factory), local checkouts (env, retire), and databases (db)'
   ),
-  Command.withSubcommands([contract, configCommand, factoryCommand, envCommand, dbCommand])
+  Command.withSubcommands([
+    contract,
+    configCommand,
+    factoryCommand,
+    envCommand,
+    retireCommand,
+    dbCommand
+  ])
 )
 
 const main = Effect.gen(function* () {
@@ -45,7 +56,10 @@ const AppLayer = Layer.mergeAll(
   PassphraseLive,
   SecretInputLive,
   ManualStepLive,
+  DevTokenLocationLive,
+  DevHostLive,
+  OnePasswordItemsLive,
   ProcessRunnerLive
 ).pipe(Layer.provideMerge(NodeServices.layer))
 
-main.pipe(Effect.provide(AppLayer), NodeRuntime.runMain)
+main.pipe(Effect.provide(AppLayer), NodeRuntime.runMain({ teardown: exitWhenDone }))

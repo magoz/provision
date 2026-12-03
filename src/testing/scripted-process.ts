@@ -8,8 +8,11 @@ import {
   type ProcessOptions
 } from '../shared/process.ts'
 
-/** A scripted answer; omitted output fields default to empty. */
-export type ScriptResult = Partial<CapturedProcess>
+/**
+ * A scripted answer; omitted output fields default to empty. `fails` makes the command fail
+ * before producing an exit code: `not-found` (not installed) or `failed` (spawn or stream error).
+ */
+export type ScriptResult = Partial<CapturedProcess> & { readonly fails?: 'not-found' | 'failed' }
 
 export interface Invocation {
   readonly mode: 'capture' | 'inherit'
@@ -19,12 +22,14 @@ export interface Invocation {
   readonly input: string | undefined
   readonly env: Readonly<Record<string, string>> | undefined
   readonly interactive: boolean
+  readonly stdoutToStderr: boolean
+  readonly closeStdin: boolean
 }
 
 /**
  * Scripts external tools for tests. `git` always runs for real; every other command is recorded
  * and answered by `script`, which returns captured output (or `undefined` for empty success).
- * Throwing from `script` fails the invocation with a non-zero exit.
+ * A defect in `script` (a bug in the test double) stays a defect.
  */
 export const scriptedProcessLayer = (
   script: (
@@ -40,8 +45,17 @@ export const scriptedProcessLayer = (
 
       return Effect.isEffect(result) ? result : Effect.succeed(result)
     }).pipe(
-      Effect.map((result): CapturedProcess => ({ exitCode: 0, stdout: '', stderr: '', ...result })),
-      Effect.catchDefect(() => Effect.succeed({ exitCode: 1, stdout: '', stderr: '' }))
+      Effect.flatMap(result =>
+        result?.fails !== undefined
+          ? Effect.fail(
+              new ProcessError({ command: invocation.command, failure: { kind: result.fails } })
+            )
+          : Effect.succeed<CapturedProcess>({
+              exitCode: result?.exitCode ?? 0,
+              stdout: result?.stdout ?? '',
+              stderr: result?.stderr ?? ''
+            })
+      )
     )
   }
 
@@ -58,7 +72,9 @@ export const scriptedProcessLayer = (
       cwd: options.cwd,
       input: options.input,
       env: options.env,
-      interactive: options.interactive === true
+      interactive: options.interactive === true,
+      stdoutToStderr: options.stdoutToStderr === true,
+      closeStdin: options.closeStdin === true
     })
 
   return Layer.effect(
@@ -78,7 +94,12 @@ export const scriptedProcessLayer = (
                 Effect.flatMap(result =>
                   result.exitCode === 0
                     ? Effect.void
-                    : Effect.fail(new ProcessError({ command, exitCode: result.exitCode }))
+                    : Effect.fail(
+                        new ProcessError({
+                          command,
+                          failure: { kind: 'exit', exitCode: result.exitCode }
+                        })
+                      )
                 )
               )
       })

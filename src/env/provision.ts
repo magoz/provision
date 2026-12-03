@@ -1,8 +1,14 @@
-import { Cause, Console, Effect, Exit, FileSystem, Option, Path } from 'effect'
+import { Cause, Console, Duration, Effect, Exit, FileSystem, Option, Path } from 'effect'
 import { Prompt } from 'effect/cli'
 import type { Lease } from '../db/domain.ts'
 import { readLease, writeLease } from '../db/lease.ts'
 import { createLease, releaseLease } from '../db/operations.ts'
+import {
+  acquireCheckoutLock,
+  checkoutLockPath,
+  releaseCheckoutLock,
+  withCheckoutLock
+} from '../shared/checkout-lock.ts'
 import { gitOutput } from '../shared/git.ts'
 import { readPrivately, writePrivately } from '../shared/private-file.ts'
 import { inherit } from '../shared/process.ts'
@@ -14,10 +20,13 @@ import {
   ensureLocalDirectory,
   ensurePrivateMode,
   ensureProvisionPaths,
+  ensureSameTarget,
   ensureSecretPath,
   resolveAppDirectory,
   resolveCheckout
 } from './paths.ts'
+import { pullDevValues } from './dev-values.ts'
+import { describePlatform, detectPlatform, mixedEvidenceNotice } from './platform.ts'
 import {
   ensureNoLocalResetConsent,
   keepExistingDatabaseUrls,
@@ -26,15 +35,15 @@ import {
 import {
   ensureVercelLink,
   listExplicitVercelKeys,
+  occupied,
   pullVercelEnvironment,
-  readVercelIdentity,
-  usesVercel
+  readVercelIdentity
 } from './vercel.ts'
 
 type LeaseSlot = 'default' | 'test'
 
 const notAVercelApp =
-  'not a Vercel app (no provision.appDir/factory, vercel.json, or Vercel link in any checkout)'
+  'not a Vercel or Cloudflare app (no provision.appDir/factory/platform, vercel.json, Vercel link, alchemy.run.ts, or wrangler config)'
 
 /** What this invocation created or replaced, so a failed run can restore the previous state. */
 interface RollbackState {
@@ -139,31 +148,56 @@ const isUnexpected = (cause: Cause.Cause<unknown>) =>
   Cause.hasInterrupts(cause) || Cause.hasDies(cause)
 
 /**
- * Holds the checkout lock around `operation`; on failure runs `rollback` before releasing the
- * lock. Cleanup problems never hide the original cause, and defects or interruption are never
- * normalized into typed errors.
+ * Holds the checkout lock around `operation` and then `afterwards` (setup); runs `rollback` before
+ * releasing the lock only when `operation` itself failed or was interrupted, never for a failure
+ * in `afterwards`. Cleanup problems never hide the original cause, and defects or interruption are
+ * never normalized into typed errors.
  */
-export const withProvisionLifecycleUsing = <A, E, RAcquire, ROperation, RRollback, RRelease>(
-  acquire: Effect.Effect<string, EnvError, RAcquire>,
+export const withProvisionLifecycleUsing = <
+  L,
+  A,
+  B,
+  E,
+  E2,
+  RAcquire,
+  ROperation,
+  RAfterwards,
+  RRollback,
+  RRelease
+>(
+  acquire: Effect.Effect<L, EnvError, RAcquire>,
   operation: Effect.Effect<A, E, ROperation>,
+  afterwards: (result: A) => Effect.Effect<B, E2, RAfterwards>,
   rollback: Effect.Effect<void, EnvError, RRollback>,
-  release: (lock: string) => Effect.Effect<void, EnvError, RRelease>
+  release: (lock: L) => Effect.Effect<void, EnvError, RRelease>
 ) =>
   Effect.suspend(() => {
+    let operationSucceeded = false
     let rollbackExit: Exit.Exit<void, EnvError> | undefined
     let releaseExit: Exit.Exit<void, EnvError> | undefined
 
     return Effect.acquireUseRelease(
       acquire,
-      () => operation,
-      (lock, operationExit) =>
+      () =>
+        operation.pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              operationSucceeded = true
+            })
+          ),
+          Effect.flatMap(afterwards)
+        ),
+      (lock, useExit) =>
         Effect.gen(function* () {
-          if (Exit.isFailure(operationExit)) rollbackExit = yield* Effect.exit(rollback)
+          if (Exit.isFailure(useExit) && !operationSucceeded) {
+            rollbackExit = yield* Effect.exit(rollback)
+          }
+
           releaseExit = yield* Effect.exit(release(lock))
         })
     ).pipe(
       Effect.exit,
-      Effect.flatMap((operationExit): Effect.Effect<A, E | EnvError> => {
+      Effect.flatMap((operationExit): Effect.Effect<B, E | E2 | EnvError> => {
         const cleanupExits = [rollbackExit, releaseExit].filter(exit => exit !== undefined)
         const failedCleanup = cleanupExits.find(Exit.isFailure)
 
@@ -246,44 +280,103 @@ export const provisionEnvironment = (options: EnvOptions) =>
     // Read and validate repository configuration (including setup) before any mutation.
     const config = yield* readRepoConfig(repo).pipe(Effect.mapError(error => fail(error.message)))
 
-    const { appDir, directory } = yield* resolveAppDirectory(repo, options.appDir ?? config.appDir)
+    // Pinned before install: every later write checks the root and app still resolve here.
+    const { appDir, directory, canonicalRoot, canonicalDirectory } = yield* resolveAppDirectory(
+      repo,
+      options.appDir ?? config.appDir
+    )
+    const pinned = { canonicalRoot, canonicalDirectory }
     const vercelLinkRelative = path.join(appDir, '.vercel', 'project.json')
 
-    const vercel = yield* usesVercel({
+    const detection = yield* detectPlatform({
       checkout: repo,
       appDir,
-      declared: options.appDir !== undefined || config.declaresVercelApp,
+      directory,
+      config,
+      appDirFlag: options.appDir !== undefined,
       source: options.source,
       vercelProject: options.vercelProject
     })
 
+    const vercel = detection.platform === 'vercel'
+    const platform = describePlatform(detection)
+    const notice = mixedEvidenceNotice(detection)
+
+    if (Option.isSome(notice)) yield* Console.error(`provision env: notice: ${notice.value}`)
+
+    // Vercel apps get their development values from Vercel; two sources for one file would
+    // overwrite each other on every run.
+    if (config.devValues !== undefined && detection.platform === 'vercel') {
+      return yield* fail(
+        `package.json provision.env (${config.devValues.reference}) is for apps not deployed on Vercel; this is a Vercel app (${detection.evidence}), whose development values come from Vercel. Remove provision.env, or declare "platform": "cloudflare" if it is not deployed on Vercel`
+      )
+    }
+
     // Preflight for callers about to create a worktree: validate or reuse a local link only.
     if (options.checkVercelLink) {
-      if (!vercel) {
+      if (detection.platform === 'cloudflare') {
+        yield* Console.log(`provision env: Cloudflare app (${detection.evidence}); nothing to link`)
+
+        return
+      }
+
+      if (detection.platform === 'none') {
         yield* Console.log(`provision env: ${notAVercelApp}; nothing to link`)
 
         return
       }
 
-      yield* ensureProvisionPaths(directory, ['.vercel/project.json'])
-      yield* ensureSecretPath(repo, vercelLinkRelative)
-      yield* ensureVercelLink({
-        directory,
-        appDir,
-        checkout: repo,
-        source: options.source,
-        vercelProject: undefined
+      const vercelDirectory = path.join(directory, '.vercel')
+      const projectFile = path.join(vercelDirectory, 'project.json')
+
+      const checkLink = Effect.gen(function* () {
+        yield* ensureProvisionPaths(directory, ['.vercel/project.json'])
+        yield* ensureSecretPath(repo, vercelLinkRelative)
+        yield* ensureVercelLink({
+          directory,
+          appDir,
+          checkout: repo,
+          source: options.source,
+          vercelProject: undefined
+        })
+        yield* readVercelIdentity(projectFile)
       })
-      yield* readVercelIdentity(path.join(directory, '.vercel', 'project.json'))
+
+      // An existing link is only read, so a preflight never waits for a running `env`. Reusing
+      // a sibling's link writes `.vercel/project.json`: under the checkout lock, like env, and
+      // checked again inside it.
+      if (yield* occupied(projectFile)) {
+        yield* ensureProvisionPaths(directory, ['.vercel/project.json'])
+        yield* ensureSecretPath(repo, vercelLinkRelative)
+        yield* ensureLocalDirectory(vercelDirectory, 'checkout .vercel path')
+        yield* readVercelIdentity(projectFile)
+      } else {
+        yield* withCheckoutLock(repo, 'link-check', checkLink).pipe(
+          Effect.catchTag('CheckoutLockError', error => Effect.fail(fail(error.message)))
+        )
+      }
+
+      yield* Console.log(`provision env: Vercel app (${detection.evidence}); link ok`)
 
       return
     }
 
-    // A checkout that is not a Vercel app has no env files to pull and no database profile.
+    // Only a Vercel app has env files to pull and a database profile. A Cloudflare app reads its
+    // secrets at deploy/dev time and its repository's setup owns local databases.
     const skipVercel = options.skipVercel || !vercel
     const database = options.database && vercel
+    // Install-only runs (`--skip-vercel`) pull no environment from anywhere.
+    const devValues = options.skipVercel ? undefined : config.devValues
 
-    if (!vercel && (!options.skipVercel || options.database)) {
+    if (detection.platform === 'cloudflare' && options.database) {
+      yield* Console.log(
+        options.skipVercel
+          ? `provision env: Cloudflare app (${detection.evidence}); --database ignored: --skip-vercel makes this an install-only run (no setup)`
+          : `provision env: Cloudflare app (${detection.evidence}); --database ignored: provision.setup owns local databases`
+      )
+    }
+
+    if (detection.platform === 'none' && (!options.skipVercel || options.database)) {
       yield* Console.error(
         `provision env: warning: ${notAVercelApp}; skipped Vercel env and databases`
       )
@@ -294,19 +387,11 @@ export const provisionEnvironment = (options: EnvOptions) =>
     const localEnvFile = path.join(directory, '.env.local')
     const testEnvFile = path.join(directory, '.env.test')
     const vercelDirectory = path.join(directory, '.vercel')
-    const lockPath = yield* gitOutput(repo, ['rev-parse', '--git-path', 'provision-env.lock'])
-
-    if (Option.isNone(lockPath)) return yield* fail('cannot resolve the checkout lock path')
-
-    const lockDirectory = path.resolve(repo, lockPath.value)
-
-    const acquireLock = fs.makeDirectory(lockDirectory).pipe(
-      Effect.mapError(() =>
-        fail(
-          `another provision env process is already using ${repo}; if none is running, remove stale lock ${lockDirectory}`
-        )
-      ),
-      Effect.as(lockDirectory)
+    const lockDirectory = yield* checkoutLockPath(repo).pipe(
+      Effect.mapError(error => fail(error.message))
+    )
+    const acquireLock = acquireCheckoutLock(repo, lockDirectory, 'env').pipe(
+      Effect.mapError(error => fail(error.message))
     )
 
     const state: RollbackState = {
@@ -432,6 +517,8 @@ export const provisionEnvironment = (options: EnvOptions) =>
 
         yield* ensureEnvUnchanged(localEnvFile, localExists, state.localEnvSnapshot)
         yield* ensureEnvUnchanged(testEnvFile, testExists, state.testEnvSnapshot)
+        // The pull ran the Vercel CLI since the paths were checked.
+        yield* ensureSameTarget(repo, appDir, pinned, ['.env.local', '.env.test'])
 
         yield* Effect.uninterruptible(
           Effect.gen(function* () {
@@ -445,15 +532,28 @@ export const provisionEnvironment = (options: EnvOptions) =>
         )
       })
 
+    // Only a Vercel pull or a database lease touches `.env.local` and `.env.test` here; other runs
+    // never read them (the 1Password merge reads `.env.local` itself, right before writing).
+    const touchesEnvFiles = !skipVercel || database
+
     const operation = Effect.gen(function* () {
-      if (!skipVercel || database) {
+      if (touchesEnvFiles) {
         yield* ensureProvisionPaths(directory, ['.env.local', '.env.test', '.vercel/project.json'])
         yield* ensureSecretPath(repo, localRelative)
         yield* ensureSecretPath(repo, testRelative)
       }
 
-      const localBefore = yield* readPrivately(localEnvFile).pipe(io('cannot read .env.local'))
-      const testBefore = yield* readPrivately(testEnvFile).pipe(io('cannot read .env.test'))
+      if (devValues !== undefined) {
+        yield* ensureProvisionPaths(directory, ['.env.local'])
+        yield* ensureSecretPath(repo, localRelative)
+      }
+
+      const localBefore = touchesEnvFiles
+        ? yield* readPrivately(localEnvFile).pipe(io('cannot read .env.local'))
+        : undefined
+      const testBefore = touchesEnvFiles
+        ? yield* readPrivately(testEnvFile).pipe(io('cannot read .env.test'))
+        : undefined
       const localExists = localBefore !== undefined
       const testExists = testBefore !== undefined
 
@@ -472,12 +572,20 @@ export const provisionEnvironment = (options: EnvOptions) =>
 
       const installed = options.skipInstall
         ? false
-        : yield* installDependencies(repo, vercel ? 'fail' : 'skip')
+        : yield* installDependencies(repo, detection.platform === 'none' ? 'skip' : 'fail')
+
+      // The install ran repository code: before any link, pull, env-file read, or lease, the root
+      // and app must still be the ones pinned before it (a pull checks again before publishing).
+      if (touchesEnvFiles) {
+        yield* ensureSameTarget(repo, appDir, pinned, ['.env.local', '.env.test'])
+      }
 
       if (pullVercel) yield* pullEnvironments(localExists, testExists)
 
-      const currentLocal = yield* readPrivately(localEnvFile).pipe(io('cannot read .env.local'))
-      yield* ensureNoLocalResetConsent(currentLocal ?? '')
+      if (touchesEnvFiles) {
+        const currentLocal = yield* readPrivately(localEnvFile).pipe(io('cannot read .env.local'))
+        yield* ensureNoLocalResetConsent(currentLocal ?? '')
+      }
 
       if (database) {
         const label =
@@ -562,27 +670,58 @@ export const provisionEnvironment = (options: EnvOptions) =>
       }
     })
 
+    // Development values from 1Password, then setup, run after provisioning and still under the
+    // checkout lock, so `provision retire` cannot sweep the checkout while setup creates resources
+    // (which would then leak). Neither rolls back provisioned env or databases: they are valid,
+    // and both are idempotent, so a re-run resumes. Setup follows the requested run, so a full run
+    // of a checkout that is not a Vercel app still sets it up, and sees the pulled values. Setup
+    // commands must not run `provision env` or `retire` on their own checkout: the lock refuses
+    // them.
+    const runsSetup = !options.skipSetup && (!options.skipVercel || database)
+    let devValuesSummary = 'skipped'
+
+    const afterwards = <A>(result: A) =>
+      Effect.gen(function* () {
+        if (devValues !== undefined) {
+          devValuesSummary = yield* pullDevValues({
+            reference: devValues,
+            repo,
+            appDir,
+            pinned,
+            envConflict: options.envConflict,
+            nonInteractive: options.nonInteractive,
+            timeout: Duration.seconds(60)
+          })
+        }
+
+        if (runsSetup) yield* runSetup(repo, config.setup)
+
+        return result
+      })
+
     const { pulled, installed } = yield* withProvisionLifecycleUsing(
       acquireLock,
       operation,
+      afterwards,
       rollback,
-      lock => fs.remove(lock, { recursive: true }).pipe(io(`cannot release provision lock ${lock}`))
+      lock => releaseCheckoutLock(lock).pipe(Effect.mapError(error => fail(error.message)))
     )
-
-    // Setup runs after the lock is released and never rolls back provisioned env or databases:
-    // they are valid, and setup commands are idempotent, so a re-run resumes. It follows the
-    // requested run, so a full run of a checkout that is not a Vercel app still sets it up.
-    const runsSetup = !options.skipSetup && (!options.skipVercel || options.database)
-
-    if (runsSetup) yield* runSetup(repo, config.setup)
 
     const vercelEnv = pulled
       ? '.env.local + .env.test'
-      : !vercel
-        ? 'not a Vercel app'
-        : options.skipVercel
-          ? 'skipped'
-          : 'preserved'
+      : detection.platform === 'cloudflare'
+        ? 'not used (Cloudflare app)'
+        : !vercel
+          ? 'not a Vercel app'
+          : options.skipVercel
+            ? 'skipped'
+            : 'preserved'
+
+    const databases = database
+      ? 'development + test ready'
+      : detection.platform === 'cloudflare'
+        ? 'not provisioned (Cloudflare app: provision.setup owns them)'
+        : 'skipped'
 
     yield* Console.log(
       [
@@ -590,9 +729,11 @@ export const provisionEnvironment = (options: EnvOptions) =>
         'provision env: ready',
         `  repo:       ${repo}`,
         `  app:        ${directory}`,
+        `  platform:   ${platform}`,
         `  install:    ${installed ? 'complete' : options.skipInstall ? 'skipped' : 'skipped (no lockfile)'}`,
         `  vercel env: ${vercelEnv}`,
-        `  databases:  ${database ? 'development + test ready' : 'skipped'}`,
+        `  databases:  ${databases}`,
+        ...(config.devValues === undefined ? [] : [`  dev values: ${devValuesSummary}`]),
         `  setup:      ${runsSetup ? `${config.setup.length} command(s)` : 'skipped'}`
       ].join('\n')
     )

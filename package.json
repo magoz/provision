@@ -1,7 +1,7 @@
 {
   "name": "@magoz/provision",
   "version": "0.8.0",
-  "description": "Provision projects (factory), local checkouts (env), and disposable databases (db).",
+  "description": "Provision projects (factory), local checkouts (env, with development values from 1Password), their retirement (retire), and disposable databases (db).",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -29,6 +29,7 @@
     "smoke": "rm -rf .smoke && mkdir .smoke && npm pack --silent --pack-destination .smoke && npm install --silent --no-audit --no-fund --prefix .smoke ./.smoke/magoz-provision-*.tgz && .smoke/node_modules/.bin/provision --version"
   },
   "dependencies": {
+    "@1password/sdk": "0.6.0",
     "@effect/platform-node": "4.0.3",
     "@effect/platform-node-shared": "4.0.3",
     "effect": "4.0.3"

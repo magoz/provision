@@ -46,14 +46,19 @@ export const envCommand = Command.make(
       Flag.withDefault('7d')
     ),
     skipInstall: booleanFlag('skip-install', 'do not install dependencies'),
-    skipVercel: booleanFlag('skip-vercel', 'do not pull either Vercel environment'),
+    skipVercel: booleanFlag(
+      'skip-vercel',
+      'do not pull either Vercel environment, nor provision.env values from 1Password'
+    ),
     skipSetup: booleanFlag('skip-setup', 'do not run package.json provision.setup commands'),
     nonInteractive: booleanFlag(
       'non-interactive',
       'never prompt; unresolved env conflicts fail safely'
     ),
     envConflict: Flag.Literals('env-conflict', envConflictPolicies).pipe(
-      Flag.withDescription('existing env policy (default: refresh from Vercel)'),
+      Flag.withDescription(
+        'existing env policy (default: refresh from Vercel; update keys from 1Password)'
+      ),
       Flag.withDefault('overwrite')
     )
   },
@@ -83,6 +88,7 @@ export const envCommand = Command.make(
 ).pipe(
   Command.withDescription(
     'Make a checkout runnable: install dependencies, link Vercel, pull Development and test env ' +
-      'files, optionally allocate isolated databases, then run package.json provision.setup.'
+      'files, optionally allocate isolated databases, write package.json provision.env values ' +
+      'from 1Password into .env.local (apps not on Vercel), then run package.json provision.setup.'
   )
 )

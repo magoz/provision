@@ -7,7 +7,27 @@ describe('contract', () => {
     expect(contractFor('1.2.3')).toEqual({
       contractVersion: 1,
       provisionVersion: '1.2.3',
-      commands: ['contract', 'config', 'factory', 'env', 'db']
+      commands: ['contract', 'config', 'factory', 'env', 'db', 'retire'],
+      repoConfig: ['appDir', 'platform', 'env', 'setup', 'teardown', 'factory'],
+      platforms: ['vercel', 'cloudflare', 'none'],
+      retireReasons: {
+        refusals: [
+          'missing',
+          'not-directory',
+          'invalid-path',
+          'relative',
+          'not-canonical',
+          'not-git',
+          'subdirectory',
+          'primary',
+          'invalid-config',
+          'locked',
+          'lock-failed',
+          'lease-records',
+          'lease-config'
+        ],
+        failures: ['teardown-failed', 'docker-failed', 'leases-failed', 'unlock-failed']
+      }
     })
   })
 })

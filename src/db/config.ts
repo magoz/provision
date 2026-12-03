@@ -22,11 +22,11 @@ const missing = (what: string) =>
   })
 
 /**
- * A worktree profile is atomic: once any local key is present, all three must be present. This
- * prevents accidentally combining one account's credential with another account's globally
- * configured project.
+ * The profile in a worktree env file (`None` when it declares none). A worktree profile is atomic:
+ * once any local key is present, all three must be present. This prevents accidentally combining
+ * one account's credential with another account's globally configured project.
  */
-const readWorktreeConfig = (envFile: string) =>
+export const loadWorktreeConfig = (envFile: string) =>
   Effect.gen(function* () {
     const content = yield* readPrivately(envFile).pipe(
       Effect.mapError(
@@ -77,31 +77,39 @@ const readWorktreeConfig = (envFile: string) =>
   })
 
 /**
+ * Global auth (`NEON_AGENTS_SANDBOX_*`, the macOS keychain, or the config file), read only when
+ * called: a caller with a profile of its own never touches it.
+ */
+export const loadGlobalConfig = Effect.gen(function* () {
+  const secret = yield* readSecret
+
+  if (Option.isNone(secret)) return yield* missing('no neon api key configured')
+
+  const settings = yield* readSettings
+
+  if (Option.isNone(settings.projectId)) return yield* missing('no sandbox project configured')
+
+  if (Option.isNone(settings.parentBranch)) return yield* missing('no parent branch configured')
+
+  return {
+    apiKey: secret.value.value,
+    projectId: settings.projectId.value,
+    parentBranch: settings.parentBranch.value,
+    backend: secret.value.backend
+  } satisfies SandboxConfig
+})
+
+/**
  * Resolves one complete credential/project/parent tuple. A complete profile in the worktree env
  * takes precedence; otherwise global auth is used as a fallback.
  */
 export const loadConfig = (envFile?: string) =>
   Effect.gen(function* () {
     if (envFile !== undefined) {
-      const local = yield* readWorktreeConfig(envFile)
+      const local = yield* loadWorktreeConfig(envFile)
 
       if (Option.isSome(local)) return local.value
     }
 
-    const secret = yield* readSecret
-
-    if (Option.isNone(secret)) return yield* missing('no neon api key configured')
-
-    const settings = yield* readSettings
-
-    if (Option.isNone(settings.projectId)) return yield* missing('no sandbox project configured')
-
-    if (Option.isNone(settings.parentBranch)) return yield* missing('no parent branch configured')
-
-    return {
-      apiKey: secret.value.value,
-      projectId: settings.projectId.value,
-      parentBranch: settings.parentBranch.value,
-      backend: secret.value.backend
-    } satisfies SandboxConfig
+    return yield* loadGlobalConfig
   })

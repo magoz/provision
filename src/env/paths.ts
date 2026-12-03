@@ -35,6 +35,8 @@ export const resolveCheckout = (requested: string) =>
 /**
  * Resolves the selected application directory without changing checkout or lease identity. The
  * app must exist, contain `package.json` (unless it is the root), and be reached without symlinks.
+ * `canonicalRoot` and `canonicalDirectory` are what the checkout root and app resolve to now, so a
+ * later check can tell whether either was replaced (see `ensureSameTarget`).
  */
 export const resolveAppDirectory = (repo: string, requested: string) =>
   Effect.gen(function* () {
@@ -74,7 +76,45 @@ export const resolveAppDirectory = (repo: string, requested: string) =>
       if (manifest.type !== 'File') return yield* fail('app directory must contain package.json')
     }
 
-    return { appDir, directory }
+    return { appDir, directory, canonicalRoot, canonicalDirectory: canonicalApp }
+  })
+
+/** Where a run resolved its checkout root and app directory before running anything of theirs. */
+export interface PinnedTarget {
+  readonly canonicalRoot: string
+  readonly canonicalDirectory: string
+}
+
+/**
+ * Before writing env files after the install (whose lifecycle scripts run repository code): the
+ * checkout root and app directory still resolve to the canonical paths pinned before it (a root
+ * replaced by a symlink to another checkout fails), the files are still reached without symlinks,
+ * and they are still untracked and git-ignored.
+ */
+export const ensureSameTarget = (
+  repo: string,
+  appDir: string,
+  pinned: PinnedTarget,
+  files: ReadonlyArray<string>
+) =>
+  Effect.gen(function* () {
+    const path = yield* Path.Path
+    const now = yield* resolveAppDirectory(repo, appDir)
+
+    if (
+      now.canonicalRoot !== pinned.canonicalRoot ||
+      now.canonicalDirectory !== pinned.canonicalDirectory
+    ) {
+      return yield* fail(
+        `the checkout root or app directory ${appDir} resolves elsewhere than before install (${now.canonicalDirectory}, was ${pinned.canonicalDirectory}); refusing to write`
+      )
+    }
+
+    yield* ensureProvisionPaths(now.directory, files)
+
+    for (const file of files) yield* ensureSecretPath(repo, path.join(appDir, file))
+
+    return now.directory
   })
 
 /**

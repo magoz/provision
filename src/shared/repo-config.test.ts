@@ -1,6 +1,11 @@
 import { describe, expect, it } from '@effect/vitest'
 import { Effect } from 'effect'
-import { defaultRepoConfig, normalizeAppDir, parseRepoConfig } from './repo-config.ts'
+import {
+  defaultRepoConfig,
+  normalizeAppDir,
+  parseItemReference,
+  parseRepoConfig
+} from './repo-config.ts'
 
 const packageJson = (value: Record<string, unknown>) => JSON.stringify({ name: 'app', ...value })
 
@@ -35,7 +40,10 @@ describe('parseRepoConfig', () => {
       expect(config).toEqual({
         appDir: 'apps/web',
         declaresVercelApp: true,
+        devValues: undefined,
+        platform: undefined,
         setup: ['pnpm db:migrate'],
+        teardown: [],
         factory: { steps: ['neon', 'secrets'], neon: { sandboxParent: 'existing-branch' } }
       })
     })
@@ -75,6 +83,60 @@ describe('parseRepoConfig', () => {
     Effect.gen(function* () {
       yield* failureMessage(packageJson({ provision: { setup: ['  '] } }))
       yield* failureMessage(packageJson({ provision: { setup: [' pnpm db:migrate'] } }))
+    })
+  )
+
+  it.effect('reads the platform override and teardown commands', () =>
+    Effect.gen(function* () {
+      const config = yield* parseRepoConfig(
+        packageJson({
+          provision: { platform: 'cloudflare', teardown: ['pnpm env:local down'] }
+        })
+      )
+
+      expect(config.platform).toBe('cloudflare')
+      expect(config.teardown).toEqual(['pnpm env:local down'])
+      expect(config.declaresVercelApp).toBe(false)
+    })
+  )
+
+  it.effect('rejects unknown platforms and blank teardown commands', () =>
+    Effect.gen(function* () {
+      expect(yield* failureMessage(packageJson({ provision: { platform: 'aws' } }))).toContain(
+        'platform'
+      )
+      yield* failureMessage(packageJson({ provision: { teardown: [''] } }))
+      yield* failureMessage(packageJson({ provision: { teardown: 'pnpm down' } }))
+    })
+  )
+
+  it.effect('reads provision.env as a 1Password item reference', () =>
+    Effect.gen(function* () {
+      const config = yield* parseRepoConfig(
+        packageJson({ provision: { env: 'op://dev/acme-app' } })
+      )
+
+      expect(config.devValues).toEqual({
+        reference: 'op://dev/acme-app',
+        vault: 'dev',
+        item: 'acme-app'
+      })
+
+      for (const invalid of [
+        'dev/acme-app',
+        'op://dev',
+        'op://dev/',
+        'op:///acme-app',
+        'op://dev/acme-app/FIELD',
+        'op://dev/ acme-app',
+        'op://dev/..',
+        'op://dev/acme\napp',
+        ''
+      ]) {
+        expect(yield* failureMessage(packageJson({ provision: { env: invalid } }))).toContain(
+          'provision.env'
+        )
+      }
     })
   )
 
@@ -120,5 +182,20 @@ describe('normalizeAppDir', () => {
     expect(normalizeAppDir('../web')).toBeUndefined()
     expect(normalizeAppDir('apps/../../web')).toBeUndefined()
     expect(normalizeAppDir('apps\\web')).toBeUndefined()
+  })
+})
+
+describe('parseItemReference', () => {
+  it('accepts names with spaces and IDs', () => {
+    expect(parseItemReference('op://Dev Values/Acme App')).toEqual({
+      reference: 'op://Dev Values/Acme App',
+      vault: 'Dev Values',
+      item: 'Acme App'
+    })
+    expect(parseItemReference('op://abcdefghijklmnopqrstuvwxyz/0123456789abcdefghijklmn')).toEqual({
+      reference: 'op://abcdefghijklmnopqrstuvwxyz/0123456789abcdefghijklmn',
+      vault: 'abcdefghijklmnopqrstuvwxyz',
+      item: '0123456789abcdefghijklmn'
+    })
   })
 })

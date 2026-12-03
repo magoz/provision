@@ -5,6 +5,7 @@ import { Effect, Layer, Redacted } from 'effect'
 import { Command } from 'effect/cli'
 import { scriptedProcessLayer, type Invocation } from '../testing/scripted-process.ts'
 import { passphraseLayer, temporaryDirectory } from '../testing/temporary.ts'
+import { DevHost, DevTokenLocation } from '../shared/dev-token.ts'
 import { configCommand } from './config-commands.ts'
 import { decodeCredentials, opErrorMessage } from './onepassword.ts'
 import { RegistryLocation } from './registry.ts'
@@ -181,7 +182,9 @@ const setup = (initial: Initial) =>
     const layer = Layer.mergeAll(
       scriptedProcessLayer(onePassword.script, invocations),
       passphraseLayer(),
-      Layer.succeed(RegistryLocation, { file })
+      Layer.succeed(RegistryLocation, { file }),
+      Layer.succeed(DevTokenLocation, { directory: join(directory, 'provision') }),
+      Layer.succeed(DevHost, { env: {}, platform: 'linux' })
     )
 
     const run = (...args: ReadonlyArray<string>) =>

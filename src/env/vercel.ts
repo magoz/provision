@@ -75,7 +75,7 @@ const listCheckouts = (checkout: string) =>
   )
 
 /** Whether anything occupies `file`, counting a dangling symlink (validation rejects it later). */
-const occupied = (file: string) =>
+export const occupied = (file: string) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem
 
@@ -91,26 +91,50 @@ export interface VercelEvidenceRequest {
   /** Absolute checkout root. */
   readonly checkout: string
   readonly appDir: string
-  /** Declared explicitly: `provision.appDir`, `provision.factory`, or `--app-dir`. */
-  readonly declared: boolean
+  /**
+   * What declares the app explicitly (`provision.appDir`, `provision.factory`, or `--app-dir`), if
+   * anything.
+   */
+  readonly declared: string | undefined
   readonly source: string | undefined
   readonly vercelProject: string | undefined
 }
 
 /**
- * Whether the selected app is deployed on Vercel, from local evidence only (no network, no env
- * files): an explicit declaration or `--vercel-project`; the app's committed `vercel.json`; or a
- * Vercel link (the app's `.vercel/project.json`, or a root `.vercel/repo.json`) in this checkout,
- * `--source`, or any worktree of the repository. Without any (libraries, tools) there is nothing
- * to link, pull, or allocate, so callers skip those steps instead of failing.
+ * Vercel evidence. `weak` is only an untracked `vercel.json`: it counted before Cloudflare
+ * support and still does, except against a Cloudflare marker file (a stray or generated file
+ * must not turn a Wrangler or Alchemy app into a Vercel app).
  */
-export const usesVercel = (request: VercelEvidenceRequest) =>
+export interface VercelEvidence {
+  readonly evidence: string
+  readonly weak: boolean
+}
+
+/**
+ * Why the selected app is deployed on Vercel, from local evidence only (no network, no env
+ * files): an explicit declaration or `--vercel-project`; the app's committed `vercel.json`; a
+ * Vercel link (the app's `.vercel/project.json`, or a root `.vercel/repo.json`) in this checkout,
+ * `--source`, or any worktree of the repository; else, weakly, an untracked `vercel.json`. `None`
+ * without any (libraries, tools, apps on other platforms): there is nothing to link, pull, or
+ * allocate.
+ */
+export const findVercelEvidence = (request: VercelEvidenceRequest) =>
   Effect.gen(function* () {
-    if (request.declared || request.vercelProject !== undefined) return true
+    const strong = (evidence: string) => Option.some<VercelEvidence>({ evidence, weak: false })
+
+    if (request.declared !== undefined) return strong(request.declared)
+    if (request.vercelProject !== undefined) return strong('--vercel-project')
 
     const path = yield* Path.Path
+    const vercelJson = path.join(request.appDir, 'vercel.json')
+    const hasVercelJson = yield* occupied(path.join(request.checkout, vercelJson))
 
-    if (yield* occupied(path.join(request.checkout, request.appDir, 'vercel.json'))) return true
+    if (
+      hasVercelJson &&
+      (yield* gitSucceeds(request.checkout, ['ls-files', '--error-unmatch', '--', vercelJson]))
+    ) {
+      return strong('vercel.json')
+    }
 
     const { source } = request
     const sources =
@@ -128,10 +152,16 @@ export const usesVercel = (request: VercelEvidenceRequest) =>
         path.join(checkout, '.vercel', 'repo.json')
       ]
 
-      for (const link of links) if (yield* occupied(link)) return true
+      for (const link of links) {
+        if (yield* occupied(link)) return strong(`Vercel link ${link}`)
+      }
     }
 
-    return false
+    if (hasVercelJson) {
+      return Option.some<VercelEvidence>({ evidence: 'untracked vercel.json', weak: true })
+    }
+
+    return Option.none<VercelEvidence>()
   })
 
 const originUrl = (cwd: string) =>

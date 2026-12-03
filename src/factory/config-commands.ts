@@ -1,6 +1,12 @@
 import { Console, Effect, Option, Redacted, Result } from 'effect'
 import { Argument, Command, Flag, Prompt } from 'effect/cli'
-import { humanOnly } from './approval.ts'
+import {
+  devAuthStatus,
+  removeDevToken,
+  storeDevToken,
+  type DevAuthStatus
+} from '../shared/dev-token.ts'
+import { humanOnly, type HumanOnlyReason } from './approval.ts'
 import { report } from '../shared/output.ts'
 import {
   decodeCredentials,
@@ -389,6 +395,100 @@ const opTokenRemove = Command.make('remove', { factory: factoryFlag }, ({ factor
   )
 )
 
+/**
+ * The machine-wide development token has no passphrase (`provision env` reads it unattended), so the
+ * approval for changing it is who runs the command: an agent must never hold the token, and
+ * removing it breaks every checkout's pull. `status` reveals nothing and stays open to agents.
+ */
+const devTokenOwner: HumanOnlyReason = {
+  reason: agent =>
+    `this command changes the machine-wide 1Password development token, which only a human handles; ${agent} cannot run it`,
+  hint: 'ask the human to run the next command in their own terminal; never ask for the token or handle its value'
+}
+
+const devTokenSet = Command.make('set', {}, () =>
+  humanOnly(
+    handled(
+      Effect.gen(function* () {
+        const raw =
+          process.stdin.isTTY === true
+            ? Redacted.value(yield* readHiddenLine('1Password development service-account token: '))
+            : yield* readStdin
+        const token = yield* parseServiceAccountToken(raw)
+        const stored = yield* storeDevToken(token)
+
+        yield* Console.log(
+          stored.kind === 'encrypted'
+            ? `stored the development token encrypted with systemd-creds at ${stored.file}`
+            : `stored the development token at ${stored.file} (mode 0600; systemd-creds is not installed)`
+        )
+      })
+    ),
+    devTokenOwner
+  )
+).pipe(
+  Command.withDescription(
+    'Store the machine-wide read-only development token (stdin or hidden prompt, never argv), without the provision passphrase.'
+  )
+)
+
+const describeDevAuthStatus = (status: DevAuthStatus) => {
+  switch (status.auth) {
+    case 'environment':
+      return 'service account (OP_SERVICE_ACCOUNT_TOKEN)'
+    case 'stored':
+      return status.storage === 'encrypted'
+        ? `stored token, systemd-creds encrypted (${status.file})`
+        : `stored token, plain file (${status.file})`
+    case 'desktop':
+      return `1Password desktop app (account ${status.account})`
+    case 'none':
+      return 'none: development values are not pulled; run provision config dev-token set'
+  }
+}
+
+const devTokenStatus = Command.make('status', { json: jsonFlag }, ({ json }) =>
+  handled(
+    Effect.gen(function* () {
+      const status = yield* devAuthStatus
+
+      if (json) return yield* Console.log(JSON.stringify(status, null, 2))
+
+      yield* Console.log(`development values: ${describeDevAuthStatus(status)}`)
+    })
+  )
+).pipe(
+  Command.withDescription(
+    'Show how provision env authenticates to 1Password for development values (never reads the token).'
+  )
+)
+
+const devTokenRemove = Command.make('remove', {}, () =>
+  humanOnly(
+    handled(
+      Effect.gen(function* () {
+        const removed = yield* removeDevToken
+
+        yield* Console.log(
+          removed.length > 0 ? `removed ${removed.join(', ')}` : 'no stored development token'
+        )
+      })
+    ),
+    devTokenOwner
+  )
+).pipe(
+  Command.withDescription(
+    'Delete the stored development token (revoke it in 1Password: Developer > Service accounts).'
+  )
+)
+
+const devToken = Command.make('dev-token').pipe(
+  Command.withDescription(
+    'Manage the machine-wide read-only 1Password token that provision env uses for provision.env.'
+  ),
+  Command.withSubcommands([devTokenSet, devTokenStatus, devTokenRemove])
+)
+
 const opToken = Command.make('op-token').pipe(
   Command.withDescription("Manage each factory's 1Password service-account token."),
   Command.withSubcommands([opTokenSet, opTokenStatus, opTokenRemove])
@@ -398,5 +498,5 @@ export const configCommand = Command.make('config', { json: jsonFlag }, ({ json 
   handled(listFactories(json))
 ).pipe(
   Command.withDescription('Manage factories: which 1Password item holds each factory account set.'),
-  Command.withSubcommands([add, list, remove, verify, opToken])
+  Command.withSubcommands([add, list, remove, verify, opToken, devToken])
 )
