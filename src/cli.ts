@@ -16,6 +16,7 @@ import { SecretInputLive } from './factory/secret-input.ts'
 import { readPackageInfo } from './package-info.ts'
 import { retireCommand } from './retire/commands.ts'
 import { DevHostLive, DevTokenLocationLive } from './shared/dev-token.ts'
+import { exitWhenDone } from './shared/exit.ts'
 import { OnePasswordItemsLive } from './shared/onepassword-items.ts'
 import { ProcessRunnerLive } from './shared/process.ts'
 
@@ -61,4 +62,4 @@ const AppLayer = Layer.mergeAll(
   ProcessRunnerLive
 ).pipe(Layer.provideMerge(NodeServices.layer))
 
-main.pipe(Effect.provide(AppLayer), NodeRuntime.runMain)
+main.pipe(Effect.provide(AppLayer), NodeRuntime.runMain({ teardown: exitWhenDone }))
