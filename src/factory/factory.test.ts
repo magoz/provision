@@ -13,8 +13,9 @@ import {
 } from '../testing/fake-factory.ts'
 import { scriptedProcessLayer, type Invocation } from '../testing/scripted-process.ts'
 import { passphraseLayer, temporaryDirectory } from '../testing/temporary.ts'
-import { factoryCommand, selectSteps } from './commands.ts'
+import { factoryCommand } from './commands.ts'
 import { ManualStep } from './manual-step.ts'
+import { platformSteps, selectSteps } from './platform.ts'
 import { RegistryLocation } from './registry.ts'
 import { parseEnvBlock, SecretInput } from './secret-input.ts'
 
@@ -1533,19 +1534,64 @@ describe('selectSteps', () => {
 
   it.effect('keeps the canonical order and the repository subset', () =>
     Effect.gen(function* () {
-      expect(yield* selectSteps(all, Option.none())).toEqual(all)
-      expect(yield* selectSteps(all, Option.some('secrets, vercel'))).toEqual(['vercel', 'secrets'])
+      expect(yield* selectSteps('vercel', all, Option.none())).toEqual(all)
+      expect(yield* selectSteps('vercel', all, Option.some('secrets, vercel'))).toEqual([
+        'vercel',
+        'secrets'
+      ])
     })
   )
 
   it.effect('rejects unknown and undeclared steps', () =>
     Effect.gen(function* () {
-      expect((yield* selectSteps(all, Option.some('aws')).pipe(Effect.flip)).message).toContain(
-        'unknown: aws'
+      expect(
+        (yield* selectSteps('vercel', all, Option.some('aws')).pipe(Effect.flip)).message
+      ).toContain('unknown: aws')
+      expect(
+        (yield* selectSteps('vercel', all, Option.some('upstash')).pipe(Effect.flip)).message
+      ).toContain('does not declare')
+    })
+  )
+
+  it.effect("defaults to the platform's steps", () =>
+    Effect.gen(function* () {
+      expect(yield* selectSteps('vercel', undefined, Option.none())).toEqual(
+        platformSteps('vercel')
       )
-      expect((yield* selectSteps(all, Option.some('upstash')).pipe(Effect.flip)).message).toContain(
-        'does not declare'
+      expect(platformSteps('vercel')).not.toContain('github')
+      expect(yield* selectSteps('cloudflare', undefined, Option.none())).toEqual([
+        'neon',
+        'upstash',
+        'resend',
+        'reports',
+        'secrets',
+        'github'
+      ])
+    })
+  )
+
+  it.effect("refuses the other platform's steps, requested or declared", () =>
+    Effect.gen(function* () {
+      for (const step of ['vercel', 'ai-gateway', 'r2', 'domain']) {
+        const error = yield* selectSteps('cloudflare', undefined, Option.some(step)).pipe(
+          Effect.flip
+        )
+        expect(error.message).toBe(
+          `--only ${step}: not for Cloudflare apps: Alchemy owns their Cloudflare resources (Workers, R2, domains) and they have no Vercel project`
+        )
+      }
+
+      const declared = yield* selectSteps('cloudflare', ['neon', 'r2'], Option.none()).pipe(
+        Effect.flip
       )
+      expect(declared.message).toContain(
+        'provision.factory.steps lists r2, not for Cloudflare apps'
+      )
+
+      const github = yield* selectSteps('vercel', undefined, Option.some('github')).pipe(
+        Effect.flip
+      )
+      expect(github.message).toContain('--only github: for Cloudflare apps only')
     })
   )
 })

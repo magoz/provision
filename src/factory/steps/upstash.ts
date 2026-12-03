@@ -1,19 +1,8 @@
 import { Console, Effect, Option, Redacted } from 'effect'
-import {
-  decide,
-  envGroups,
-  factoryError,
-  groupHasKeys,
-  mutate,
-  requireProject,
-  withTerminal,
-  writeGroup,
-  type EnvGroup,
-  type FactoryContext
-} from '../context.ts'
+import { decide, factoryError, mutate, withTerminal, type FactoryContext } from '../context.ts'
+import { stepDestinations } from '../destination.ts'
 import { SecretInput } from '../secret-input.ts'
 import { createTeam, findTeam } from '../providers/upstash.ts'
-import { listEnvRecords } from '../vercel-api.ts'
 
 export const qstashVariableKeys = [
   'QSTASH_URL',
@@ -26,8 +15,8 @@ export const qstashVariableKeys = [
  * Retained `<repo>-dev` and `<repo>-prod` teams (QStash has one tenancy per team, so separate
  * teams are the only isolation boundary). A team's QStash credentials are only readable with a key
  * created inside that team, so the operator pastes them from the console and the step writes them
- * to Vercel; without a terminal (or when skipped) it reports the manual transfer until Vercel has
- * them.
+ * to their destination (Vercel, or a Cloudflare app's item); without a terminal (or when skipped)
+ * it reports the manual transfer until the destination has them.
  */
 export const upstashStep = (context: FactoryContext) =>
   Effect.gen(function* () {
@@ -47,9 +36,9 @@ export const upstashStep = (context: FactoryContext) =>
         )
     }
 
-    const handle = yield* requireProject(context)
+    const destinations = yield* stepDestinations(context)
 
-    if (Option.isNone(handle)) {
+    if (Option.isNone(destinations)) {
       for (const name of [context.names.development, context.names.production]) {
         yield* Console.log(`  would ask for ${name}'s QStash credentials (or copy them by hand)`)
       }
@@ -57,31 +46,36 @@ export const upstashStep = (context: FactoryContext) =>
       return
     }
 
-    const groups = envGroups(handle.value)
-    const records = yield* listEnvRecords(
-      context.credentials.vercel.teamId,
-      handle.value.project.id
-    )
     const targets = [
-      { team: context.names.development, group: groups.preproduction, type: 'encrypted' },
-      { team: context.names.production, group: groups.production, type: 'sensitive' }
+      {
+        team: context.names.development,
+        destination: destinations.value.preproduction,
+        type: 'encrypted'
+      },
+      {
+        team: context.names.production,
+        destination: destinations.value.production,
+        type: 'sensitive'
+      }
     ] as const
 
     for (const target of targets) {
-      if (groupHasKeys(records, target.group, qstashVariableKeys)) continue
+      if (target.destination.state(qstashVariableKeys) === 'complete') continue
 
-      const values = context.dryRun ? Option.none() : yield* askQStash(target.team, target.group)
+      const values = context.dryRun
+        ? Option.none()
+        : yield* askQStash(target.team, target.destination.place)
 
       if (Option.isNone(values)) {
         yield* Console.log(
-          `  manual: copy ${target.team}'s EU QStash ${qstashVariableKeys.join(', ')} into Vercel (${target.group.label})`
+          `  manual: copy ${target.team}'s EU QStash ${qstashVariableKeys.join(', ')} into ${target.destination.place}`
         )
         continue
       }
 
       const { url, token, current, next } = values.value
 
-      yield* writeGroup(context, handle.value, target.group, [
+      yield* target.destination.write([
         { key: 'QSTASH_URL', value: url, type: 'encrypted' },
         { key: 'QSTASH_TOKEN', value: token, type: target.type },
         { key: 'QSTASH_CURRENT_SIGNING_KEY', value: current, type: target.type },
@@ -101,7 +95,7 @@ interface QStashValues {
  * Asks the operator to paste a team's QStash `.env` block from the Upstash console (a team's
  * QStash is only readable with a key created inside that team). An empty line skips.
  */
-const askQStash = (team: string, group: EnvGroup) =>
+const askQStash = (team: string, place: string) =>
   withTerminal(
     Effect.gen(function* () {
       const secrets = yield* SecretInput
@@ -109,11 +103,11 @@ const askQStash = (team: string, group: EnvGroup) =>
 
       for (;;) {
         const pasted = yield* secrets.readEnv(
-          `\nQStash for ${team} → Vercel (${group.label})\n` +
+          `\nQStash for ${team} → ${place}\n` +
             `  1. Open https://console.upstash.com/qstash and switch to team ${team}\n` +
             `     (team menu, top left), EU region (eu-central-1).\n` +
             `  2. In Quickstart, copy the .env block (all 4 lines) and paste it here, then Enter.\n` +
-            `  Press Enter on an empty line to skip and copy them into Vercel later.\n` +
+            `  Press Enter on an empty line to skip and copy them by hand later.\n` +
             `${problem}QStash .env: `,
           qstashVariableKeys
         )

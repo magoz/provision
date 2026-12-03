@@ -1,55 +1,59 @@
-import { Console, Effect, Option } from 'effect'
+import { Effect, Option } from 'effect'
+import { factoryError, type FactoryContext } from '../context.ts'
 import {
-  envGroups,
-  factoryError,
-  groupHasKeys,
-  requireProject,
-  writeGroup,
-  type FactoryContext
-} from '../context.ts'
+  delivery,
+  stepDestinations,
+  wouldRunAfterVercel,
+  type Destination
+} from '../destination.ts'
 import { createSendingKey, deleteApiKey, findApiKey } from '../providers/resend.ts'
 import { ensureScopedKey } from '../scoped-key.ts'
-import { listEnvRecords } from '../vercel-api.ts'
 
 const variableKey = 'RESEND_API_KEY'
 
-/** One sending-only key per environment group (not restricted to a domain). */
+/**
+ * One sending-only key per destination (not restricted to a domain). A Cloudflare app gets only
+ * `<repo>-prod`: its local development sends no email.
+ */
 export const resendStep = (context: FactoryContext) =>
   Effect.gen(function* () {
     const resend = context.credentials.resend
 
     if (resend === undefined) return yield* factoryError('the factory item has no resend section')
 
-    const handle = yield* requireProject(context)
+    const destinations = yield* stepDestinations(context)
 
-    if (Option.isNone(handle)) {
-      yield* Console.log('  would run after the vercel step creates the project')
+    if (Option.isNone(destinations)) return yield* wouldRunAfterVercel
 
-      return
-    }
-
-    const groups = envGroups(handle.value)
-    const records = yield* listEnvRecords(
-      context.credentials.vercel.teamId,
-      handle.value.project.id
-    )
-
-    const targets = [
-      { name: context.names.development, group: groups.preproduction, type: 'encrypted' },
-      { name: context.names.production, group: groups.production, type: 'sensitive' }
-    ] as const
+    const { kind, preproduction, production } = destinations.value
+    const targets: ReadonlyArray<{
+      readonly name: string
+      readonly destination: Destination
+      readonly type: 'encrypted' | 'sensitive'
+    }> = [
+      ...(kind === 'vercel'
+        ? [
+            {
+              name: context.names.development,
+              destination: preproduction,
+              type: 'encrypted' as const
+            }
+          ]
+        : []),
+      { name: context.names.production, destination: production, type: 'sensitive' }
+    ]
 
     for (const target of targets) {
       yield* ensureScopedKey(context, {
         description: `Resend key ${target.name}`,
         existing: yield* findApiKey(resend.apiKey, target.name),
-        vercelComplete: groupHasKeys(records, target.group, [variableKey]),
+        ...delivery(target.destination, [variableKey]),
         createAndWrite: Effect.gen(function* () {
           const key = yield* createSendingKey(resend.apiKey, target.name)
 
-          yield* writeGroup(context, handle.value, target.group, [
-            { key: variableKey, value: key.token, type: target.type }
-          ]).pipe(Effect.tapError(() => deleteApiKey(resend.apiKey, key.id).pipe(Effect.ignore)))
+          yield* target.destination
+            .write([{ key: variableKey, value: key.token, type: target.type }])
+            .pipe(Effect.tapError(() => deleteApiKey(resend.apiKey, key.id).pipe(Effect.ignore)))
         }),
         remove: id => deleteApiKey(resend.apiKey, id)
       })

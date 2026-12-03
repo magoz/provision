@@ -1,5 +1,5 @@
 import { format } from 'node:util'
-import { Console, Effect, Option, Ref, Result } from 'effect'
+import { Console, Effect, Option, Ref, Result, Semaphore } from 'effect'
 import { Command, Flag } from 'effect/cli'
 import { resolveAppDirectory } from '../env/paths.ts'
 import { resolveWorkspace } from '../shared/git.ts'
@@ -10,14 +10,23 @@ import {
   factoryError,
   onExistingPolicies,
   withTerminal,
+  type CloudflarePlatform,
   type FactoryContext,
   type OnExisting
 } from './context.ts'
+import {
+  describeItem,
+  readDeliveryItem,
+  type ItemLocation,
+  type ItemWriter
+} from './delivery-items.ts'
 import { decodeCredentials, readItemFields, type FactoryCredentials } from './onepassword.ts'
-import { resolveOpAuth } from './op-credential.ts'
+import { resolveOpAuth, type OpAuthSource } from './op-credential.ts'
+import { resolveFactoryPlatform, selectSteps } from './platform.ts'
 import { readRegistry, type FactoryEntry, type Registry } from './registry.ts'
 import { aiGatewayStep } from './steps/ai-gateway.ts'
 import { domainStep } from './steps/domain.ts'
+import { githubStep } from './steps/github.ts'
 import { neonStep } from './steps/neon.ts'
 import { r2Step } from './steps/r2.ts'
 import { reportsStep } from './steps/reports.ts'
@@ -35,7 +44,8 @@ const steps = {
   resend: resendStep,
   reports: reportsStep,
   secrets: secretsStep,
-  domain: domainStep
+  domain: domainStep,
+  github: githubStep
 } satisfies Record<FactoryStep, (context: FactoryContext) => Effect.Effect<void, unknown, unknown>>
 
 type StepEffect = ReturnType<(typeof steps)[FactoryStep]>
@@ -69,44 +79,21 @@ const runStep = (step: FactoryStep, context: FactoryContext) =>
     )
   })
 
-const isFactoryStep = (value: string): value is FactoryStep =>
-  factorySteps.some(step => step === value)
-
-/** `--only` narrows the repository's steps; execution order is always the canonical order. */
-export const selectSteps = (configured: ReadonlyArray<FactoryStep>, only: Option.Option<string>) =>
-  Effect.gen(function* () {
-    if (Option.isNone(only)) return configured
-
-    const requested = only.value
-      .split(',')
-      .map(step => step.trim())
-      .filter(step => step.length > 0)
-    const unknown = requested.filter(step => !isFactoryStep(step))
-
-    if (unknown.length > 0 || requested.length === 0) {
-      return yield* factoryError(
-        `--only accepts ${factorySteps.join(', ')}${unknown.length > 0 ? `; unknown: ${unknown.join(', ')}` : ''}`
-      )
-    }
-
-    const outside = requested.filter(step => !configured.some(candidate => candidate === step))
-
-    if (outside.length > 0) {
-      return yield* factoryError(
-        `--only names steps this repository does not declare in provision.factory.steps: ${outside.join(', ')}`
-      )
-    }
-
-    return configured.filter(step => requested.includes(step))
-  })
+interface SelectedFactory {
+  readonly name: string
+  readonly entry: FactoryEntry
+  readonly auth: OpAuthSource
+  readonly credentials: FactoryCredentials
+}
 
 /** Reads one factory's item with that factory's own credentials. */
 const readFactory = (name: string, entry: FactoryEntry) =>
-  resolveOpAuth(name).pipe(
-    Effect.flatMap(auth => readItemFields(entry, auth)),
-    Effect.flatMap(decodeCredentials),
-    Effect.map(credentials => ({ name, credentials }))
-  )
+  Effect.gen(function* () {
+    const auth = yield* resolveOpAuth(name)
+    const credentials = yield* readItemFields(entry, auth).pipe(Effect.flatMap(decodeCredentials))
+
+    return { name, entry, auth, credentials } satisfies SelectedFactory
+  })
 
 /**
  * The explicit factory, or the single registered factory for the checkout's GitHub owner. The
@@ -133,7 +120,7 @@ const selectFactory = (registry: Registry, requested: Option.Option<string>, own
 
     const recorded = entries.filter(([, entry]) => entry.githubOwner === owner)
     const unrecorded = entries.filter(([, entry]) => entry.githubOwner === undefined)
-    const matches: Array<{ readonly name: string; readonly credentials: FactoryCredentials }> = []
+    const matches: Array<SelectedFactory> = []
 
     for (const [name, entry] of recorded) matches.push(yield* readFactory(name, entry))
 
@@ -184,6 +171,69 @@ interface FactoryOptions {
   readonly dryRun: boolean
 }
 
+/**
+ * A Cloudflare app's delivery: the factory's `deploy` section names the vaults, the factory's own
+ * 1Password credential writes the items, and both items are read once before the steps run (each
+ * write reads its item again).
+ */
+const cloudflarePlatform = (
+  factory: SelectedFactory,
+  evidence: string,
+  names: FactoryContext['names']
+) =>
+  Effect.gen(function* () {
+    const deploy = factory.credentials.deploy
+
+    if (deploy === undefined) {
+      return yield* factoryError(
+        `Cloudflare apps need the deploy section of factory ${factory.name}'s item (op_service_account_token, cloudflare_api_token, dev_vault, prod_vault); fill it, then check it with provision config verify ${factory.name}`
+      )
+    }
+
+    const writer: ItemWriter = {
+      factory: factory.name,
+      auth: factory.auth,
+      account: factory.entry.account,
+      lock: yield* Semaphore.make(1)
+    }
+    const development: ItemLocation = { vault: deploy.devVault, item: names.development }
+    const production: ItemLocation = { vault: deploy.prodVault, item: names.production }
+    const [developmentItem, productionItem] = yield* Effect.all(
+      [readDeliveryItem(writer, development), readDeliveryItem(writer, production)],
+      { concurrency: 2 }
+    )
+
+    return {
+      kind: 'cloudflare',
+      evidence,
+      deploy,
+      writer,
+      items: {
+        development: { location: development, item: developmentItem },
+        production: { location: production, item: productionItem }
+      }
+    } satisfies CloudflarePlatform
+  })
+
+/** The `provision.env` a Cloudflare app needs so `provision env` pulls its development item. */
+const devValuesFollowUp = (context: FactoryContext) => {
+  const platform = context.platform
+
+  if (platform.kind !== 'cloudflare') return Option.none<string>()
+
+  const { location } = platform.items.development
+  const declared = context.repoConfig.devValues
+  const expected = `op://${location.vault}/${location.item}`
+
+  return declared !== undefined &&
+    declared.vault === location.vault &&
+    declared.item === location.item
+    ? Option.none<string>()
+    : Option.some(
+        `manual: set package.json "provision.env" to "${expected}"${declared === undefined ? '' : ` (now ${declared.reference})`} so provision env pulls the development item`
+      )
+}
+
 const domainPattern = /^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/
 
 export const runFactory = (options: FactoryOptions) =>
@@ -196,7 +246,9 @@ export const runFactory = (options: FactoryOptions) =>
     }
 
     const repoConfig = yield* readRepoConfig(workspace.root)
-    const selected = yield* selectSteps(repoConfig.factory.steps, options.only)
+    const app = yield* resolveAppDirectory(workspace.root, repoConfig.appDir)
+    const detected = yield* resolveFactoryPlatform(workspace.root, repoConfig, app.directory)
+    const selected = yield* selectSteps(detected.kind, repoConfig.factory.steps, options.only)
     const domain = Option.getOrUndefined(options.domain)?.toLowerCase()
 
     if (domain !== undefined && !domainPattern.test(domain)) {
@@ -225,11 +277,16 @@ export const runFactory = (options: FactoryOptions) =>
       )
     }
 
-    const app = yield* resolveAppDirectory(workspace.root, repoConfig.appDir)
+    const names = { project: name, development: `${name}-dev`, production: `${name}-prod` }
+    const platform =
+      detected.kind === 'cloudflare'
+        ? yield* cloudflarePlatform(factory, detected.evidence, names)
+        : detected
 
     const context: FactoryContext = {
       factory: factory.name,
       credentials: factory.credentials,
+      platform,
       checkout: { root: workspace.root, owner, name, repository: workspace.repository },
       repoConfig,
       appDirectory: app.directory,
@@ -241,12 +298,15 @@ export const runFactory = (options: FactoryOptions) =>
       dryRun: options.dryRun,
       onExisting: options.onExisting,
       localEnvKeys: yield* Ref.make<ReadonlySet<string>>(new Set()),
-      names: { project: name, development: `${name}-dev`, production: `${name}-prod` }
+      names
     }
 
     yield* Console.log(
       `provision factory: ${workspace.repository} with factory ${factory.name}` +
         `${options.dryRun ? ' (dry run: nothing is changed)' : ''}\n` +
+        (platform.kind === 'cloudflare'
+          ? `  platform: cloudflare (${platform.evidence}); values go to ${describeItem(platform.items.development.location)} and ${describeItem(platform.items.production.location)}\n`
+          : '') +
         `  steps: ${selected.join(', ')}`
     )
 
@@ -268,9 +328,11 @@ export const runFactory = (options: FactoryOptions) =>
     }
 
     const next = localFollowUp(workspace.root, yield* Ref.get(context.localEnvKeys))
+    const devValues = devValuesFollowUp(context)
 
     yield* Console.log(
       `\nprovision factory: ${options.dryRun ? 'dry run complete' : 'done'}` +
+        (Option.isSome(devValues) ? `\n  ${devValues.value}` : '') +
         (Option.isSome(next) ? `\n  next: ${next.value}` : '')
     )
   })
@@ -283,7 +345,9 @@ export const factoryCommand = Command.make(
       Flag.withDefault('.')
     ),
     domain: Flag.String('domain').pipe(
-      Flag.withDescription('production host, e.g. app.example.com (r2 and domain steps)'),
+      Flag.withDescription(
+        'production host, e.g. app.example.com (r2 and domain steps of Vercel apps)'
+      ),
       Flag.optional
     ),
     senderName: Flag.String('sender-name').pipe(
@@ -339,6 +403,6 @@ export const factoryCommand = Command.make(
     )
 ).pipe(
   Command.withDescription(
-    'Create provider projects and resources with factory admin keys, mint scoped keys, and write them to Vercel.'
+    'Create provider projects and resources with factory admin keys, mint scoped keys, and write them to Vercel (Cloudflare apps: 1Password items and GitHub).'
   )
 )

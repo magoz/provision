@@ -100,7 +100,8 @@ export const aiGatewayStep = (context: FactoryContext) =>
       yield* ensureScopedKey(context, {
         description,
         existing,
-        vercelComplete: complete,
+        store: 'Vercel',
+        complete,
         createAndWrite: Effect.gen(function* () {
           const key = yield* createGatewayKey(teamId, target.name)
 

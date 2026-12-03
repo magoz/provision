@@ -9,10 +9,12 @@ import {
   requireProject,
   writeGroup,
   withTerminal,
+  type CloudflarePlatform,
   type FactoryContext,
   type FactoryError,
   type ProjectHandle
 } from '../context.ts'
+import { itemDestination } from '../destination.ts'
 import {
   connectionUri,
   createProject,
@@ -515,9 +517,67 @@ const connectStep = (
   })
 
 /**
+ * A Cloudflare app's databases: `<repo>-dev` with its protected default branch `baseline` (what
+ * local databases start from) and `<repo>-prod` with its protected `production`. Hyperdrive pools
+ * connections, so each item gets its branch owner's direct (non-pooler) URL:
+ * `BASELINE_DATABASE_URL` in the development item, `DATABASE_URL` in the production item. No
+ * sandbox key, pooled URL, or Vercel integration.
+ */
+const cloudflareNeon = (context: FactoryContext, admin: NeonAdmin, platform: CloudflarePlatform) =>
+  Effect.gen(function* () {
+    const targets = [
+      {
+        project: context.names.development,
+        branch: 'baseline',
+        options: { renameDefault: true },
+        key: 'BASELINE_DATABASE_URL',
+        destination: itemDestination(context, platform, 'development')
+      },
+      {
+        project: context.names.production,
+        branch: 'production',
+        options: { historyRetentionSeconds: neonProductionHistoryRetentionSeconds },
+        key: 'DATABASE_URL',
+        destination: itemDestination(context, platform, 'production')
+      }
+    ]
+
+    for (const target of targets) {
+      const project = yield* ensureProject(
+        context,
+        admin,
+        target.project,
+        target.branch,
+        target.options
+      )
+
+      if (target.destination.state([target.key]) !== 'none') {
+        const decision = yield* decide(
+          context,
+          'setting',
+          `${target.key} (${target.destination.label})`
+        )
+
+        if (decision === 'reuse') continue
+      }
+
+      if (Option.isNone(project)) {
+        yield* Console.log(`  would write ${target.key} to ${target.destination.place}`)
+        continue
+      }
+
+      const { projectId, branch } = project.value
+      const url = yield* connectionUri(admin, projectId, branch.id, false)
+
+      yield* target.destination.write([{ key: target.key, value: url, type: 'sensitive' }])
+    }
+  })
+
+/**
  * `<repo>-dev`: the sandbox project whose parent branch disposable databases clone, plus a
  * project-scoped key, written to Vercel Development as the `SANDBOX_DB_*` profile.
  * `<repo>-prod`: the production project, written to Vercel Production as `DATABASE_URL(_UNPOOLED)`.
+ * A Cloudflare app gets {@link cloudflareNeon} instead.
  */
 export const neonStep = (context: FactoryContext) =>
   Effect.gen(function* () {
@@ -525,6 +585,10 @@ export const neonStep = (context: FactoryContext) =>
 
     if (admin === undefined) {
       return yield* factoryError('the factory item has no neon section')
+    }
+
+    if (context.platform.kind === 'cloudflare') {
+      return yield* cloudflareNeon(context, admin, context.platform)
     }
 
     const handle = yield* requireProject(context)
@@ -575,7 +639,8 @@ export const neonStep = (context: FactoryContext) =>
       yield* ensureScopedKey(context, {
         description: `Neon key ${keyName}`,
         existing: yield* findApiKey(admin, keyName),
-        vercelComplete: groupHasKeys(records, groups.development, sandboxProfileKeys),
+        store: 'Vercel',
+        complete: groupHasKeys(records, groups.development, sandboxProfileKeys),
         createAndWrite: Effect.gen(function* () {
           if (parentBranch === undefined) {
             return yield* factoryError(

@@ -70,7 +70,8 @@ const ensureBucket = (
     yield* ensureScopedKey(context, {
       description: `R2 token ${tokenName}`,
       existing: yield* findToken(admin, tokenName),
-      vercelComplete: groupHasKeys(records, target.group, r2VariableKeys),
+      store: 'Vercel',
+      complete: groupHasKeys(records, target.group, r2VariableKeys),
       createAndWrite: Effect.gen(function* () {
         const token = yield* createBucketToken(admin, tokenName, target.bucket)
         const [url, accessKey, secretKey, bucketName] = r2VariableKeys

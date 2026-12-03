@@ -1,19 +1,13 @@
 import { generateKeyPairSync, randomBytes } from 'node:crypto'
 import { Console, Effect, Option, Redacted } from 'effect'
+import { factoryError, type EnvEntry, type FactoryContext } from '../context.ts'
 import {
-  decide,
-  envGroups,
-  factoryError,
-  groupKeyState,
-  requireProject,
-  writeGroup,
-  type EnvEntry,
-  type EnvGroup,
-  type FactoryContext,
-  type ProjectHandle
-} from '../context.ts'
+  ensureValues,
+  stepDestinations,
+  vercelDestination,
+  wouldRunAfterVercel
+} from '../destination.ts'
 import { requireVerifiedDomain } from '../providers/resend.ts'
-import { listEnvRecords, type EnvRecord } from '../vercel-api.ts'
 
 const generators = {
   base64: (bytes: number) => Redacted.make(randomBytes(bytes).toString('base64')),
@@ -105,37 +99,12 @@ const generate = (spec: SecretSpec, type: 'encrypted' | 'sensitive'): ReadonlyAr
 }
 
 /**
- * Writes `entries` unless the group already has any of `keys`: whole or partial, an existing value
- * is only replaced when `--on-existing` says so (never silently).
- */
-const ensure = (
-  context: FactoryContext,
-  handle: ProjectHandle,
-  records: ReadonlyArray<EnvRecord>,
-  group: EnvGroup,
-  kind: 'secret' | 'setting',
-  description: string,
-  keys: ReadonlyArray<string>,
-  entries: () => ReadonlyArray<EnvEntry>
-) =>
-  Effect.gen(function* () {
-    const state = groupKeyState(records, group, keys)
-
-    if (state !== 'none') {
-      const partly = state === 'partial' ? ', set only in part of it' : ''
-      const decision = yield* decide(context, kind, `${description} (${group.label}${partly})`)
-
-      if (decision === 'reuse') return
-    }
-
-    yield* writeGroup(context, handle, group, entries())
-  })
-
-/**
  * The secrets the repository's code reads, named with `--secret` (generated here, never shown or
- * stored elsewhere): a separate value for pre-production and for production (Sensitive). Plus
- * `AUTH_EMAIL_FROM` for every environment when a sender is known (`--email-from`, else
- * `noreply@<resend.sending_domain>`), on a domain verified in the factory's Resend account.
+ * stored elsewhere): a separate value for pre-production and for production (Sensitive; for a
+ * Cloudflare app, its development and production items). Plus `AUTH_EMAIL_FROM` when a sender is
+ * known (`--email-from`, else `noreply@<resend.sending_domain>`), on a domain verified in the
+ * factory's Resend account: every Vercel environment, or a Cloudflare app's production item (its
+ * local development sends no email).
  */
 export const secretsStep = (context: FactoryContext) =>
   Effect.gen(function* () {
@@ -158,28 +127,20 @@ export const secretsStep = (context: FactoryContext) =>
       yield* requireVerifiedDomain(resend.apiKey, fromAddress.slice(fromAddress.indexOf('@') + 1))
     }
 
-    const handle = yield* requireProject(context)
+    const destinations = yield* stepDestinations(context)
 
-    if (Option.isNone(handle)) {
-      yield* Console.log('  would run after the vercel step creates the project')
+    if (Option.isNone(destinations)) return yield* wouldRunAfterVercel
 
-      return
-    }
-
-    const groups = envGroups(handle.value)
-    const records = yield* listEnvRecords(
-      context.credentials.vercel.teamId,
-      handle.value.project.id
-    )
+    const { preproduction, production } = destinations.value
 
     for (const spec of context.secrets) {
       const keys = specKeys(spec)
 
-      for (const [group, type] of [
-        [groups.preproduction, 'encrypted'],
-        [groups.production, 'sensitive']
+      for (const [destination, type] of [
+        [preproduction, 'encrypted'],
+        [production, 'sensitive']
       ] as const) {
-        yield* ensure(context, handle.value, records, group, 'secret', keys.join(', '), keys, () =>
+        yield* ensureValues(context, destination, 'secret', keys.join(', '), keys, () =>
           generate(spec, type)
         )
       }
@@ -191,16 +152,16 @@ export const secretsStep = (context: FactoryContext) =>
         value: Redacted.make(`${context.senderName} <${fromAddress}>`),
         type: 'plain'
       }
+      const sender =
+        destinations.value.kind === 'vercel'
+          ? vercelDestination(
+              context,
+              destinations.value.handle,
+              destinations.value.records,
+              destinations.value.groups.all
+            )
+          : production
 
-      yield* ensure(
-        context,
-        handle.value,
-        records,
-        groups.all,
-        'setting',
-        entry.key,
-        [entry.key],
-        () => [entry]
-      )
+      yield* ensureValues(context, sender, 'setting', entry.key, [entry.key], () => [entry])
     }
   })

@@ -14,7 +14,32 @@ export interface FakeVercelProject {
 /** Vercel's region for a project created without one. */
 export const vercelDefaultRegion = 'iad1'
 
-/** In-memory providers behind every factory step: Vercel (via `vercel api`) and HTTP APIs. */
+/** A 1Password item as `op item get --format json` shows it (the fields delivery reads). */
+export interface FakeOpItem {
+  id: string
+  title: string
+  category: string
+  sections: Array<{ id: string; label: string }>
+  fields: Array<{
+    id: string
+    type: string
+    label: string
+    value: string
+    section?: { id: string; label?: string }
+  }>
+}
+
+export interface FakeGitHubEnvironment {
+  policy: { protected_branches: boolean; custom_branch_policies: boolean } | null
+  branchPolicies: Array<{ id: number; name: string; type: string }>
+  /** Secret values by name (GitHub itself only ever returns the names). */
+  secrets: Map<string, string>
+}
+
+/**
+ * In-memory providers behind every factory step: Vercel (via `vercel api`), 1Password delivery
+ * items (via `op`), GitHub (via `gh`), and HTTP APIs.
+ */
 export interface FakeWorld {
   readonly mutations: Array<string>
   readonly vercel: {
@@ -60,6 +85,19 @@ export interface FakeWorld {
   readonly reports: {
     readonly tokens: Array<{ id: string; name: string; revokedAt: string | null }>
   }
+  readonly onepassword: {
+    /** Vaults the factory's credential can see. */
+    readonly vaults: Set<string>
+    readonly items: Array<{ vault: string; item: FakeOpItem }>
+    /** When set, creating or editing an item is refused, as for a read-only service account. */
+    readOnly: boolean
+  }
+  readonly github: {
+    readonly environments: Map<string, FakeGitHubEnvironment>
+    readonly rulesets: Array<{ id: number; body: unknown }>
+    /** When set, every ruleset call is refused (403), as on a plan without rulesets. */
+    refuseRulesets: boolean
+  }
 }
 
 export const makeWorld = (): FakeWorld => ({
@@ -77,7 +115,9 @@ export const makeWorld = (): FakeWorld => ({
   cloudflare: { buckets: new Map(), tokens: [] },
   resend: { keys: [], created: [] },
   upstash: { teams: [] },
-  reports: { tokens: [] }
+  reports: { tokens: [] },
+  onepassword: { vaults: new Set(['acme-dev', 'acme-prod']), items: [], readOnly: false },
+  github: { environments: new Map(), rulesets: [], refuseRulesets: false }
 })
 
 let counter = 0
@@ -297,6 +337,269 @@ const vercelApi = (world: FakeWorld, invocation: Invocation): ScriptResult => {
   return missing
 }
 
+// ---------------------------------------------------------------------------
+// 1Password delivery items through the scripted `op` CLI
+// ---------------------------------------------------------------------------
+
+const opError = (message: string): ScriptResult => ({
+  exitCode: 1,
+  stderr: `[ERROR] 2026/12/01 10:00:00 ${message}\n`
+})
+
+const flag = (args: ReadonlyArray<string>, name: string) => {
+  const index = args.indexOf(name)
+
+  return index < 0 ? undefined : args[index + 1]
+}
+
+const records = (value: unknown): ReadonlyArray<unknown> => (Array.isArray(value) ? value : [])
+
+/** Reads an `op` item template (the shape `op item create` and `op item edit` accept). */
+const parseOpItem = (input: string, id: string, fallbackTitle: string): FakeOpItem => {
+  const body: unknown = JSON.parse(input)
+  const sections = records(field(body, 'sections')).map(section => ({
+    id: text(section, 'id'),
+    label: text(section, 'label')
+  }))
+
+  return {
+    id,
+    title: text(body, 'title') || fallbackTitle,
+    category: text(body, 'category'),
+    sections,
+    fields: records(field(body, 'fields')).map(entry => {
+      const sectionId = text(field(entry, 'section'), 'id')
+      const label = sections.find(section => section.id === sectionId)?.label
+
+      return {
+        id: text(entry, 'id'),
+        type: text(entry, 'type'),
+        label: text(entry, 'label'),
+        value: text(entry, 'value'),
+        ...(sectionId === ''
+          ? {}
+          : { section: { id: sectionId, ...(label === undefined ? {} : { label }) } })
+      }
+    })
+  }
+}
+
+const onePassword = (world: FakeWorld, invocation: Invocation): ScriptResult => {
+  const [noun, verb, target] = invocation.args
+  const vault = flag(invocation.args, '--vault') ?? ''
+
+  if (noun !== 'item') return opError(`unexpected op ${invocation.args.join(' ')}`)
+
+  if (!world.onepassword.vaults.has(vault)) {
+    return opError(
+      `"${vault}" isn't a vault in this account. Specify the vault with its ID or name.`
+    )
+  }
+
+  const found = world.onepassword.items.find(
+    entry => entry.vault === vault && (entry.item.id === target || entry.item.title === target)
+  )
+
+  if (verb === 'get') {
+    return found === undefined
+      ? opError(
+          `"${target}" isn't an item in the "${vault}" vault. Specify the item with its UUID, name, or domain.`
+        )
+      : ok({ ...found.item, vault: { id: `vault-${vault}`, name: vault } })
+  }
+
+  if (world.onepassword.readOnly) {
+    return opError("You don't have permission to perform this action. (403) Forbidden (Item Write)")
+  }
+
+  if (verb === 'create' && target === '--vault') {
+    const item = parseOpItem(invocation.input ?? '{}', nextId('opitem'), '')
+    world.mutations.push(`op item create ${vault}/${item.title}`)
+    world.onepassword.items.push({ vault, item })
+
+    return ok(item)
+  }
+
+  if (verb === 'edit' && found !== undefined) {
+    const item = parseOpItem(invocation.input ?? '{}', found.item.id, found.item.title)
+    world.mutations.push(`op item edit ${vault}/${item.title}`)
+    found.item = item
+
+    return ok(item)
+  }
+
+  return opError(`unexpected op ${invocation.args.join(' ')}`)
+}
+
+/** An item's fields by label: `{ value, type }`. */
+export const opItemFields = (world: FakeWorld, vault: string, title: string) =>
+  Object.fromEntries(
+    (
+      world.onepassword.items.find(entry => entry.vault === vault && entry.item.title === title)
+        ?.item.fields ?? []
+    ).map(entry => [entry.label, { value: entry.value, type: entry.type }])
+  )
+
+/** Adds a hand-made Server item with `values` (concealed fields) in an `Environment` section. */
+export const addOpItem = (
+  world: FakeWorld,
+  vault: string,
+  title: string,
+  values: Record<string, string>
+) => {
+  world.onepassword.items.push({
+    vault,
+    item: {
+      id: nextId('opitem'),
+      title,
+      category: 'SERVER',
+      sections: [{ id: 'hand', label: 'Hand made' }],
+      fields: [
+        { id: 'password', type: 'CONCEALED', label: 'password', value: '' },
+        ...Object.entries(values).map(([label, value]) => ({
+          id: `hand-${label}`,
+          type: 'CONCEALED',
+          label,
+          value,
+          section: { id: 'hand', label: 'Hand made' }
+        }))
+      ]
+    }
+  })
+}
+
+// ---------------------------------------------------------------------------
+// GitHub through the scripted `gh` CLI
+// ---------------------------------------------------------------------------
+
+const ghStatus = (status: number, message: string): ScriptResult => ({
+  exitCode: 1,
+  stdout: JSON.stringify({ message }),
+  stderr: `gh: ${message} (HTTP ${status})`
+})
+
+const gitHub = (world: FakeWorld, invocation: Invocation): ScriptResult => {
+  const args = invocation.args
+
+  if (args[0] === 'secret' && args[1] === 'set') {
+    const name = args[2] ?? ''
+    const environment = world.github.environments.get(flag(args, '--env') ?? '')
+
+    if (environment === undefined) return { exitCode: 1, stderr: 'HTTP 404: Not Found' }
+
+    world.mutations.push(`gh secret set ${name}`)
+    environment.secrets.set(name, invocation.input ?? '')
+
+    return {}
+  }
+
+  if (args[0] !== 'api') return { exitCode: 1, stderr: `unexpected gh ${args.join(' ')}` }
+
+  const url = new URL(args[1] ?? '', 'https://api.github.com/')
+  const method = flag(args, '--method') ?? 'GET'
+  const body: unknown = invocation.input === undefined ? undefined : JSON.parse(invocation.input)
+  const path = url.pathname.replace(/^\/repos\/[^/]+\/[^/]+/, '')
+
+  if (method !== 'GET') world.mutations.push(`gh ${method} ${path}`)
+
+  const environmentMatch = /^\/environments\/([^/]+)(.*)$/.exec(path)
+
+  if (environmentMatch !== null) {
+    const name = decodeURIComponent(environmentMatch[1] ?? '')
+    const rest = environmentMatch[2] ?? ''
+    const environment = world.github.environments.get(name)
+
+    if (rest === '' && method === 'PUT') {
+      const policy = field(body, 'deployment_branch_policy')
+      const updated: FakeGitHubEnvironment = environment ?? {
+        policy: null,
+        branchPolicies: [],
+        secrets: new Map()
+      }
+      updated.policy =
+        policy === null || policy === undefined
+          ? null
+          : {
+              protected_branches: field(policy, 'protected_branches') === true,
+              custom_branch_policies: field(policy, 'custom_branch_policies') === true
+            }
+      world.github.environments.set(name, updated)
+
+      return ok({ name, deployment_branch_policy: updated.policy })
+    }
+
+    if (environment === undefined) return ghStatus(404, 'Not Found')
+
+    if (rest === '') return ok({ name, deployment_branch_policy: environment.policy })
+
+    if (rest === '/deployment-branch-policies' && method === 'GET') {
+      return ok({
+        total_count: environment.branchPolicies.length,
+        branch_policies: environment.branchPolicies
+      })
+    }
+
+    if (rest === '/deployment-branch-policies' && method === 'POST') {
+      const created = {
+        id: environment.branchPolicies.length + 1,
+        name: text(body, 'name'),
+        type: text(body, 'type')
+      }
+      environment.branchPolicies.push(created)
+
+      return ok(created)
+    }
+
+    if (rest === '/secrets') {
+      return ok({
+        total_count: environment.secrets.size,
+        secrets: [...environment.secrets.keys()].map(secret => ({ name: secret }))
+      })
+    }
+  }
+
+  if (path.startsWith('/rulesets')) {
+    if (world.github.refuseRulesets) {
+      return ghStatus(
+        403,
+        'Upgrade to GitHub Pro or make this repository public to enable this feature.'
+      )
+    }
+
+    const id = Number(/^\/rulesets\/(\d+)$/.exec(path)?.[1] ?? Number.NaN)
+    const found = world.github.rulesets.find(ruleset => ruleset.id === id)
+
+    if (path === '/rulesets' && method === 'GET') {
+      return ok(
+        world.github.rulesets.map(ruleset => ({
+          id: ruleset.id,
+          name: text(ruleset.body, 'name'),
+          source_type: 'Repository'
+        }))
+      )
+    }
+
+    if (path === '/rulesets' && method === 'POST') {
+      const created = { id: world.github.rulesets.length + 1, body }
+      world.github.rulesets.push(created)
+
+      return ok({ id: created.id })
+    }
+
+    if (found !== undefined && method === 'GET') {
+      return ok({ id: found.id, ...(Predicate.isObject(found.body) ? found.body : {}) })
+    }
+
+    if (found !== undefined && method === 'PUT') {
+      found.body = body
+
+      return ok({ id: found.id })
+    }
+  }
+
+  return ghStatus(404, 'Not Found')
+}
+
 /** Script for every external command a factory run invokes (`git` runs for real). */
 export const factoryScript =
   (world: FakeWorld) =>
@@ -304,6 +607,10 @@ export const factoryScript =
     if (invocation.command === 'vercel' && invocation.args[0] === 'api') {
       return vercelApi(world, invocation)
     }
+
+    if (invocation.command === 'op') return onePassword(world, invocation)
+
+    if (invocation.command === 'gh') return gitHub(world, invocation)
 
     return { exitCode: 127 }
   }
