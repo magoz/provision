@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { Console, Effect, Option, Path, Predicate, Redacted, Result } from 'effect'
 import { Command, Flag, Prompt } from 'effect/cli'
-import { withCheckoutLock } from '../shared/checkout-lock.ts'
+import { withCheckoutLockForLeaseCreation } from '../shared/checkout-lock.ts'
 import { resolveWorkspace } from '../shared/git.ts'
 import { report } from '../shared/output.ts'
 import { defaultDatabaseUrlKeys } from '../shared/sandbox-profile.ts'
@@ -295,10 +295,11 @@ const create = Command.make(
     handled(
       Effect.gen(function* () {
         // Standalone creation holds the checkout lock, so it never overlaps `provision retire`
-        // (which would miss the new lease) or `provision env`. `env` creates its leases with
+        // (which would miss the new lease) or `provision env`; inside the setup of a `provision
+        // env` run it joins that run's lock instead. `env` creates its own leases with
         // `createLease` directly, under the lock it already holds.
         const workspace = yield* resolveWorkspace(options.worktree)
-        const result = yield* withCheckoutLock(workspace.root, createLease(options))
+        const result = yield* withCheckoutLockForLeaseCreation(workspace.root, createLease(options))
 
         return yield* report(json, result.report)
       })

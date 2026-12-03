@@ -340,7 +340,7 @@ export const retireCheckout = (options: RetireOptions) =>
 
     const locked = yield* Effect.result(
       Effect.acquireUseRelease(
-        acquireCheckoutLock(checkout, lockDirectory),
+        acquireCheckoutLock(checkout, lockDirectory, 'retire'),
         () => retireSteps(checkout, config.teardown, options),
         lock =>
           Effect.result(releaseCheckoutLock(lock)).pipe(

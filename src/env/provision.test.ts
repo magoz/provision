@@ -8,7 +8,9 @@ import { Command } from 'effect/cli'
 import type { HttpClient } from 'effect/http'
 import { readLease } from '../db/lease.ts'
 import type { DbEnvironment } from '../db/environment.ts'
+import { dbCommand } from '../db/commands.ts'
 import { retireCommand } from '../retire/commands.ts'
+import { LockHost, type LockHostShape } from '../shared/checkout-lock.ts'
 import { DevHost, DevTokenLocation, type DevAuthHost } from '../shared/dev-token.ts'
 import type { OnePasswordItems } from '../shared/onepassword-items.ts'
 import { captureOutput, type CapturedOutput } from '../testing/console.ts'
@@ -85,6 +87,8 @@ interface Fixture {
   readonly onePassword?: FakeItem
   /** Runs during the dependency install (a lifecycle script). */
   readonly onInstall?: (worktree: string) => Effect.Effect<void>
+  /** The process facts the checkout lock sees (default: this process). */
+  readonly lockHost?: LockHostShape
   /** Answers each setup command (default: success). */
   readonly onSetup?: (
     context: SetupContext,
@@ -96,6 +100,8 @@ interface SetupContext {
   readonly worktree: string
   /** Runs `provision retire` on the same checkout, as a concurrent caller would. */
   readonly retire: (...args: ReadonlyArray<string>) => Effect.Effect<CapturedOutput>
+  /** Runs `provision db`, as a setup command would. */
+  readonly db: (...args: ReadonlyArray<string>) => Effect.Effect<CapturedOutput>
 }
 
 const fixture = (options: Fixture = {}) =>
@@ -145,6 +151,10 @@ const fixture = (options: Fixture = {}) =>
       retire: (...args) =>
         captureOutput(
           Command.runWith(retireCommand, { version: 'test' })(args).pipe(Effect.provide(layer))
+        ).pipe(Effect.orDie),
+      db: (...args) =>
+        captureOutput(
+          Command.runWith(dbCommand, { version: 'test' })(args).pipe(Effect.provide(layer))
         ).pipe(Effect.orDie)
     }
 
@@ -177,7 +187,8 @@ const fixture = (options: Fixture = {}) =>
       neon.layer,
       onePassword.layer,
       Layer.succeed(DevTokenLocation, { directory: join(configHome, 'provision') }),
-      Layer.succeed(DevHost, options.host ?? { env: {}, platform: 'linux' })
+      Layer.succeed(DevHost, options.host ?? { env: {}, platform: 'linux' }),
+      options.lockHost === undefined ? Layer.empty : Layer.succeed(LockHost, options.lockHost)
     )
 
     const run = (...args: ReadonlyArray<string>) =>
@@ -298,6 +309,36 @@ describe('provision env', () => {
       expect(process.exitCode).toBe(2)
       expect(output.stderr.join('\n')).toContain('already using')
       expect(yield* env.read('.vercel/project.json')).toBeUndefined()
+    })
+  )
+
+  it.live('validates an existing link without the lock, while env holds it', () =>
+    Effect.gen(function* () {
+      const env = yield* fixture()
+      const lock = execFileSync(
+        'git',
+        ['-C', env.worktree, 'rev-parse', '--git-path', 'provision-env.lock'],
+        { encoding: 'utf8' }
+      ).trim()
+      yield* Effect.promise(async () => {
+        await mkdir(join(env.worktree, '.vercel'))
+        await writeFile(
+          join(env.worktree, '.vercel', 'project.json'),
+          JSON.stringify({ orgId: 'team_1', projectId: 'prj_1' })
+        )
+        await mkdir(resolve(env.worktree, lock))
+      })
+
+      const output = yield* captureOutput(
+        env.run('--repo', env.worktree, '--check-vercel-link', '--non-interactive')
+      )
+
+      expect(process.exitCode).toBeUndefined()
+      expect(output.stdout.at(-1)).toMatch(/link ok$/)
+      // The running env's lock is untouched.
+      expect((yield* Effect.promise(() => stat(resolve(env.worktree, lock)))).isDirectory()).toBe(
+        true
+      )
     })
   )
 
@@ -667,6 +708,64 @@ describe('provision env', () => {
       ])
 
       // Once env is done, the lock is free again.
+      yield* env.run('--repo', env.worktree, '--non-interactive', '--skip-setup')
+      expect(process.exitCode).toBeUndefined()
+    })
+  )
+
+  it.live('lets provision db create in setup join the env run, while retire stays refused', () =>
+    Effect.gen(function* () {
+      const during: Array<unknown> = []
+      // env and its setup's db create, seen as one host: env (pid 4242) is the creator's ancestor.
+      const lockHost: LockHostShape = {
+        pid: 4242,
+        hostname: 'test-host',
+        isAlive: pid => pid === 4242,
+        ancestors: Effect.succeed([9000, 4242, 1])
+      }
+
+      const env = yield* fixture({
+        packageJson: { provision: { setup: ['pnpm db:create'] } },
+        files: { 'alchemy.run.ts': '' },
+        linkPrimary: false,
+        lockHost,
+        onSetup: context =>
+          Effect.gen(function* () {
+            const created = yield* context.db(
+              'create',
+              '--worktree',
+              context.worktree,
+              '--lease',
+              'e2e',
+              '--no-wait'
+            )
+            during.push({ created: process.exitCode, stderr: created.stderr })
+            const retired = yield* context.retire(
+              '--repo',
+              realpathSync(context.worktree),
+              '--json'
+            )
+            during.push({
+              retired: process.exitCode,
+              result: JSON.parse(retired.stdout.join('\n'))
+            })
+            process.exitCode = undefined
+
+            return undefined
+          })
+      })
+      yield* Effect.promise(() => writeFile(join(env.worktree, '.env.local'), `${profile}\n`))
+
+      yield* env.run('--repo', env.worktree, '--non-interactive')
+
+      expect(process.exitCode).toBeUndefined()
+      expect(during).toEqual([
+        { created: undefined, stderr: [] },
+        { retired: 2, result: expect.objectContaining({ reason: 'locked' }) }
+      ])
+      expect(Option.isSome(yield* env.lease('e2e'))).toBe(true)
+
+      // The lock is gone once env is done.
       yield* env.run('--repo', env.worktree, '--non-interactive', '--skip-setup')
       expect(process.exitCode).toBeUndefined()
     })

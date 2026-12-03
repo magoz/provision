@@ -3,7 +3,12 @@ import { Prompt } from 'effect/cli'
 import type { Lease } from '../db/domain.ts'
 import { readLease, writeLease } from '../db/lease.ts'
 import { createLease, releaseLease } from '../db/operations.ts'
-import { acquireCheckoutLock, checkoutLockPath, withCheckoutLock } from '../shared/checkout-lock.ts'
+import {
+  acquireCheckoutLock,
+  checkoutLockPath,
+  releaseCheckoutLock,
+  withCheckoutLock
+} from '../shared/checkout-lock.ts'
 import { gitOutput } from '../shared/git.ts'
 import { readPrivately, writePrivately } from '../shared/private-file.ts'
 import { inherit } from '../shared/process.ts'
@@ -29,6 +34,7 @@ import {
 import {
   ensureVercelLink,
   listExplicitVercelKeys,
+  occupied,
   pullVercelEnvironment,
   readVercelIdentity
 } from './vercel.ts'
@@ -313,22 +319,36 @@ export const provisionEnvironment = (options: EnvOptions) =>
         return
       }
 
-      // Reusing a sibling's link writes `.vercel/project.json`: under the checkout lock, like env.
-      yield* withCheckoutLock(
-        repo,
-        Effect.gen(function* () {
-          yield* ensureProvisionPaths(directory, ['.vercel/project.json'])
-          yield* ensureSecretPath(repo, vercelLinkRelative)
-          yield* ensureVercelLink({
-            directory,
-            appDir,
-            checkout: repo,
-            source: options.source,
-            vercelProject: undefined
-          })
-          yield* readVercelIdentity(path.join(directory, '.vercel', 'project.json'))
+      const vercelDirectory = path.join(directory, '.vercel')
+      const projectFile = path.join(vercelDirectory, 'project.json')
+
+      const checkLink = Effect.gen(function* () {
+        yield* ensureProvisionPaths(directory, ['.vercel/project.json'])
+        yield* ensureSecretPath(repo, vercelLinkRelative)
+        yield* ensureVercelLink({
+          directory,
+          appDir,
+          checkout: repo,
+          source: options.source,
+          vercelProject: undefined
         })
-      ).pipe(Effect.catchTag('CheckoutLockError', error => Effect.fail(fail(error.message))))
+        yield* readVercelIdentity(projectFile)
+      })
+
+      // An existing link is only read, so a preflight never waits for a running `env`. Reusing
+      // a sibling's link writes `.vercel/project.json`: under the checkout lock, like env, and
+      // checked again inside it.
+      if (yield* occupied(projectFile)) {
+        yield* ensureProvisionPaths(directory, ['.vercel/project.json'])
+        yield* ensureSecretPath(repo, vercelLinkRelative)
+        yield* ensureLocalDirectory(vercelDirectory, 'checkout .vercel path')
+        yield* readVercelIdentity(projectFile)
+      } else {
+        yield* withCheckoutLock(repo, 'link-check', checkLink).pipe(
+          Effect.catchTag('CheckoutLockError', error => Effect.fail(fail(error.message)))
+        )
+      }
+
       yield* Console.log(`provision env: Vercel app (${detection.evidence}); link ok`)
 
       return
@@ -361,7 +381,7 @@ export const provisionEnvironment = (options: EnvOptions) =>
     const lockDirectory = yield* checkoutLockPath(repo).pipe(
       Effect.mapError(error => fail(error.message))
     )
-    const acquireLock = acquireCheckoutLock(repo, lockDirectory).pipe(
+    const acquireLock = acquireCheckoutLock(repo, lockDirectory, 'env').pipe(
       Effect.mapError(error => fail(error.message))
     )
 
@@ -667,7 +687,7 @@ export const provisionEnvironment = (options: EnvOptions) =>
       operation,
       afterwards,
       rollback,
-      lock => fs.remove(lock, { recursive: true }).pipe(io(`cannot release provision lock ${lock}`))
+      lock => releaseCheckoutLock(lock).pipe(Effect.mapError(error => fail(error.message)))
     )
 
     const vercelEnv = pulled
