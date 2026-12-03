@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { chmod, mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, readdir, readFile, rename, stat, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { describe, expect, it } from '@effect/vitest'
 import { Cause, Effect, Exit, Fiber, Option } from 'effect'
@@ -8,6 +8,7 @@ import { LeaseError, type Lease } from './domain.ts'
 import {
   acquireLeaseLock,
   allLeases,
+  allLeasesStrict,
   expiredBeyondGrace,
   readLease,
   releaseLeaseLock,
@@ -215,6 +216,60 @@ describe('lease records', () => {
         })
 
         expect(yield* allLeases).toEqual([])
+      })
+    )
+  )
+})
+
+const directoryOf = (stateHome: string) => join(stateHome, 'pi', 'sandbox-db', 'leases')
+
+describe('allLeasesStrict', () => {
+  it.live('skips a record removed between listing and reading', () =>
+    withStateHome(stateHome =>
+      Effect.gen(function* () {
+        const worktree = '/worktrees/repo/feature'
+        yield* writeLease(makeLease(worktree, 'default', `${worktree}/.env.local`))
+        // Listed, but reading it finds nothing (ENOENT), as after a concurrent release.
+        yield* Effect.promise(() =>
+          symlink(join(stateHome, 'gone.json'), join(directoryOf(stateHome), 'vanished.json'))
+        )
+
+        expect((yield* allLeasesStrict).map(lease => lease.leaseName)).toEqual(['default'])
+      })
+    )
+  )
+
+  it.live('still fails on a record it cannot read for another reason', () =>
+    withStateHome(stateHome =>
+      Effect.gen(function* () {
+        yield* writeLease(makeLease('/worktrees/repo/feature', 'default', '/x/.env.local'))
+        yield* Effect.promise(() => mkdir(join(directoryOf(stateHome), 'directory.json')))
+
+        const error = yield* Effect.flip(allLeasesStrict)
+
+        expect(error.message).toContain('cannot read lease record')
+        expect(error.message).toContain('directory.json')
+      })
+    )
+  )
+
+  it.live('fails on a record filed under another identity than it names', () =>
+    withStateHome(stateHome =>
+      Effect.gen(function* () {
+        const worktree = '/worktrees/repo/feature'
+        yield* writeLease(makeLease(worktree, 'test', `${worktree}/.env.test`))
+        const directory = directoryOf(stateHome)
+        const [file] = yield* Effect.promise(() => readdir(directory))
+        // The record of `test`, filed under the name of the checkout's `default` lease.
+        const defaultName = `${createHash('sha256').update(worktree).digest('hex').slice(0, 16)}.json`
+        yield* Effect.promise(() =>
+          rename(join(directory, file ?? ''), join(directory, defaultName))
+        )
+
+        const error = yield* Effect.flip(allLeasesStrict)
+
+        expect(error.message).toContain(defaultName)
+        expect(error.message).toContain('filed under another name')
       })
     )
   )

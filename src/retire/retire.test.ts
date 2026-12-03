@@ -1,5 +1,16 @@
 import { execFileSync } from 'node:child_process'
-import { chmod, mkdir, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import {
+  chmod,
+  mkdir,
+  readdir,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  stat,
+  symlink,
+  writeFile
+} from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from '@effect/vitest'
 import { Effect, Layer, Option, Predicate } from 'effect'
@@ -586,6 +597,30 @@ describe('provision retire', () => {
         reason: 'lease-records',
         teardown: { status: 'not-run' },
         error: expect.stringContaining('corrupt.json')
+      })
+      expect(env.invocations).toEqual([])
+    })
+  )
+
+  it.live('refuses before teardown when a lease record is filed under another identity', () =>
+    Effect.gen(function* () {
+      const env = yield* fixture({
+        packageJson: { provision: { teardown: ['pnpm env:local down'] } },
+        leases: ['default']
+      })
+      const leases = join(env.stateHome, 'pi', 'sandbox-db', 'leases')
+      const records = yield* Effect.promise(() => readdir(leases))
+      const record = records.find(entry => entry.endsWith('.json')) ?? ''
+      yield* Effect.promise(() => rename(join(leases, record), join(leases, 'copied.json')))
+
+      const output = yield* env.retire('--repo', env.worktree, '--json')
+
+      expect(process.exitCode).toBe(2)
+      expect(parse(output.stdout)).toMatchObject({
+        status: 'failed',
+        reason: 'lease-records',
+        teardown: { status: 'not-run' },
+        error: expect.stringContaining('copied.json')
       })
       expect(env.invocations).toEqual([])
     })

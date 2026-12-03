@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto'
-import { Cause, Effect, Exit, FileSystem, Option, Path, Schema } from 'effect'
+import { Cause, Effect, Exit, FileSystem, Option, Path, Predicate, Schema } from 'effect'
 import {
   LeaseError,
   LeaseFromJson,
@@ -227,10 +227,11 @@ export const allLeases = Effect.gen(function* () {
 })
 
 /**
- * Every lease record, failing instead of skipping: an unreadable directory, an unreadable file, or
- * a record that does not decode means ownership cannot be established (for `provision retire`,
- * which must not miss a lease of the checkout it cleans up). `allLeases` stays lenient for
- * listing.
+ * Every lease record, failing instead of skipping: an unreadable directory, an unreadable file, a
+ * record that does not decode, or one filed under another identity than the worktree and lease it
+ * names means ownership cannot be established (for `provision retire`, which must not miss a lease
+ * of the checkout it cleans up). A record removed between listing and reading (a concurrent
+ * `release` of another checkout) is simply gone. `allLeases` stays lenient for listing.
  */
 export const allLeasesStrict = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem
@@ -251,11 +252,18 @@ export const allLeasesStrict = Effect.gen(function* () {
     if (!entry.endsWith('.json')) continue
 
     const file = path.join(directory, entry)
-    const content = yield* fs
-      .readFileString(file)
-      .pipe(Effect.mapError(() => new LeaseError({ message: `cannot read lease record ${file}` })))
+    const content = yield* fs.readFileString(file).pipe(
+      Effect.map(Option.some),
+      Effect.catch(error =>
+        Predicate.isTagged(error.reason, 'NotFound')
+          ? Effect.succeed(Option.none<string>())
+          : Effect.fail(new LeaseError({ message: `cannot read lease record ${file}` }))
+      )
+    )
 
-    const decoded = decodeLease(content)
+    if (Option.isNone(content)) continue
+
+    const decoded = decodeLease(content.value)
 
     if (Option.isNone(decoded)) {
       return yield* new LeaseError({
@@ -263,7 +271,17 @@ export const allLeasesStrict = Effect.gen(function* () {
       })
     }
 
-    leases.push(decoded.value)
+    const lease = decoded.value
+
+    // The file name is the digest of the identity, so a record under another name (copied,
+    // renamed, or naming another checkout) could hide a lease of this checkout.
+    if (entry !== `${leaseDigest(lease.worktree, lease.leaseName)}.json`) {
+      return yield* new LeaseError({
+        message: `lease record ${file} names worktree ${lease.worktree} and lease ${lease.leaseName}, which are filed under another name; inspect or remove it, then rerun`
+      })
+    }
+
+    leases.push(lease)
   }
 
   return leases
