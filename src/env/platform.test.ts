@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { mkdir, writeFile } from 'node:fs/promises'
+import { mkdir, symlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { describe, expect, it } from '@effect/vitest'
 import { Effect, Option } from 'effect'
@@ -13,7 +13,14 @@ import {
 } from './platform.ts'
 
 interface Case {
+  /** Committed files. */
   readonly files?: Readonly<Record<string, string>>
+  /** Files written after the commit (untracked, like links and generated files). */
+  readonly untracked?: Readonly<Record<string, string>>
+  /** Symlinks written after the commit: path → target. */
+  readonly symlinks?: Readonly<Record<string, string>>
+  /** Directories made after the commit. */
+  readonly directories?: ReadonlyArray<string>
   readonly config?: Partial<RepoConfig>
   readonly appDir?: string
   readonly appDirFlag?: boolean
@@ -26,12 +33,38 @@ const detect = (options: Case = {}) =>
     const checkout = yield* temporaryDirectory('provision-platform')
     const appDir = options.appDir ?? '.'
 
-    yield* Effect.promise(async () => {
-      execFileSync('git', ['-C', checkout, 'init', '--quiet'], { stdio: 'ignore' })
+    const git = (...args: ReadonlyArray<string>) =>
+      execFileSync('git', ['-C', checkout, ...args], {
+        stdio: 'ignore',
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: 'test',
+          GIT_AUTHOR_EMAIL: 'test@example.test',
+          GIT_COMMITTER_NAME: 'test',
+          GIT_COMMITTER_EMAIL: 'test@example.test'
+        }
+      })
 
-      for (const [file, content] of Object.entries(options.files ?? {})) {
+    const write = async (files: Readonly<Record<string, string>>) => {
+      for (const [file, content] of Object.entries(files)) {
         await mkdir(dirname(join(checkout, file)), { recursive: true })
         await writeFile(join(checkout, file), content)
+      }
+    }
+
+    yield* Effect.promise(async () => {
+      git('init', '--quiet')
+      await write(options.files ?? {})
+      git('add', '--all')
+      git('commit', '--quiet', '--allow-empty', '-m', 'init')
+      await write(options.untracked ?? {})
+
+      for (const directory of options.directories ?? []) {
+        await mkdir(join(checkout, directory), { recursive: true })
+      }
+
+      for (const [file, target] of Object.entries(options.symlinks ?? {})) {
+        await symlink(target, join(checkout, file))
       }
     })
 
@@ -107,16 +140,14 @@ describe('detectPlatform', () => {
     [
       'Vercel and Alchemy evidence together (mid-migration): Vercel wins',
       {
-        files: {
-          '.vercel/project.json': vercelLink,
-          'alchemy.run.ts': ''
-        }
+        files: { 'alchemy.run.ts': '' },
+        untracked: { '.vercel/project.json': vercelLink }
       },
       { platform: 'vercel', evidence: 'Vercel link', cloudflareEvidence: 'alchemy.run.ts' }
     ],
     [
       'provision.platform cloudflare over a Vercel link',
-      { files: { '.vercel/project.json': vercelLink }, config: { platform: 'cloudflare' } },
+      { untracked: { '.vercel/project.json': vercelLink }, config: { platform: 'cloudflare' } },
       { platform: 'cloudflare', evidence: 'provision.platform' }
     ],
     [
@@ -156,6 +187,53 @@ describe('detectPlatform', () => {
       })
     )
   }
+
+  it.live('keeps an untracked vercel.json as Vercel evidence when nothing else competes', () =>
+    Effect.gen(function* () {
+      expect(yield* detect({ untracked: { 'vercel.json': '{}' } })).toEqual({
+        platform: 'vercel',
+        evidence: 'untracked vercel.json',
+        cloudflareEvidence: undefined
+      })
+    })
+  )
+
+  it.live('lets a Cloudflare marker win over an untracked vercel.json', () =>
+    Effect.gen(function* () {
+      expect(
+        yield* detect({ files: { 'wrangler.jsonc': '{}' }, untracked: { 'vercel.json': '{}' } })
+      ).toEqual({ platform: 'cloudflare', evidence: 'wrangler.jsonc' })
+    })
+  )
+
+  it.live(
+    'keeps a committed vercel.json beside a Cloudflare marker as Vercel (with the notice)',
+    () =>
+      Effect.gen(function* () {
+        const detection = yield* detect({ files: { 'vercel.json': '{}', 'alchemy.run.ts': '' } })
+
+        expect(detection).toEqual({
+          platform: 'vercel',
+          evidence: 'vercel.json',
+          cloudflareEvidence: 'alchemy.run.ts'
+        })
+        expect(Option.isSome(mixedEvidenceNotice(detection))).toBe(true)
+      })
+  )
+
+  it.live('counts only regular files as Cloudflare markers', () =>
+    Effect.gen(function* () {
+      expect(
+        yield* detect({
+          directories: ['wrangler.toml'],
+          symlinks: { 'alchemy.run.ts': 'missing.ts' }
+        })
+      ).toEqual({ platform: 'none' })
+      expect(
+        yield* detect({ files: { 'real.ts': '' }, symlinks: { 'alchemy.run.ts': 'real.ts' } })
+      ).toEqual({ platform: 'cloudflare', evidence: 'alchemy.run.ts' })
+    })
+  )
 
   it.live('ignores Cloudflare evidence outside the selected app directory', () =>
     Effect.gen(function* () {
