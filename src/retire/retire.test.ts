@@ -12,6 +12,7 @@ import {
   writeFile
 } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
+import { hostname } from 'node:os'
 import { afterEach, describe, expect, it } from '@effect/vitest'
 import { Effect, Layer, Option, Predicate } from 'effect'
 import { Command } from 'effect/cli'
@@ -812,7 +813,21 @@ describe('provision retire', () => {
   it.live('refuses a standalone db create while env or retire holds the checkout lock', () =>
     Effect.gen(function* () {
       const env = yield* fixture()
-      yield* Effect.promise(() => mkdir(env.gitPath('provision-env.lock')))
+      // A live provision env (this process) that is not an ancestor of the db create.
+      yield* Effect.promise(async () => {
+        await mkdir(env.gitPath('provision-env.lock'))
+        await writeFile(
+          join(env.gitPath('provision-env.lock'), 'owner.json'),
+          JSON.stringify({
+            kind: 'env',
+            pid: process.pid,
+            processStart: null,
+            host: hostname(),
+            startedAt: '2026-12-01T10:00:00.000Z',
+            token: 'running-env'
+          })
+        )
+      })
 
       const output = yield* env.db(
         'create',
@@ -1021,7 +1036,20 @@ describe('provision retire', () => {
         ['-C', env.worktree, 'rev-parse', '--git-path', 'provision-env.lock'],
         { encoding: 'utf8' }
       ).trim()
-      yield* Effect.promise(() => mkdir(resolve(env.worktree, gitPath)))
+      yield* Effect.promise(async () => {
+        await mkdir(resolve(env.worktree, gitPath))
+        await writeFile(
+          join(resolve(env.worktree, gitPath), 'owner.json'),
+          JSON.stringify({
+            kind: 'env',
+            pid: process.pid,
+            processStart: null,
+            host: hostname(),
+            startedAt: '2026-12-01T10:00:00.000Z',
+            token: 'running-env'
+          })
+        )
+      })
 
       const output = yield* env.retire('--repo', env.worktree, '--json')
 

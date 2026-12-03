@@ -154,6 +154,7 @@ const isUnexpected = (cause: Cause.Cause<unknown>) =>
  * never normalized into typed errors.
  */
 export const withProvisionLifecycleUsing = <
+  L,
   A,
   B,
   E,
@@ -164,11 +165,11 @@ export const withProvisionLifecycleUsing = <
   RRollback,
   RRelease
 >(
-  acquire: Effect.Effect<string, EnvError, RAcquire>,
+  acquire: Effect.Effect<L, EnvError, RAcquire>,
   operation: Effect.Effect<A, E, ROperation>,
   afterwards: (result: A) => Effect.Effect<B, E2, RAfterwards>,
   rollback: Effect.Effect<void, EnvError, RRollback>,
-  release: (lock: string) => Effect.Effect<void, EnvError, RRelease>
+  release: (lock: L) => Effect.Effect<void, EnvError, RRelease>
 ) =>
   Effect.suspend(() => {
     let operationSucceeded = false

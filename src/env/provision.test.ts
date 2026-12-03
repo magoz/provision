@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { realpathSync } from 'node:fs'
 import { chmod, mkdir, readdir, readFile, rename, stat, symlink, writeFile } from 'node:fs/promises'
+import { hostname } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from '@effect/vitest'
 import { Effect, Layer, Option } from 'effect'
@@ -300,7 +301,21 @@ describe('provision env', () => {
         ['-C', env.worktree, 'rev-parse', '--git-path', 'provision-env.lock'],
         { encoding: 'utf8' }
       ).trim()
-      yield* Effect.promise(() => mkdir(resolve(env.worktree, lock)))
+      // A live provision env (this process).
+      yield* Effect.promise(async () => {
+        await mkdir(resolve(env.worktree, lock))
+        await writeFile(
+          join(resolve(env.worktree, lock), 'owner.json'),
+          JSON.stringify({
+            kind: 'env',
+            pid: process.pid,
+            processStart: null,
+            host: hostname(),
+            startedAt: '2026-12-01T10:00:00.000Z',
+            token: 'running-env'
+          })
+        )
+      })
 
       const output = yield* captureOutput(
         env.run('--repo', env.worktree, '--check-vercel-link', '--non-interactive')
@@ -808,7 +823,8 @@ describe('provision env', () => {
         pid: 4242,
         hostname: 'test-host',
         isAlive: pid => pid === 4242,
-        ancestors: Effect.succeed([9000, 4242, 1])
+        processStart: pid => Effect.succeed(Option.some(`start-${pid}`)),
+        ancestors: Effect.succeed({ kind: 'known', pids: [9000, 4242, 1] })
       }
 
       const env = yield* fixture({
