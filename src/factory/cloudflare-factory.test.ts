@@ -623,7 +623,7 @@ describe('provision factory for a Cloudflare app', () => {
 
       expect(process.exitCode).toBe(2)
       expect(printed).toContain(
-        "cannot create 1Password item acme-dev/acme-app-dev (op exited 1, and reading it back shows none of the values; op's output is not shown because it may echo values); the factory's service account needs read and write access to vault acme-dev"
+        "cannot create 1Password item acme-dev/acme-app-dev: the factory's service account cannot write to vault acme-dev (op: permission denied); the factory's service account needs read and write access to vault acme-dev"
       )
       expect(printed).toContain('provision config op-token set --factory acme')
       // Every op call, delivery writes included, uses the factory's own token.
@@ -754,7 +754,7 @@ describe('provision factory for a Cloudflare app', () => {
 
         expect(process.exitCode).toBe(2)
         expect(printed).toContain(
-          'but reading it back failed, so 1Password item acme-prod/acme-app-prod may hold the new RESEND_API_KEY'
+          "but reading it back failed (cannot read 1Password item acme-prod/acme-app-prod (op exit 1; op's output is not shown because a revealed read may echo values)"
         )
         expect(world.resend.keys).toHaveLength(2)
         // The edit committed: the item holds the new key, whose value never reaches the output.
@@ -800,7 +800,7 @@ describe('provision factory for a Cloudflare app', () => {
 
       expect(process.exitCode).toBe(2)
       expect(printed).toContain(
-        'cannot write 1Password item acme-prod/acme-app-prod (op exited 1, and reading it back shows none of the values'
+        "cannot write 1Password item acme-prod/acme-app-prod (op exited 1: Couldn't update the item.; reading it back shows none of the values)"
       )
       expect(world.resend.keys.map(key => key.id)).toEqual(['re-old'])
       expect(prod(world)['RESEND_API_KEY']?.value).toBe('re_old')
@@ -866,13 +866,82 @@ describe('provision factory for a Cloudflare app', () => {
       )
 
       expect(process.exitCode).toBe(2)
-      expect(printed).toContain('op exited 1, and reading it back shows none of the values')
+      expect(printed).toContain('(op: permission denied)')
       expect(printed).toContain(
         "setting GitHub secret OP_SERVICE_ACCOUNT_TOKEN failed (gh exit 1; gh's output is not shown because it may echo the value)"
       )
       for (const value of [deployToken, 'acme-app <hi@acme.test>', '"value"']) {
         expect(printed).not.toContain(value)
       }
+    })
+  )
+
+  it.live("hides op's output after a refused edit when it echoes a value", () =>
+    Effect.gen(function* () {
+      const { world, output } = yield* setup()
+      addOpItem(world, 'acme-dev', 'acme-app-dev', { KEPT: 'kept-value' })
+      addOpItem(world, 'acme-prod', 'acme-app-prod', { KEPT: 'kept-value' })
+      world.onepassword.readOnly = true
+      world.onepassword.echoInput = true
+
+      const printed = yield* output(
+        '--only',
+        'secrets',
+        '--secret',
+        'BETTER_AUTH_SECRET',
+        '--on-existing',
+        'abort'
+      )
+
+      expect(process.exitCode).toBe(2)
+      expect(printed).toContain(
+        "cannot write 1Password item acme-dev/acme-app-dev (op exited 1, and reading it back shows none of the values; op's output is not shown because it may echo values)"
+      )
+      expect(printed).not.toContain("Couldn't update")
+      expect(printed).not.toContain('kept-value')
+    })
+  )
+
+  it.live('catches a field op dropped silently for its section, as an uncertain write', () =>
+    Effect.gen(function* () {
+      const { world, output } = yield* setup()
+      // The item has no Environment section; the edit adds one, which this op ignores.
+      addOpItem(world, 'acme-prod', 'acme-app-prod', { KEPT: 'kept' })
+      world.onepassword.ignoreNewSections = true
+
+      const printed = yield* output(
+        '--only',
+        'secrets',
+        '--secret',
+        'BETTER_AUTH_SECRET',
+        '--on-existing',
+        'abort'
+      )
+
+      expect(process.exitCode).toBe(2)
+      expect(printed).toContain(
+        'op reported writing BETTER_AUTH_SECRET, but reading it back does not show BETTER_AUTH_SECRET as written'
+      )
+      expect(prod(world)['BETTER_AUTH_SECRET']).toBeUndefined()
+      expect(prod(world)['KEPT']?.value).toBe('kept')
+    })
+  )
+
+  it.live('writes new fields into the existing Environment section, by its id', () =>
+    Effect.gen(function* () {
+      const { world, output } = yield* setup()
+      addOpItem(world, 'acme-prod', 'acme-app-prod', { KEPT: 'kept' })
+      world.onepassword.items[0]?.item.sections.push({ id: 'env7x', label: 'Environment' })
+      world.onepassword.ignoreNewSections = true
+
+      yield* output('--only', 'secrets', '--secret', 'BETTER_AUTH_SECRET', '--on-existing', 'abort')
+
+      expect(process.exitCode).toBeUndefined()
+      expect(
+        world.onepassword.items
+          .find(entry => entry.vault === 'acme-prod')
+          ?.item.fields.find(entry => entry.label === 'BETTER_AUTH_SECRET')?.section
+      ).toEqual({ id: 'env7x', label: 'Environment' })
     })
   )
 

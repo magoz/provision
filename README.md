@@ -390,9 +390,14 @@ values (or `op` is not installed) is the write refused, and a key created for it
 shows any of them, when the read-back fails, or when a write `op` reported as done does not read
 back as written, the write is **uncertain**: the item may hold the new values or the old ones, so
 the step fails, keeps both the new key and the previous one (on a rotation), and names both (never
-their values) in `manual:` lines for you to delete the one the item does not hold. Failures never repeat `op`'s output, of a write or of a revealed read, since it could
-echo values: they say the exit status, a fixed diagnosis (a vault the credential cannot see, `op`
-not signed in), and what the credential needs.
+their values) in `manual:` lines for you to delete the one the item does not hold.
+
+A refused write or a failed revealed read shows `op`'s own message only when it is provably safe:
+a few short lines (its `[ERROR] <timestamp>` prefix stripped, URLs scrubbed) containing none of
+the values sent or read (any of them, however short). Otherwise it shows the exit status and a
+fixed diagnosis (a vault the credential cannot see, `op` not signed in). A permission refusal
+(`(101) You do not have permission`) says the credential cannot write to that vault. Each says what
+the credential needs.
 
 | Step         | Creates                                                                                    | Development item (`<repo>-dev`)                  | Production item (`<repo>-prod`)                                         |
 | ------------ | ------------------------------------------------------------------------------------------ | ------------------------------------------------ | ----------------------------------------------------------------------- |

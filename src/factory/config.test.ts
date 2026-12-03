@@ -1,13 +1,18 @@
 import { readFile, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from '@effect/vitest'
-import { Console, Effect, Layer, Redacted } from 'effect'
+import { Console, Effect, Layer, Option, Redacted } from 'effect'
 import { Command } from 'effect/cli'
 import { scriptedProcessLayer, type Invocation } from '../testing/scripted-process.ts'
 import { passphraseLayer, temporaryDirectory } from '../testing/temporary.ts'
 import { DevHost, DevTokenLocation } from '../shared/dev-token.ts'
 import { configCommand } from './config-commands.ts'
-import { credentialWarnings, decodeCredentials, opErrorMessage } from './onepassword.ts'
+import {
+  credentialWarnings,
+  decodeCredentials,
+  opErrorMessage,
+  safeOpOutput
+} from './onepassword.ts'
 import { RegistryLocation } from './registry.ts'
 
 const fields = (entries: Record<string, string>) =>
@@ -573,4 +578,32 @@ describe('provision config add', () => {
       expect(invocations).toEqual([])
     })
   )
+})
+
+describe('safeOpOutput', () => {
+  it("shows op's message without its prefix when it holds no known value", () => {
+    expect(
+      safeOpOutput(
+        '[ERROR] 2026/12/03 21:00:00 (101) You do not have permission to perform this action\n',
+        ['a-secret']
+      )
+    ).toEqual(Option.some('(101) You do not have permission to perform this action'))
+    expect(safeOpOutput("[ERROR] 2026/12/03 21:00:00 Couldn't update the item.", [])).toEqual(
+      Option.some("Couldn't update the item.")
+    )
+  })
+
+  it('hides it when it echoes any known value, of any length, or is long', () => {
+    expect(safeOpOutput('[ERROR] 2026/12/03 21:00:00 bad value x9', ['x9'])).toEqual(Option.none())
+    expect(safeOpOutput('[ERROR] 2026/12/03 21:00:00 bad value', [' l '])).toEqual(Option.none())
+    expect(safeOpOutput('a\nb\nc\nd', [])).toEqual(Option.none())
+    expect(safeOpOutput('x'.repeat(301), [])).toEqual(Option.none())
+    expect(safeOpOutput('', [])).toEqual(Option.none())
+  })
+
+  it('scrubs URLs, which may carry credentials', () => {
+    expect(safeOpOutput('cannot reach postgres://u:p@host/db now', [])).toEqual(
+      Option.some('cannot reach [url] now')
+    )
+  })
 })

@@ -121,6 +121,8 @@ export interface FakeWorld {
     textOnWrite: boolean
     /** When set, a write is applied and then `op` fails before its outcome can be read. */
     failAfterWrite: boolean
+    /** When set, an edit keeps only the item's existing sections (fields of new ones are lost). */
+    ignoreNewSections: boolean
   }
   readonly github: {
     readonly environments: Map<string, FakeGitHubEnvironment>
@@ -161,7 +163,8 @@ export const makeWorld = (): FakeWorld => ({
     dropWrites: false,
     failReadsAfterWrite: false,
     textOnWrite: false,
-    failAfterWrite: false
+    failAfterWrite: false,
+    ignoreNewSections: false
   },
   github: {
     environments: new Map(),
@@ -429,13 +432,21 @@ const fieldKeys = ['id', 'type', 'label', 'value', 'purpose', 'section']
 
 const itemKeys = ['id', 'title', 'category', 'sections', 'fields', 'vault']
 
-/** Reads an `op` item template (the shape `op item create` and `op item edit` accept). */
-const parseOpItem = (input: string, id: string, fallbackTitle: string): FakeOpItem => {
+/**
+ * Reads an `op` item template (the shape `op item create` and `op item edit` accept). As op 2.39
+ * does, a field whose `section.id` names no section of the item is dropped silently (and the
+ * write still succeeds); `allowedSections`, when given, are the only sections the item has.
+ */
+const parseOpItem = (
+  input: string,
+  id: string,
+  fallbackTitle: string,
+  allowedSections?: ReadonlyArray<string>
+): FakeOpItem => {
   const body: unknown = JSON.parse(input)
-  const sections = records(field(body, 'sections')).map(section => ({
-    id: text(section, 'id'),
-    label: text(section, 'label')
-  }))
+  const sections = records(field(body, 'sections'))
+    .map(section => ({ id: text(section, 'id'), label: text(section, 'label') }))
+    .filter(section => allowedSections === undefined || allowedSections.includes(section.id))
 
   return {
     id,
@@ -443,23 +454,29 @@ const parseOpItem = (input: string, id: string, fallbackTitle: string): FakeOpIt
     category: text(body, 'category'),
     sections,
     extra: extraOf(body, itemKeys),
-    fields: records(field(body, 'fields')).map(entry => {
-      const sectionId = text(field(entry, 'section'), 'id')
-      const label = sections.find(section => section.id === sectionId)?.label
-      const purpose = text(entry, 'purpose')
+    fields: records(field(body, 'fields'))
+      .filter(entry => {
+        const sectionId = text(field(entry, 'section'), 'id')
 
-      return {
-        id: text(entry, 'id'),
-        type: text(entry, 'type'),
-        label: text(entry, 'label'),
-        value: text(entry, 'value'),
-        ...(purpose === '' ? {} : { purpose }),
-        ...(sectionId === ''
-          ? {}
-          : { section: { id: sectionId, ...(label === undefined ? {} : { label }) } }),
-        extra: extraOf(entry, fieldKeys)
-      }
-    })
+        return sectionId === '' || sections.some(section => section.id === sectionId)
+      })
+      .map(entry => {
+        const sectionId = text(field(entry, 'section'), 'id')
+        const label = sections.find(section => section.id === sectionId)?.label
+        const purpose = text(entry, 'purpose')
+
+        return {
+          id: text(entry, 'id'),
+          type: text(entry, 'type'),
+          label: text(entry, 'label'),
+          value: text(entry, 'value'),
+          ...(purpose === '' ? {} : { purpose }),
+          ...(sectionId === ''
+            ? {}
+            : { section: { id: sectionId, ...(label === undefined ? {} : { label }) } }),
+          extra: extraOf(entry, fieldKeys)
+        }
+      })
   }
 }
 
@@ -509,7 +526,7 @@ const onePassword = (world: FakeWorld, invocation: Invocation): ScriptResult => 
 
   if (world.onepassword.readOnly) {
     return opError(
-      `You don't have permission to perform this action. (403) Forbidden (Item Write)${world.onepassword.echoInput ? ` ${invocation.input ?? ''}` : ''}`
+      `${verb === 'create' ? '(101) You do not have permission to perform this action' : "Couldn't update the item."}${world.onepassword.echoInput ? ` ${invocation.input ?? ''}` : ''}`
     )
   }
 
@@ -528,7 +545,16 @@ const onePassword = (world: FakeWorld, invocation: Invocation): ScriptResult => 
   }
 
   if (verb === 'edit' && found !== undefined) {
-    const item = stored(parseOpItem(invocation.input ?? '{}', found.item.id, found.item.title))
+    const item = stored(
+      parseOpItem(
+        invocation.input ?? '{}',
+        found.item.id,
+        found.item.title,
+        world.onepassword.ignoreNewSections
+          ? found.item.sections.map(section => section.id)
+          : undefined
+      )
+    )
     world.mutations.push(`op item edit ${vault}/${item.title}`)
 
     if (!world.onepassword.dropWrites) found.item = item

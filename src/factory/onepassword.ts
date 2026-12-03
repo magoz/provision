@@ -51,6 +51,53 @@ export const revealedReadDiagnosis = (reason: string | undefined) =>
         ? '; op is not signed in'
         : ''
 
+/** `op`'s prefix on each error line: `[ERROR] YYYY/MM/DD HH:MM:SS `. */
+const opErrorPrefix = /^\[ERROR\]\s*\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}:\d{2}\s*/
+
+/** A URL, which may carry credentials (`postgres://user:password@…`). */
+const urlPattern = /\b[a-z][a-z0-9+.-]*:\/\/\S+/gi
+
+/** How much of `op`'s output is ever shown: a short message, not a dump. */
+const maxOpLines = 3
+
+const maxOpLength = 300
+
+/**
+ * `op`'s own output after a failed write or revealed read, only when it is provably safe to show:
+ * at most a few short lines (its `[ERROR] <timestamp>` prefix stripped), none of which contains
+ * any value `known` (every value sent, and every value of the item as read; exact substrings of
+ * the trimmed values, any length). URLs are scrubbed too. `None` otherwise: the caller shows a
+ * fixed diagnosis instead.
+ */
+export const safeOpOutput = (stderr: string, known: ReadonlyArray<string>) => {
+  const lines = stderr
+    // oxlint-disable-next-line no-control-regex
+    .replace(/\u001b\[[0-9;]*m/g, '')
+    .split('\n')
+    .map(line => line.trim().replace(opErrorPrefix, '').trim())
+    .filter(line => line !== '')
+  const text = lines.join(' / ')
+  // oxlint-disable-next-line no-control-regex
+  const printable = !/[\u0000-\u001f\u007f]/.test(text)
+  const echoes = known.some(value => {
+    const trimmed = value.trim()
+
+    return trimmed !== '' && text.includes(trimmed)
+  })
+
+  return lines.length === 0 ||
+    lines.length > maxOpLines ||
+    text.length > maxOpLength ||
+    !printable ||
+    echoes
+    ? Option.none<string>()
+    : Option.some(text.replace(urlPattern, '[url]'))
+}
+
+/** Whether `op` refused for lack of permission (`(101) You do not have permission …`). */
+export const opPermissionDenied = (stderr: string) =>
+  /\(101\)\s*You do not have permission/.test(stderr)
+
 /** Item fields keyed `section.label` (or `label` without a section); values stay redacted. */
 export type ItemFields = ReadonlyMap<string, Redacted.Redacted<string>>
 
@@ -87,7 +134,11 @@ export const readItemJson = (entry: FactoryEntry, auth: OpAuthSource) =>
       return yield* new CredentialsError({
         message:
           `cannot read 1Password item ${entry.item} in vault ${entry.vault} (op exit ${result.exitCode}` +
-          `${revealedReadDiagnosis(reason)}; op's output is not shown because a revealed read may echo values); ` +
+          Option.match(safeOpOutput(result.stderr, []), {
+            onNone: () =>
+              `${revealedReadDiagnosis(reason)}; op's output is not shown because a revealed read may echo values); `,
+            onSome: text => `: ${text}); `
+          }) +
           (auth.kind === 'session'
             ? 'sign in with `eval "$(op signin)"` or store a service-account token with `provision config op-token set`'
             : 'check that the service account has read access to this vault')

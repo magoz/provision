@@ -3,7 +3,12 @@ import { Console, Data, Effect, Option, Redacted, Result, Schema, type Semaphore
 import { envKeyPattern } from '../shared/env-file.ts'
 import { capture } from '../shared/process.ts'
 import { factoryError } from './context.ts'
-import { opErrorMessage, revealedReadDiagnosis } from './onepassword.ts'
+import {
+  opErrorMessage,
+  opPermissionDenied,
+  revealedReadDiagnosis,
+  safeOpOutput
+} from './onepassword.ts'
 import { opEnvironment, type OpAuthSource } from './op-credential.ts'
 
 /**
@@ -141,36 +146,67 @@ const accessHint = (writer: ItemWriter, vault: string, write: boolean) => {
 }
 
 /**
- * A failed read. It revealed values, so `op`'s output is never repeated: only a fixed diagnosis
- * of what it said (a vault the credential cannot see) and what the credential needs.
+ * A failed revealed read: `op`'s output when provably safe (see `safeOpOutput`: it holds none of
+ * `known`, the values this run sent or read), else a fixed diagnosis of what it said (a vault the
+ * credential cannot see, `op` not signed in); and what the credential needs.
  */
 const readFailure = (
   writer: ItemWriter,
   location: ItemLocation,
-  result: { readonly exitCode: number; readonly stderr: string }
+  result: { readonly exitCode: number; readonly stderr: string },
+  known: ReadonlyArray<string>
 ) =>
   factoryError(
-    `cannot read ${describeItem(location)} (op exit ${result.exitCode}${revealedReadDiagnosis(opErrorMessage(result.stderr))}; op's output is not shown because a revealed read may echo values); ${accessHint(writer, location.vault, false)}`
+    `cannot read ${describeItem(location)} (op exit ${result.exitCode}${Option.match(
+      safeOpOutput(result.stderr, known),
+      {
+        onNone: () =>
+          `${revealedReadDiagnosis(opErrorMessage(result.stderr))}; op's output is not shown because a revealed read may echo values`,
+        onSome: text => `: ${text}`
+      }
+    )}); ${accessHint(writer, location.vault, false)}`
   )
 
+/** Who writes the items, for a refusal: the factory's service account, or the signed-in account. */
+const writerName = (writer: ItemWriter) =>
+  writer.auth.kind === 'session'
+    ? 'the signed-in 1Password account'
+    : "the factory's service account"
+
 /**
- * A failed create or edit: stdin held the values, so `op`'s own output is never repeated; only the
- * operation, the exit status, and what to check.
+ * A refused create or edit (the read-back shows none of the values). A permission refusal
+ * (`(101) You do not have permission`) says so; otherwise `op`'s output when provably safe (it
+ * holds none of `known`: the values sent and the item's values as read), else only the exit
+ * status. Then what the credential needs.
  */
 const writeFailure = (
   writer: ItemWriter,
   action: 'create' | 'write',
   location: ItemLocation,
-  failure: string
+  failure: { readonly summary: string; readonly stderr: string },
+  known: ReadonlyArray<string>
 ) =>
   factoryError(
-    `cannot ${action} ${describeItem(location)} (op ${failure}, and reading it back shows none of the values; op's output is not shown because it may echo values); ${accessHint(writer, location.vault, true)}`
+    opPermissionDenied(failure.stderr)
+      ? `cannot ${action} ${describeItem(location)}: ${writerName(writer)} cannot write to vault ${location.vault} (op: permission denied); ${accessHint(writer, location.vault, true)}`
+      : `cannot ${action} ${describeItem(location)} (op ${failure.summary}${Option.match(
+          safeOpOutput(failure.stderr, known),
+          {
+            onNone: () =>
+              ", and reading it back shows none of the values; op's output is not shown because it may echo values",
+            onSome: text => `: ${text}; reading it back shows none of the values`
+          }
+        )}); ${accessHint(writer, location.vault, true)}`
   )
 
 const notStarted = () => factoryError('1Password CLI (op) could not be started')
 
 /** The item's JSON (values revealed; never printed), or `None` when the vault has no such item. */
-const readItemJson = (writer: ItemWriter, location: ItemLocation) =>
+const readItemJson = (
+  writer: ItemWriter,
+  location: ItemLocation,
+  known: ReadonlyArray<string> = []
+) =>
   Effect.gen(function* () {
     const result = yield* capture(
       'op',
@@ -193,7 +229,7 @@ const readItemJson = (writer: ItemWriter, location: ItemLocation) =>
       return Option.none<string>()
     }
 
-    return yield* readFailure(writer, location, result)
+    return yield* readFailure(writer, location, result, known)
   })
 
 const parseItem = (location: ItemLocation, json: string) =>
@@ -297,9 +333,13 @@ const mergeItem = (location: ItemLocation, item: OpItem, values: ReadonlyArray<I
       }
     }
 
+    // Every new field references a section that is in the payload: the item's `Environment`
+    // section (found by label, with its id), or one added here. op 2.39 silently drops a field
+    // whose `section.id` the item lacks and still exits 0; the read-back after every write
+    // (`verifyWritten`) is what would catch that, as an uncertain write.
     const sections = item.sections ?? []
     const section =
-      sections.find(candidate => candidate.label === sectionLabel) ??
+      sections.find(candidate => candidate.label === sectionLabel && candidate.id !== undefined) ??
       (sections.some(candidate => candidate.id === 'environment')
         ? { id: fieldId(), label: sectionLabel }
         : { id: 'environment', label: sectionLabel })
@@ -331,19 +371,26 @@ const holds = (fields: ReadonlyMap<string, ReadonlyArray<OpField>>, value: ItemV
 }
 
 /**
- * Reads the item back: which of `values` it holds (compared in memory, never printed); `None`
- * when it cannot be read (a revealed read: its failure is never shown either).
+ * Reads the item back: which of `values` it holds (compared in memory, never printed); a failure
+ * when it cannot be read, as the message to show (see `readFailure`; `known` the values sent and
+ * read).
  */
-const readBack = (writer: ItemWriter, location: ItemLocation, values: ReadonlyArray<ItemValue>) =>
-  readItemJson(writer, location).pipe(
+const readBack = (
+  writer: ItemWriter,
+  location: ItemLocation,
+  values: ReadonlyArray<ItemValue>,
+  known: ReadonlyArray<string>
+) =>
+  readItemJson(writer, location, known).pipe(
     Effect.flatMap(json =>
       Option.match(json, {
         onNone: () => Effect.succeed(new Map<string, ReadonlyArray<OpField>>()),
         onSome: text => parseItem(location, text).pipe(Effect.map(variableFields))
       })
     ),
-    Effect.map(fields => Option.some(values.filter(value => holds(fields, value)))),
-    Effect.orElseSucceed(() => Option.none<ReadonlyArray<ItemValue>>())
+    Effect.map(fields => values.filter(value => holds(fields, value))),
+    Effect.mapError(error => error.message),
+    Effect.result
   )
 
 const keysOf = (values: ReadonlyArray<ItemValue>) => values.map(value => value.key).join(', ')
@@ -360,20 +407,21 @@ const uncertain = (location: ItemLocation, values: ReadonlyArray<ItemValue>, wha
 const verifyWritten = (
   writer: ItemWriter,
   location: ItemLocation,
-  values: ReadonlyArray<ItemValue>
+  values: ReadonlyArray<ItemValue>,
+  known: ReadonlyArray<string>
 ) =>
   Effect.gen(function* () {
-    const shown = yield* readBack(writer, location, values)
+    const shown = yield* readBack(writer, location, values, known)
 
-    if (Option.isNone(shown)) {
+    if (Result.isFailure(shown)) {
       return yield* uncertain(
         location,
         values,
-        `op reported writing ${keysOf(values)}, but reading it back failed`
+        `op reported writing ${keysOf(values)}, but reading it back failed (${shown.failure})`
       )
     }
 
-    const lost = values.filter(value => !shown.value.includes(value))
+    const lost = values.filter(value => !shown.success.includes(value))
 
     if (lost.length > 0) {
       return yield* uncertain(
@@ -395,28 +443,29 @@ const settleFailedWrite = (
   action: 'create' | 'write',
   location: ItemLocation,
   values: ReadonlyArray<ItemValue>,
-  failure: string
+  failure: { readonly summary: string; readonly stderr: string },
+  known: ReadonlyArray<string>
 ) =>
   Effect.gen(function* () {
-    const shown = yield* readBack(writer, location, values)
+    const shown = yield* readBack(writer, location, values, known)
 
-    if (Option.isNone(shown)) {
+    if (Result.isFailure(shown)) {
       return yield* uncertain(
         location,
         values,
-        `op ${failure} writing ${keysOf(values)}, and reading the item back failed`
+        `op ${failure.summary} writing ${keysOf(values)}, and reading the item back failed (${shown.failure})`
       )
     }
 
-    if (shown.value.length > 0) {
+    if (shown.success.length > 0) {
       return yield* uncertain(
         location,
         values,
-        `op ${failure} writing ${keysOf(values)}, but the item shows ${keysOf(shown.value)} as written (it may have committed before failing)`
+        `op ${failure.summary} writing ${keysOf(values)}, but the item shows ${keysOf(shown.success)} as written (it may have committed before failing)`
       )
     }
 
-    return yield* writeFailure(writer, action, location, failure)
+    return yield* writeFailure(writer, action, location, failure, known)
   })
 
 /**
@@ -428,6 +477,7 @@ const runWrite = (
   action: 'create' | 'write',
   location: ItemLocation,
   values: ReadonlyArray<ItemValue>,
+  known: ReadonlyArray<string>,
   args: ReadonlyArray<string>,
   input: string
 ) =>
@@ -444,7 +494,8 @@ const runWrite = (
         action,
         location,
         values,
-        'could not be run to completion'
+        { summary: 'could not be run to completion', stderr: '' },
+        known
       )
     }
 
@@ -454,7 +505,8 @@ const runWrite = (
         action,
         location,
         values,
-        `exited ${result.success.exitCode}`
+        { summary: `exited ${result.success.exitCode}`, stderr: result.success.stderr },
+        known
       )
     }
   })
@@ -471,6 +523,7 @@ export const writeDeliveryItem = (
 ) =>
   writer.lock.withPermits(1)(
     Effect.gen(function* () {
+      const sent = values.map(value => Redacted.value(value.value))
       const json = yield* readItemJson(writer, location)
 
       if (Option.isNone(json)) {
@@ -487,24 +540,32 @@ export const writeDeliveryItem = (
           'create',
           location,
           values,
+          sent,
           ['item', 'create', '--vault', location.vault, '-'],
           JSON.stringify(template)
         )
+        yield* verifyWritten(writer, location, values, sent)
         yield* Console.log(`  created ${describeItem(location)}`)
       } else {
         const item = yield* parseItem(location, json.value)
         const merged = yield* mergeItem(location, item, values)
+        // What op's output must not contain to be shown: every value sent, and every value the
+        // item held as read.
+        const known = [
+          ...sent,
+          ...(item.fields ?? []).flatMap(field => (field.value === undefined ? [] : [field.value]))
+        ]
 
         yield* runWrite(
           writer,
           'write',
           location,
           values,
+          known,
           ['item', 'edit', item.id, '--vault', location.vault],
           JSON.stringify(merged)
         )
+        yield* verifyWritten(writer, location, values, known)
       }
-
-      yield* verifyWritten(writer, location, values)
     })
   )
