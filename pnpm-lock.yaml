@@ -166,6 +166,9 @@ importers:
 
   .:
     dependencies:
+      '@1password/sdk':
+        specifier: 0.6.0
+        version: 0.6.0
       '@effect/platform-node':
         specifier: 4.0.3
         version: 4.0.3(effect@4.0.3)(redis@6.3.0)
@@ -196,6 +199,12 @@ importers:
         version: 5.0.3(@types/node@24.19.1)(vite@8.3.4(@types/node@24.19.1))
 
 packages:
+
+  '@1password/sdk-core@0.6.0':
+    resolution: {integrity: sha512-2I+0iM+J3vbYeFMWnErO6nNImDt5lf+4vzpSIzmvYNb6zMgW+PcKUoUgqy5aDkM905aHgDKEp0DWG3kSBnGJ6g==}
+
+  '@1password/sdk@0.6.0':
+    resolution: {integrity: sha512-DepkV5h/qW0WtZIDrLJkBvbHnu+Fow80k0Ap3OJil+8C72EF7nRtHDmTgv8+HtQgohUf81k7D6MTw7mx9bR8qA==}
 
   '@effect/platform-node-shared@4.0.3':
     resolution: {integrity: sha512-5srkJfmWklWSgwZwlkMeTXobfNtxuwuTCvY9JWdPXRv/PBXAe5kKSptzRxT778oFFsaE9IMI8X61pvkifT9Eug==}
@@ -1065,6 +1074,12 @@ packages:
         optional: true
 
 snapshots:
+
+  '@1password/sdk-core@0.6.0': {}
+
+  '@1password/sdk@0.6.0':
+    dependencies:
+      '@1password/sdk-core': 0.6.0
 
   '@effect/platform-node-shared@4.0.3(effect@4.0.3)':
     dependencies:

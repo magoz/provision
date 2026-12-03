@@ -11,7 +11,7 @@ is public); read them when present before changing behavior.
 ```text
 src/cli.ts          entry point; the only place Effects are run (NodeRuntime.runMain)
 src/contract.ts     public machine-readable contract (`provision contract`)
-src/shared/         modules used by more than one mode (repo config, …)
+src/shared/         modules used by more than one mode (repo config, dev token, 1Password items, …)
 src/factory/        factory mode (admin credentials live only here)
 src/env/            env mode (platform.ts: Vercel / Cloudflare / none detection)
 src/retire/         retire mode (teardown, dev.checkout-labelled Docker resources, leases)
@@ -46,6 +46,11 @@ and a breaking change requires bumping `contractVersion` and a major version. Ke
 `skills/provision/SKILL.md` in sync with commands, flags, and output.
 
 ## Dependencies
+
+`@1password/sdk` (development values, `provision.env`) is pinned to an exact version and imported
+lazily in `src/shared/onepassword-items.ts`, so only a run that reads an item loads its WASM core;
+everything else reaches 1Password through the `OnePasswordItems` service (tests use
+`src/testing/fake-onepassword.ts`).
 
 Pin `effect` and every `@effect/*` package to the same exact version, including
 `@effect/platform-node-shared`, which `provision` never imports: `@effect/platform-node` depends on

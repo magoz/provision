@@ -25,6 +25,7 @@ anything that touches admin keys needs a passphrase typed by a human in a termin
 - [`provision factory`](#provision-factory)
 - [`provision env`](#provision-env)
 - [`provision retire`](#provision-retire)
+- [Development values from 1Password](#development-values-from-1password)
 - [`provision db`](#provision-db)
 - [Agents](#agents)
 - [Contract and exit codes](#contract-and-exit-codes)
@@ -34,6 +35,8 @@ anything that touches admin keys needs a passphrase typed by a human in a termin
 
 Requires Node 24+, the [Vercel CLI](https://vercel.com/docs/cli) (logged in), and for factories the
 [1Password CLI](https://developer.1password.com/docs/cli/) (`op`) and `systemd-creds` (Linux).
+Development values (`provision.env`) use the bundled 1Password SDK and a read-only service-account
+token (or the macOS desktop app).
 
 ```bash
 npm install -g @magoz/provision
@@ -80,6 +83,7 @@ Repositories declare their needs in the root `package.json`. Everything is optio
   "provision": {
     "appDir": "apps/web", // monorepo app directory; default "."
     "platform": "cloudflare", // "vercel" or "cloudflare"; default: detected (see `provision env`)
+    "env": "op://dev/acme-app", // development values from 1Password (not for Vercel apps)
     "setup": ["pnpm db:migrate"], // run by `provision env` after provisioning
     "teardown": ["pnpm env:local down"], // run by `provision retire` before it cleans up
     "factory": {
@@ -93,7 +97,9 @@ Repositories declare their needs in the root `package.json`. Everything is optio
 Unknown keys are rejected, and so are the former `worktree.setup` and `provisionEnv` keys (the error
 names their replacement). `setup` and `teardown` commands run from the checkout root through
 `$SHELL -lc`; keep them idempotent (migrations, not seeds), since `provision env` reruns setup on
-every run and `provision retire` reruns teardown when it resumes. A common
+every run and `provision retire` reruns teardown when it resumes. `env` names the 1Password item
+(`op://<vault>/<item>`, names or IDs) whose fields `provision env` writes into `.env.local`; see
+[Development values from 1Password](#development-values-from-1password). A common
 setup migrates both databases while ignoring any inherited `DATABASE_URL`:
 
 ```jsonc
@@ -437,12 +443,14 @@ Under a per-checkout lock, it:
    deployment-only metadata, `ALLOW_E2E_DATABASE_RESET` from `.env.local`, and, with `--database`,
    Vercel's database URLs;
 6. with `--database`, creates the `default` and `test` database leases (see `provision db`);
-7. runs `package.json` `provision.setup` (skipped with `--skip-setup`), still holding the lock, so
+7. with `provision.env`, writes the 1Password item's development values into `.env.local` (see
+   [Development values from 1Password](#development-values-from-1password));
+8. runs `package.json` `provision.setup` (skipped with `--skip-setup`), still holding the lock, so
    `provision retire` cannot clean the checkout up while setup creates resources. A setup command
    must not run `provision env` or `provision retire` on its own checkout: the lock refuses it.
 
 A failure in steps 1–6 rolls back what the run created (leases, env files, a new Vercel link). A
-setup failure keeps them, since they are valid; fix the cause and rerun to resume. For a Vercel
+failure in steps 7–8 keeps them, since they are valid; fix the cause and rerun to resume. For a Vercel
 app, a missing or ambiguous link prints `{"status":"vercel_link_required","directory":…,"reason":…}` on stderr
 and exits 3; rerun with `--source` or `--vercel-project`.
 
@@ -468,8 +476,8 @@ A Cloudflare monorepo app that declares `provision.appDir` must also declare
 **Cloudflare apps.** Deployed stages read their secrets at deploy or dev time (for example
 Alchemy reading 1Password), and the repository's own `provision.setup` creates its local databases
 (for example a Docker PostgreSQL per checkout). So `env` installs dependencies (a lockfile is
-required) and runs `provision.setup`; it never links or pulls Vercel, writes no env files, and
-ignores `--database` with an informational line (exit 0). `--check-vercel-link` exits 0. Label
+required), writes the development values of `provision.env` when declared, and runs
+`provision.setup`; it never links or pulls Vercel, and `--database` with an informational line (exit 0). `--check-vercel-link` exits 0. Label
 what setup creates per checkout (containers, named volumes) with
 `dev.checkout=<absolute canonical checkout path>` so [`provision retire`](#provision-retire)
 removes it.
@@ -585,6 +593,71 @@ Exit codes: `0` retired (including Docker `unchecked`), `1` usage error (for exa
 `2` refused or failed (one `provision retire: …` line on stderr, plus the result object with
 `--json`).
 
+## Development values from 1Password
+
+Apps that are not on Vercel (Cloudflare apps, tools) can get their development values, such as
+third-party API keys for local development, from one 1Password item per project. One box-wide,
+read-only service account reads them for every project, so adding a project never needs a new
+service account.
+
+**Layout.** A vault `dev`; in it one item per project (for example a Secure Note `acme-app`, with
+a section "Environment"). Every text or concealed field is a variable: the field's title is the
+variable name (`[A-Za-z_][A-Za-z0-9_]*`). Notes, other field types, other titles, and empty fields
+are ignored with a notice; two fields with the same name fail the run. The repository points at
+its item:
+
+```jsonc
+"provision": { "env": "op://dev/acme-app" }
+```
+
+**Owner setup, once:**
+
+1. In 1Password, create the vault `dev`, and in it one item per project (above).
+2. Create a service account `provision-dev` with read access to `dev` only (1Password.com:
+   Developer → Service accounts → New service account, or
+   `op service-account create provision-dev --vault dev:read_items`). Save its token.
+3. On each machine, store the token: `provision config dev-token set` (hidden prompt), or pipe it
+   (`op read "op://<vault>/<item>/credential" | provision config dev-token set`); never pass it as
+   an argument. `provision config dev-token status` shows what `env` will use.
+4. For each new project: add its item to `dev` and `"env": "op://dev/<item>"` to its
+   `package.json`. No new service account.
+
+```bash
+provision config dev-token set       # stdin or hidden prompt; a human runs it
+provision config dev-token status [--json]
+provision config dev-token remove    # then revoke the token in 1Password
+```
+
+The development token is **not** protected by the provision passphrase, unlike factory tokens:
+`provision env` must read it unattended (worktree tools, agents), and it can only read the `dev`
+vault, whose values end up in plain `.env.local` files on the same machine anyway. It is stored
+under `${XDG_CONFIG_HOME:-~/.config}/provision/` with mode `0600`, encrypted with `systemd-creds
+--user` where that is installed (`dev-service-account.cred`; a failing `systemd-creds` stores
+nothing) and otherwise as a plain file (`dev-service-account.token`, macOS). Under a coding agent,
+`set` and `remove` change nothing and exit 4 with the command for the human (agents must never hold
+the token, and removing it breaks every checkout's pull); `status` is open to agents.
+
+**Authentication**, in order: `OP_SERVICE_ACCOUNT_TOKEN` in the environment; the stored token; on
+macOS, the 1Password desktop app (account `OP_ACCOUNT`, default `my.1password.com`; enable
+Settings → Developer → Integrate with other apps); otherwise none.
+
+**What `provision env` does** (after installing dependencies, before `provision.setup`, so setup
+sees the values): reads every field of the item with the 1Password SDK and writes the values into
+the app's `.env.local` (git-ignored and untracked, or the run fails; mode `0600`, atomic). It adds
+or updates only the item's keys, in place, and leaves every other line (keys the repository writes
+itself, such as a database port or a generated secret, and comments) as it is. `--env-conflict`
+decides about keys `.env.local` already sets differently: `overwrite` (default) updates them,
+`preserve` keeps them, `error` stops before setup, `ask` asks (and fails without a terminal).
+Values are quoted only when needed; a value no dotenv reader would read back unchanged (a
+multi-line value with quotes, backslashes, or `$`) is left out with a warning. Values are never
+printed; output names keys only.
+
+Without credentials, or when 1Password cannot be read (offline, revoked token, missing item),
+`env` warns (naming `provision config dev-token set`), changes nothing, still runs setup, and exits
+0, so repositories can fall back to their own defaults. Install-only runs (`--skip-vercel`) skip
+the pull. Vercel apps get their development values from Vercel: `provision.env` on a Vercel app
+fails before any change (declare `"platform": "cloudflare"` if the app is not on Vercel).
+
 ## `provision db`
 
 Disposable Neon branches for local checkouts, cloned from the sandbox parent branch (by default
@@ -640,9 +713,9 @@ npx skills add magoz/provision -g         # all projects
 
 The skill is also included in the npm package, under `skills/provision/`.
 
-| Agents may run                                                             | Only a human runs (needs the passphrase)                        |
-| -------------------------------------------------------------------------- | --------------------------------------------------------------- |
-| `env`, `retire`, `db`, `contract`, `config list`, `config op-token status` | `factory`, `config add`, `config verify`, `config op-token set` |
+| Agents may run                                                                                        | Only a human runs (needs the passphrase)                                                         |
+| ----------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| `env`, `retire`, `db`, `contract`, `config list`, `config op-token status`, `config dev-token status` | `factory`, `config add`, `config verify`, `config op-token set`, `config dev-token set`/`remove` |
 
 `provision` detects coding agents from the environment variables they set (`AI_AGENT`,
 `CLAUDECODE`, `OPENCODE`, `CODEX_THREAD_ID`, `CURSOR_AGENT`, `GEMINI_CLI`, and others; the same
@@ -677,6 +750,7 @@ passphrase read from the terminal: an agent that hides its variables still canno
   "contractVersion": 1,
   "provisionVersion": "0.4.1",
   "commands": ["contract", "config", "factory", "env", "db", "retire"],
+  "repoConfig": ["appDir", "platform", "env", "setup", "teardown", "factory"],
   "platforms": ["vercel", "cloudflare", "none"],
   "retireReasons": {
     "refusals": [
@@ -698,7 +772,8 @@ passphrase read from the terminal: an agent that hides its variables still canno
 ```
 
 `contractVersion` changes only for breaking changes to commands, flags, JSON output, or exit codes.
-Check `commands` for the capabilities you need, `platforms` for the app platforms `provision env`
+Check `commands` for the capabilities you need, `repoConfig` for the `package.json` `provision`
+keys this version reads, `platforms` for the app platforms `provision env`
 detects (older versions lack the field and only know Vercel apps), and `retireReasons` for the
 `reason` codes of a failed `provision retire --json` (see [`provision retire`](#provision-retire)).
 
@@ -725,6 +800,8 @@ detects (older versions lack the field and only know Vercel apps), and `retireRe
 | `….vercel/project.json is not git-ignored`                          | add `.vercel` to the app's `.gitignore`, then rerun                                                         |
 | `retire`: `checkout path is not canonical`                          | pass the printed canonical path (`realpath <path>`), without a trailing slash                               |
 | `retire`: `refusing the primary checkout`                           | only linked worktrees are retired; clean up a primary checkout by hand                                      |
+| `warning: development values from op://… not pulled`                | a human runs `provision config dev-token set`; `provision config dev-token status` shows the auth in use    |
+| `provision.env (op://…) is for apps not deployed on Vercel`         | remove `provision.env`, or declare `"platform": "cloudflare"` for an app not on Vercel                      |
 | exit 4 `approval_required` in your own terminal                     | the shell inherited an agent's variables (for example started from an agent session); open a fresh terminal |
 
 ## Development

@@ -22,3 +22,6 @@ for (const variable of [
 }
 
 if (detectAgent() !== undefined) throw new Error('test setup left an agent variable set')
+
+// A real 1Password token or account in the developer's shell must never reach a test.
+for (const variable of ['OP_SERVICE_ACCOUNT_TOKEN', 'OP_ACCOUNT']) delete process.env[variable]

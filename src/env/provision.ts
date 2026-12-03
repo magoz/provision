@@ -20,6 +20,7 @@ import {
   resolveAppDirectory,
   resolveCheckout
 } from './paths.ts'
+import { pullDevValues } from './dev-values.ts'
 import { describePlatform, detectPlatform, mixedEvidenceNotice } from './platform.ts'
 import {
   ensureNoLocalResetConsent,
@@ -291,6 +292,14 @@ export const provisionEnvironment = (options: EnvOptions) =>
 
     if (Option.isSome(notice)) yield* Console.error(`provision env: notice: ${notice.value}`)
 
+    // Vercel apps get their development values from Vercel; two sources for one file would
+    // overwrite each other on every run.
+    if (config.devValues !== undefined && detection.platform === 'vercel') {
+      return yield* fail(
+        `package.json provision.env (${config.devValues.reference}) is for apps not deployed on Vercel; this is a Vercel app (${detection.evidence}), whose development values come from Vercel. Remove provision.env, or declare "platform": "cloudflare" if it is not deployed on Vercel`
+      )
+    }
+
     // Preflight for callers about to create a worktree: validate or reuse a local link only.
     if (options.checkVercelLink) {
       if (detection.platform === 'cloudflare') {
@@ -324,6 +333,8 @@ export const provisionEnvironment = (options: EnvOptions) =>
     // secrets at deploy/dev time and its repository's setup owns local databases.
     const skipVercel = options.skipVercel || !vercel
     const database = options.database && vercel
+    // Install-only runs (`--skip-vercel`) pull no environment from anywhere.
+    const devValues = options.skipVercel ? undefined : config.devValues
 
     if (detection.platform === 'cloudflare' && options.database) {
       yield* Console.log(
@@ -488,6 +499,11 @@ export const provisionEnvironment = (options: EnvOptions) =>
         yield* ensureSecretPath(repo, testRelative)
       }
 
+      if (devValues !== undefined) {
+        yield* ensureProvisionPaths(directory, ['.env.local'])
+        yield* ensureSecretPath(repo, localRelative)
+      }
+
       const localBefore = yield* readPrivately(localEnvFile).pipe(io('cannot read .env.local'))
       const testBefore = yield* readPrivately(testEnvFile).pipe(io('cannot read .env.test'))
       const localExists = localBefore !== undefined
@@ -598,18 +614,36 @@ export const provisionEnvironment = (options: EnvOptions) =>
       }
     })
 
-    // Setup runs after provisioning, still under the checkout lock, so `provision retire` cannot
-    // sweep the checkout while setup creates resources (which would then leak). It never rolls
-    // back provisioned env or databases: they are valid, and setup commands are idempotent, so a
-    // re-run resumes. It follows the requested run, so a full run of a checkout that is not a
-    // Vercel app still sets it up. Setup commands must not run `provision env` or `retire` on
-    // their own checkout: the lock refuses them.
+    // Development values from 1Password, then setup, run after provisioning and still under the
+    // checkout lock, so `provision retire` cannot sweep the checkout while setup creates resources
+    // (which would then leak). Neither rolls back provisioned env or databases: they are valid,
+    // and both are idempotent, so a re-run resumes. Setup follows the requested run, so a full run
+    // of a checkout that is not a Vercel app still sets it up, and sees the pulled values. Setup
+    // commands must not run `provision env` or `retire` on their own checkout: the lock refuses
+    // them.
     const runsSetup = !options.skipSetup && (!options.skipVercel || options.database)
+    let devValuesSummary = 'skipped'
+
+    const afterwards = <A>(result: A) =>
+      Effect.gen(function* () {
+        if (devValues !== undefined) {
+          devValuesSummary = yield* pullDevValues({
+            reference: devValues,
+            envFile: localEnvFile,
+            envConflict: options.envConflict,
+            nonInteractive: options.nonInteractive
+          })
+        }
+
+        if (runsSetup) yield* runSetup(repo, config.setup)
+
+        return result
+      })
 
     const { pulled, installed } = yield* withProvisionLifecycleUsing(
       acquireLock,
       operation,
-      result => (runsSetup ? runSetup(repo, config.setup) : Effect.void).pipe(Effect.as(result)),
+      afterwards,
       rollback,
       lock => fs.remove(lock, { recursive: true }).pipe(io(`cannot release provision lock ${lock}`))
     )
@@ -640,6 +674,7 @@ export const provisionEnvironment = (options: EnvOptions) =>
         `  install:    ${installed ? 'complete' : options.skipInstall ? 'skipped' : 'skipped (no lockfile)'}`,
         `  vercel env: ${vercelEnv}`,
         `  databases:  ${databases}`,
+        ...(config.devValues === undefined ? [] : [`  dev values: ${devValuesSummary}`]),
         `  setup:      ${runsSetup ? `${config.setup.length} command(s)` : 'skipped'}`
       ].join('\n')
     )

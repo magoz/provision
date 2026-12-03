@@ -29,6 +29,7 @@
     "smoke": "rm -rf .smoke && mkdir .smoke && npm pack --silent --pack-destination .smoke && npm install --silent --no-audit --no-fund --prefix .smoke ./.smoke/magoz-provision-*.tgz && .smoke/node_modules/.bin/provision --version"
   },
   "dependencies": {
+    "@1password/sdk": "0.6.0",
     "@effect/platform-node": "4.0.3",
     "@effect/platform-node-shared": "4.0.3",
     "effect": "4.0.3"

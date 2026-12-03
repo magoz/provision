@@ -13,16 +13,18 @@ description: Use the provision CLI to make a checkout or worktree runnable (depe
 - `provision factory`: create a project's provider resources and write scoped keys to Vercel.
 
 Run `provision <mode> --help` for every flag. The repository's root `package.json` `provision` key
-configures it (`appDir`, `platform`, `setup`, `teardown`, `factory.steps`).
+configures it (`appDir`, `platform`, `env`, `setup`, `teardown`, `factory.steps`).
 
 ## What you may run, and what only the human may run
 
-| Command                                                           | Who                              |
-| ----------------------------------------------------------------- | -------------------------------- |
-| `provision env …`, `provision retire …`, `provision db …`         | you                              |
-| `provision contract`                                              | you                              |
-| `provision config list`, `provision config op-token status`       | you                              |
-| `provision factory …`, `provision config add/verify/op-token set` | **the human, in their terminal** |
+| Command                                                               | Who                              |
+| --------------------------------------------------------------------- | -------------------------------- |
+| `provision env …`, `provision retire …`, `provision db …`             | you                              |
+| `provision contract`                                                  | you                              |
+| `provision config list`, `provision config op-token status`           | you                              |
+| `provision config dev-token status`                                   | you                              |
+| `provision factory …`, `provision config add/verify/op-token set`     | **the human, in their terminal** |
+| `provision config dev-token set`, `provision config dev-token remove` | **the human, in their terminal** |
 
 Commands that read a factory's 1Password item need the operator's **provision passphrase**, typed
 on the terminal. That passphrase is the human's approval for using admin keys.
@@ -62,10 +64,17 @@ env files keep whatever database Vercel provides; prefer `--database` for anythi
   `wrangler.toml`/`.json`/`.jsonc`); `package.json` `provision.platform` overrides both. A
   `notice:` naming both means the app is mid-migration: ask the human which platform it deploys
   to before suggesting `"platform"`.
-- **Cloudflare app**: dependencies and `provision.setup` only. No Vercel link or pull, no env
-  files, no Neon leases: `--database` is ignored (informational line, exit 0) because deployed
-  secrets come from the deploy tooling and `provision.setup` creates the local databases. Don't
-  run `vercel env` commands for it.
+- **Cloudflare app**: dependencies, development values (`provision.env`, below), and
+  `provision.setup`. No Vercel link or pull, no Neon leases: `--database` is ignored
+  (informational line, exit 0) because deployed secrets come from the deploy tooling and
+  `provision.setup` creates the local databases. Don't run `vercel env` commands for it.
+- **Development values** (`package.json` `"provision": { "env": "op://dev/<item>" }`, not for
+  Vercel apps): every text or concealed field of that 1Password item whose title is a variable
+  name is written into `.env.local` before setup; other keys and comments in the file stay.
+  `warning: development values … not pulled` means no 1Password credentials (or 1Password could
+  not be read): setup still ran with the repository's fallbacks. Tell the human to run
+  `provision config dev-token set` in their terminal; you may run
+  `provision config dev-token status`. Never ask for, handle, or set the token yourself.
 - **Not a Vercel or Cloudflare app** (warning): env files and databases are skipped; the install
   (when there is a lockfile) and `provision.setup` still run. Expected for libraries and tools;
   for a Vercel app, link it (below) or declare `provision.appDir`.
@@ -107,7 +116,12 @@ it, since labelled containers may remain.
 
 ## Add or change an environment variable
 
-Vercel is the source of truth. `provision env` rewrites `.env.local` and `.env.test` from Vercel on
+For an app with `provision.env` (not on Vercel), the 1Password item is the source of truth: the
+human adds or changes the field (title = variable name, concealed for secrets) in the `dev` vault,
+then you rerun `provision env --repo <checkout> --skip-install --skip-setup`. Keys the repository
+writes into `.env.local` itself are left alone.
+
+For a Vercel app, Vercel is the source of truth. `provision env` rewrites `.env.local` and `.env.test` from Vercel on
 every run, so a value added only to a local file is lost. Add it to the Vercel project, then pull:
 
 ```bash

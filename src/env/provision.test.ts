@@ -9,7 +9,10 @@ import type { HttpClient } from 'effect/http'
 import { readLease } from '../db/lease.ts'
 import type { DbEnvironment } from '../db/environment.ts'
 import { retireCommand } from '../retire/commands.ts'
+import { DevTokenLocation } from '../shared/dev-token.ts'
+import type { OnePasswordItems } from '../shared/onepassword-items.ts'
 import { captureOutput, type CapturedOutput } from '../testing/console.ts'
+import { fakeOnePassword, type FakeItem } from '../testing/fake-onepassword.ts'
 import { fakeNeon, type FakeNeonOptions } from '../testing/fake-neon.ts'
 import {
   scriptedProcessLayer,
@@ -76,6 +79,8 @@ interface Fixture {
   readonly lockfile?: boolean
   /** Extra committed files, relative to the checkout root. */
   readonly files?: Readonly<Record<string, string>>
+  /** The `provision.env` item (default: one with no fields). */
+  readonly onePassword?: FakeItem
   /** Answers each setup command (default: success). */
   readonly onSetup?: (
     context: SetupContext,
@@ -149,12 +154,20 @@ const fixture = (options: Fixture = {}) =>
       return vercelScript(invocation)
     }
 
+    const onePassword = fakeOnePassword(options.onePassword)
+
     const layer: Layer.Layer<
-      Layer.Success<ReturnType<typeof scriptedProcessLayer>> | DbEnvironment | HttpClient.HttpClient
+      | Layer.Success<ReturnType<typeof scriptedProcessLayer>>
+      | DbEnvironment
+      | HttpClient.HttpClient
+      | DevTokenLocation
+      | OnePasswordItems
     > = Layer.mergeAll(
       scriptedProcessLayer(script, invocations),
       dbEnvironmentLayer({ configHome, stateHome }),
-      neon.layer
+      neon.layer,
+      onePassword.layer,
+      Layer.succeed(DevTokenLocation, { directory: join(configHome, 'provision') })
     )
 
     const run = (...args: ReadonlyArray<string>) =>
@@ -165,7 +178,7 @@ const fixture = (options: Fixture = {}) =>
 
     const lease = (slot: string) => readLease(worktree, slot).pipe(Effect.provide(layer))
 
-    return { primary, worktree, invocations, neon, run, read, lease }
+    return { primary, worktree, invocations, neon, onePassword, run, read, lease }
   })
 
 const setupCommands = (invocations: ReadonlyArray<Invocation>) =>
@@ -175,6 +188,7 @@ const setupCommands = (invocations: ReadonlyArray<Invocation>) =>
 
 afterEach(() => {
   process.exitCode = undefined
+  delete process.env['OP_SERVICE_ACCOUNT_TOKEN']
 })
 
 describe('provision env', () => {
@@ -610,6 +624,248 @@ describe('provision env', () => {
       expect(process.exitCode).toBeUndefined()
     })
   )
+
+  describe('provision.env (development values from 1Password)', () => {
+    const devToken = `ops_${'t'.repeat(40)}`
+    const secret = 'dev-secret-value-9f8e7d'
+
+    /** A Cloudflare app (not ignored: only .env.local) whose item holds development values. */
+    const cloudflareWithEnv = (extra: Partial<Fixture> = {}) =>
+      fixture({
+        packageJson: {
+          provision: { env: 'op://dev/acme-app', setup: ['pnpm env:local'] }
+        },
+        files: { 'alchemy.run.ts': '' },
+        linkPrimary: false,
+        gitignore: 'node_modules\n.env.local\n',
+        onePassword: {
+          notes: 'how to rotate these',
+          fields: [
+            { title: 'RESEND_API_KEY', value: secret },
+            { title: 'PUBLIC_URL', kind: 'text', value: 'https://dev.example.test' },
+            { title: 'GREETING', kind: 'text', value: 'hello world' },
+            { title: 'not a variable', value: 'x' },
+            { title: 'EMPTY_ONE', value: '' },
+            { title: 'otp', kind: 'other', value: '123456' }
+          ]
+        },
+        ...extra
+      })
+
+    const existing = [
+      '# per-checkout values written by the repository',
+      'DEV_DB_PORT=25939',
+      'BETTER_AUTH_SECRET=generated-locally',
+      '',
+      'PUBLIC_URL=https://old.example.test',
+      ''
+    ].join('\n')
+
+    it.live('merges the item into .env.local before setup, keeping every other line', () =>
+      Effect.gen(function* () {
+        process.env['OP_SERVICE_ACCOUNT_TOKEN'] = devToken
+        const seenBySetup: Array<string | undefined> = []
+
+        const env = yield* cloudflareWithEnv({
+          onSetup: context =>
+            Effect.promise(() =>
+              readFile(join(context.worktree, '.env.local'), 'utf8').then(content => {
+                seenBySetup.push(content)
+
+                return undefined
+              })
+            )
+        })
+        yield* Effect.promise(() => writeFile(join(env.worktree, '.env.local'), existing))
+
+        const output = yield* captureOutput(env.run('--repo', env.worktree, '--non-interactive'))
+
+        expect(process.exitCode).toBeUndefined()
+        const expected = [
+          '# per-checkout values written by the repository',
+          'DEV_DB_PORT=25939',
+          'BETTER_AUTH_SECRET=generated-locally',
+          '',
+          'PUBLIC_URL=https://dev.example.test',
+          `RESEND_API_KEY=${secret}`,
+          "GREETING='hello world'",
+          ''
+        ].join('\n')
+        expect(yield* env.read('.env.local')).toBe(expected)
+        expect(seenBySetup).toEqual([expected])
+        expect(env.onePassword.reads).toEqual([{ reference: 'op://dev/acme-app', auth: 'token' }])
+
+        const mode = yield* Effect.promise(() => stat(join(env.worktree, '.env.local')))
+        expect(mode.mode & 0o777).toBe(0o600)
+
+        const printed = [...output.stdout, ...output.stderr].join('\n')
+        expect(printed).not.toContain(secret)
+        expect(printed).not.toContain(devToken)
+        expect(printed).not.toContain('dev.example.test')
+        expect(output.stdout).toContain(
+          'provision env: added from op://dev/acme-app: RESEND_API_KEY, GREETING'
+        )
+        expect(output.stdout).toContain('provision env: updated from op://dev/acme-app: PUBLIC_URL')
+        expect(output.stdout).toContainEqual(
+          expect.stringContaining('dev values: op://dev/acme-app (2 added, 1 updated)')
+        )
+        expect(output.stderr).toEqual([
+          'provision env: notice: op://dev/acme-app: ignored the notes (not a field)',
+          'provision env: notice: op://dev/acme-app: ignored "not a variable" (not a variable name)',
+          'provision env: notice: op://dev/acme-app: ignored "EMPTY_ONE" (empty)',
+          'provision env: notice: op://dev/acme-app: ignored "otp" (not a text or concealed field)'
+        ])
+
+        // A rerun changes nothing.
+        const rerun = yield* captureOutput(env.run('--repo', env.worktree, '--non-interactive'))
+        expect(yield* env.read('.env.local')).toBe(expected)
+        expect(rerun.stdout).toContainEqual(
+          expect.stringContaining('dev values: op://dev/acme-app (3 unchanged)')
+        )
+      })
+    )
+
+    it.live('creates .env.local when the checkout has none', () =>
+      Effect.gen(function* () {
+        process.env['OP_SERVICE_ACCOUNT_TOKEN'] = devToken
+        const env = yield* cloudflareWithEnv()
+
+        yield* captureOutput(env.run('--repo', env.worktree, '--non-interactive'))
+
+        expect(process.exitCode).toBeUndefined()
+        expect(yield* env.read('.env.local')).toBe(
+          `RESEND_API_KEY=${secret}\nPUBLIC_URL=https://dev.example.test\nGREETING='hello world'\n`
+        )
+      })
+    )
+
+    it.live('keeps existing values with --env-conflict=preserve, adding only missing keys', () =>
+      Effect.gen(function* () {
+        process.env['OP_SERVICE_ACCOUNT_TOKEN'] = devToken
+        const env = yield* cloudflareWithEnv()
+        yield* Effect.promise(() => writeFile(join(env.worktree, '.env.local'), existing))
+
+        yield* captureOutput(
+          env.run('--repo', env.worktree, '--non-interactive', '--env-conflict', 'preserve')
+        )
+
+        expect(process.exitCode).toBeUndefined()
+        const local = yield* env.read('.env.local')
+        expect(local).toContain('PUBLIC_URL=https://old.example.test')
+        expect(local).toContain(`RESEND_API_KEY=${secret}`)
+      })
+    )
+
+    it.live('stops before setup with --env-conflict=error when a value differs', () =>
+      Effect.gen(function* () {
+        process.env['OP_SERVICE_ACCOUNT_TOKEN'] = devToken
+        const env = yield* cloudflareWithEnv()
+        yield* Effect.promise(() => writeFile(join(env.worktree, '.env.local'), existing))
+
+        yield* captureOutput(
+          env.run('--repo', env.worktree, '--non-interactive', '--env-conflict', 'error')
+        )
+
+        expect(process.exitCode).toBe(2)
+        expect(yield* env.read('.env.local')).toBe(existing)
+        expect(setupCommands(env.invocations)).toEqual([])
+      })
+    )
+
+    it.live('warns, skips the pull, and still runs setup without a token', () =>
+      Effect.gen(function* () {
+        const env = yield* cloudflareWithEnv()
+
+        const output = yield* captureOutput(env.run('--repo', env.worktree, '--non-interactive'))
+
+        expect(process.exitCode).toBeUndefined()
+        expect(env.onePassword.reads).toEqual([])
+        expect(yield* env.read('.env.local')).toBeUndefined()
+        expect(setupCommands(env.invocations)).toEqual(['pnpm env:local'])
+        expect(output.stderr).toEqual([
+          expect.stringMatching(
+            /^provision env: warning: development values from op:\/\/dev\/acme-app not pulled \(.*\); a human can run: provision config dev-token set$/
+          )
+        ])
+        expect(output.stdout).toContainEqual(
+          expect.stringContaining('dev values: skipped (no 1Password credentials)')
+        )
+      })
+    )
+
+    it.live('warns and still runs setup when 1Password cannot be read', () =>
+      Effect.gen(function* () {
+        process.env['OP_SERVICE_ACCOUNT_TOKEN'] = devToken
+        const env = yield* cloudflareWithEnv({ onePassword: 'unreachable' })
+
+        const output = yield* captureOutput(env.run('--repo', env.worktree, '--non-interactive'))
+
+        expect(process.exitCode).toBeUndefined()
+        expect(setupCommands(env.invocations)).toEqual(['pnpm env:local'])
+        expect(output.stderr.join('\n')).toContain('network unreachable')
+        expect(output.stderr.join('\n')).not.toContain(devToken)
+      })
+    )
+
+    it.live('fails on two fields with the same name', () =>
+      Effect.gen(function* () {
+        process.env['OP_SERVICE_ACCOUNT_TOKEN'] = devToken
+        const env = yield* cloudflareWithEnv({
+          onePassword: {
+            fields: [
+              { title: 'API_KEY', value: 'a' },
+              { title: 'API_KEY', value: 'b' }
+            ]
+          }
+        })
+
+        yield* captureOutput(env.run('--repo', env.worktree, '--non-interactive'))
+
+        expect(process.exitCode).toBe(2)
+        expect(yield* env.read('.env.local')).toBeUndefined()
+        expect(setupCommands(env.invocations)).toEqual([])
+      })
+    )
+
+    it.live('refuses to write values into an .env.local Git would track', () =>
+      Effect.gen(function* () {
+        process.env['OP_SERVICE_ACCOUNT_TOKEN'] = devToken
+        const env = yield* cloudflareWithEnv({ gitignore: 'node_modules\n' })
+
+        yield* captureOutput(env.run('--repo', env.worktree, '--non-interactive'))
+
+        expect(process.exitCode).toBe(2)
+        expect(env.onePassword.reads).toEqual([])
+        expect(env.invocations).toEqual([])
+      })
+    )
+
+    it.live('pulls nothing in install-only runs', () =>
+      Effect.gen(function* () {
+        process.env['OP_SERVICE_ACCOUNT_TOKEN'] = devToken
+        const env = yield* cloudflareWithEnv()
+
+        yield* captureOutput(env.run('--repo', env.worktree, '--skip-vercel', '--non-interactive'))
+
+        expect(process.exitCode).toBeUndefined()
+        expect(env.onePassword.reads).toEqual([])
+      })
+    )
+
+    it.live('refuses provision.env for a Vercel app before any change', () =>
+      Effect.gen(function* () {
+        process.env['OP_SERVICE_ACCOUNT_TOKEN'] = devToken
+        const env = yield* fixture({ packageJson: { provision: { env: 'op://dev/acme-app' } } })
+
+        const output = yield* captureOutput(env.run('--repo', env.worktree, '--non-interactive'))
+
+        expect(process.exitCode).toBe(2)
+        expect(output.stderr.at(-1)).toContain('whose development values come from Vercel')
+        expect(env.invocations).toEqual([])
+        expect(env.onePassword.reads).toEqual([])
+      })
+    )
+  })
 
   it.live('skips env, databases, and setup for install-only runs', () =>
     Effect.gen(function* () {

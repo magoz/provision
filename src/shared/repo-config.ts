@@ -37,6 +37,41 @@ export const appPlatforms = ['vercel', 'cloudflare'] as const
 
 export type AppPlatform = (typeof appPlatforms)[number]
 
+/** A 1Password item, `op://<vault>/<item>`; vault and item are names or IDs. */
+export interface ItemReference {
+  readonly reference: string
+  readonly vault: string
+  readonly item: string
+}
+
+const referencePattern = /^op:\/\/([^/]+)\/([^/]+)$/
+
+const isControl = (character: string) => {
+  const code = character.codePointAt(0) ?? 0
+
+  return code < 0x20 || code === 0x7f
+}
+
+const validReferencePart = (part: string) =>
+  part === part.trim() && part !== '.' && part !== '..' && ![...part].some(isControl)
+
+/**
+ * Parses an item reference. Each part is one path segment without surrounding whitespace or
+ * control characters; field references (`op://vault/item/field`) are refused: every field of the
+ * item is used.
+ */
+export const parseItemReference = (reference: string): ItemReference | undefined => {
+  const match = referencePattern.exec(reference)
+  const vault = match?.[1]
+  const item = match?.[2]
+
+  if (vault === undefined || item === undefined) return undefined
+
+  return validReferencePart(vault) && validReferencePart(item)
+    ? { reference, vault, item }
+    : undefined
+}
+
 /** Repository-declared provisioning settings, from the root `package.json` `provision` key. */
 export interface RepoConfig {
   /** Checkout-relative application directory (POSIX, normalized); `.` for single-app repos. */
@@ -46,6 +81,11 @@ export interface RepoConfig {
    * deployed on Vercel (the factory creates its Vercel project; `appDir` is its Root Directory).
    */
   readonly declaresVercelApp: boolean
+  /**
+   * `provision.env`: the 1Password item whose fields `provision env` writes into `.env.local` (not
+   * for Vercel apps, which get their development values from Vercel).
+   */
+  readonly devValues: ItemReference | undefined
   /** Explicit platform override (`provision.platform`); `undefined` means detect it. */
   readonly platform: AppPlatform | undefined
   /** Commands run by `provision env` after env files and databases are ready. */
@@ -67,6 +107,7 @@ const ShellCommand = Schema.Trimmed.check(Schema.isNonEmpty())
 const ProvisionInput = Schema.Struct({
   appDir: Schema.optionalKey(Schema.NonEmptyString),
   platform: Schema.optionalKey(Schema.Literals(appPlatforms)),
+  env: Schema.optionalKey(Schema.String),
   setup: Schema.optionalKey(Schema.Array(ShellCommand)),
   teardown: Schema.optionalKey(Schema.Array(ShellCommand)),
   factory: Schema.optionalKey(
@@ -82,6 +123,9 @@ const ProvisionInput = Schema.Struct({
     })
   )
 })
+
+/** The `provision` keys this version reads, in declaration order (part of the contract). */
+export const provisionKeys: ReadonlyArray<string> = Object.keys(ProvisionInput.fields)
 
 const PackageJson = Schema.Struct({
   provision: Schema.optionalKey(Schema.Unknown),
@@ -108,6 +152,7 @@ export const normalizeAppDir = (appDir: string): string | undefined => {
 export const defaultRepoConfig: RepoConfig = {
   appDir: '.',
   declaresVercelApp: false,
+  devValues: undefined,
   platform: undefined,
   setup: [],
   teardown: [],
@@ -145,11 +190,20 @@ export const parseRepoConfig = (packageJsonText: string) =>
       )
     }
 
+    const devValues = input.env === undefined ? undefined : parseItemReference(input.env)
+
+    if (input.env !== undefined && devValues === undefined) {
+      return yield* configError(
+        'package.json "provision.env" must be a 1Password item reference: op://<vault>/<item>'
+      )
+    }
+
     const selected = input.factory?.steps
 
     return {
       appDir,
       declaresVercelApp: input.appDir !== undefined || input.factory !== undefined,
+      devValues,
       platform: input.platform,
       setup: input.setup ?? [],
       teardown: input.teardown ?? [],
