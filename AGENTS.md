@@ -46,8 +46,8 @@ skills/provision/   agent skill shipped with the package (`npx skills add magoz/
   for setup and teardown, TTY detection, coding-agent detection, and the config home
   (`src/testing/setup.ts` clears agent variables; scripted processes ignore the shell). New
   host-dependent behavior goes through a service.
-- Every mutation of a checkout (`env`, `retire`, standalone `db create`, a link reuse) holds the
-  checkout lock (`src/shared/checkout-lock.ts`), whose `owner.json` records the holder (pid with
+- Every mutation of a checkout (`env`, `retire`, standalone `db create`, a link reuse, a `factory`
+  run that is not a dry run) holds the checkout lock (`src/shared/checkout-lock.ts`), whose `owner.json` records the holder (pid with
   process start time, and a token naming the acquisition; a release removes only its own lock and
   renames `owner.json` to `releasing.json` first); `env`'s internal lease creation does not
   re-take it, and a `db create` run by `env`'s setup joins it (a `nested.*` marker `env` waits for,

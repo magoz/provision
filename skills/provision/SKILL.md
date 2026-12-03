@@ -320,8 +320,16 @@ secrets, QStash, reports) and `<prod_vault>/<repo>-prod` (what Alchemy deploys w
 - `provision.factory.github.requiredChecks`: the CI job names `main` must pass (read the workflow
   files: the jobs branch protection should wait for). Without it the ruleset requires pull
   requests only and the run prints a `manual:` line.
-- The `github` step needs the human's `gh` logged in with admin access. A `manual:` line about
+- The `github` step needs the human's `gh` logged in with admin access. It delivers the deploy
+  secrets only to a `production` environment verified deployable from `main` only; `manual: …
+  deploy secrets are withheld` names what to change (by hand, or `--on-existing overwrite`, which
+  keeps reviewers and wait timers but never removes other branch policies). A `manual:` line about
   rulesets (HTTP 403) means the plan lacks them: relay what to set by hand.
+- `two producers would write the same variable` (for example `--secret RESEND_API_KEY` with the
+  `resend` step): drop the `--secret`. `resend.sending_domain must be a bare domain`: the human
+  fixes the factory item field (`mail.acme.com`, not an address).
+- A non-dry run holds the checkout lock like `provision env`: don't run `env` on that checkout
+  while a factory run is going.
 - **Moving a live app from Vercel**: add `--import-from vercel` (with the same `--secret` flags).
   It copies the Vercel project's Production and Development variables into the items first, and
   the steps keep them (never regenerating an imported secret). Vercel cannot return Sensitive
