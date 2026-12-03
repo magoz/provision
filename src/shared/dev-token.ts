@@ -1,11 +1,14 @@
-import { join } from 'node:path'
+import { randomBytes } from 'node:crypto'
+import { isAbsolute, join } from 'node:path'
 import { Context, Data, Effect, FileSystem, Layer, Option, Redacted, Result } from 'effect'
+import { configHome, noConfigHome } from './config-home.ts'
 import { readPrivately, writePrivately } from './private-file.ts'
 import {
   decryptCredential,
   encryptCredential,
   environmentToken,
-  readServiceAccountToken
+  readServiceAccountToken,
+  userCredentialsSupport
 } from './service-account.ts'
 
 /**
@@ -23,12 +26,12 @@ export class DevTokenLocation extends Context.Service<
   { readonly directory: string }
 >()('provision/DevTokenLocation') {}
 
-export const DevTokenLocationLive = Layer.sync(DevTokenLocation, () => ({
-  directory: join(
-    process.env.XDG_CONFIG_HOME ?? join(process.env.HOME ?? '', '.config'),
-    'provision'
-  )
-}))
+/** `directory` is empty when no configuration directory can be located (see `configHome`). */
+export const DevTokenLocationLive = Layer.sync(DevTokenLocation, () => {
+  const home = configHome()
+
+  return { directory: home === undefined ? '' : join(home, 'provision') }
+})
 
 export class DevTokenError extends Data.TaggedError('DevTokenError')<{
   readonly message: string
@@ -36,11 +39,15 @@ export class DevTokenError extends Data.TaggedError('DevTokenError')<{
 
 const credentialName = 'provision-dev-token'
 
-const files = Effect.map(DevTokenLocation, ({ directory }) => ({
-  directory,
-  encrypted: join(directory, 'dev-service-account.cred'),
-  plain: join(directory, 'dev-service-account.token')
-}))
+const files = Effect.flatMap(DevTokenLocation, ({ directory }) =>
+  isAbsolute(directory)
+    ? Effect.succeed({
+        directory,
+        encrypted: join(directory, 'dev-service-account.cred'),
+        plain: join(directory, 'dev-service-account.token')
+      })
+    : Effect.fail(new DevTokenError({ message: noConfigHome }))
+)
 
 export type StoredDevToken =
   | { readonly kind: 'encrypted'; readonly file: string }
@@ -76,9 +83,11 @@ const removeIfPresent = (file: string) =>
   })
 
 /**
- * Stores the token (it reaches `systemd-creds` through stdin, never argv). When `systemd-creds`
- * is installed but fails, nothing is stored: a plain file is only the fallback for hosts without
- * it.
+ * Stores the token (it reaches `systemd-creds` through stdin, never argv). It is encrypted with
+ * `systemd-creds --user` when that is supported; a plain `0600` file is only the fallback when
+ * `systemd-creds` is not installed or does not support `--user` (systemd before 256). Any other
+ * failure stores nothing and leaves both stored forms as they were: the encryption goes to a
+ * temporary file renamed over the old one only on success.
  */
 export const storeDevToken = (token: Redacted.Redacted<string>) =>
   Effect.gen(function* () {
@@ -89,18 +98,38 @@ export const storeDevToken = (token: Redacted.Redacted<string>) =>
       .makeDirectory(directory, { recursive: true, mode: 0o700 })
       .pipe(Effect.mapError(() => new DevTokenError({ message: `cannot create ${directory}` })))
 
-    const result = yield* encryptCredential(credentialName, encrypted, Redacted.value(token))
+    const support = yield* userCredentialsSupport
 
-    if (result.kind === 'failed') {
+    if (support === 'broken') {
       return yield* new DevTokenError({
-        message: `systemd-creds could not encrypt the token (exit ${result.exitCode}); nothing stored`
+        message: 'systemd-creds could not be run; nothing stored'
       })
     }
 
-    if (result.kind === 'ok') {
-      yield* fs
-        .chmod(encrypted, 0o600)
-        .pipe(Effect.mapError(() => new DevTokenError({ message: `cannot protect ${encrypted}` })))
+    if (support === 'supported') {
+      const temporary = `${encrypted}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`
+      const result = yield* encryptCredential(credentialName, temporary, Redacted.value(token))
+
+      const published =
+        result.kind === 'ok'
+          ? yield* fs.chmod(temporary, 0o600).pipe(
+              Effect.andThen(fs.rename(temporary, encrypted)),
+              Effect.as(true),
+              Effect.orElseSucceed(() => false)
+            )
+          : false
+
+      if (!published) {
+        yield* fs.remove(temporary, { force: true }).pipe(Effect.ignore)
+
+        return yield* new DevTokenError({
+          message:
+            result.kind === 'exit'
+              ? `systemd-creds could not encrypt the token (exit ${result.exitCode}); nothing stored`
+              : 'systemd-creds could not encrypt the token; nothing stored'
+        })
+      }
+
       yield* removeIfPresent(plain)
 
       return { kind: 'encrypted', file: encrypted } satisfies StoredDevToken
@@ -151,9 +180,9 @@ export const readStoredDevToken = Effect.gen(function* () {
               : Effect.fail(
                   new DevTokenError({
                     message:
-                      result.kind === 'unavailable'
-                        ? `systemd-creds is unavailable to decrypt ${file}`
-                        : `cannot decrypt ${file} (exit ${result.exitCode}); run provision config dev-token set`
+                      result.kind === 'exit'
+                        ? `cannot decrypt ${file} (exit ${result.exitCode}); run provision config dev-token set`
+                        : `systemd-creds is unavailable to decrypt ${file}`
                   })
                 )
           )
@@ -179,12 +208,21 @@ export type DevAuth =
   | { readonly kind: 'desktop'; readonly account: string }
   | { readonly kind: 'none'; readonly reason: string }
 
+/**
+ * What the development-values auth depends on outside provision: the environment and the
+ * operating system. A service, so tests run the same on every host and shell.
+ */
 export interface DevAuthHost {
   readonly env: Readonly<Record<string, string | undefined>>
   readonly platform: string
 }
 
-const currentHost: DevAuthHost = { env: process.env, platform: process.platform }
+export class DevHost extends Context.Service<DevHost, DevAuthHost>()('provision/DevHost') {}
+
+export const DevHostLive = Layer.sync(DevHost, () => ({
+  env: process.env,
+  platform: process.platform
+}))
 
 const desktopAccount = (host: DevAuthHost) => {
   const account = (host.env['OP_ACCOUNT'] ?? '').trim()
@@ -197,37 +235,37 @@ const desktopAccount = (host: DevAuthHost) => {
  * (account `OP_ACCOUNT` or `my.1password.com`); otherwise none. A stored token that cannot be
  * read counts as none, with the reason.
  */
-export const resolveDevAuth = (host: DevAuthHost = currentHost) =>
-  Effect.gen(function* () {
-    const fromEnvironment = environmentToken(host.env)
+export const resolveDevAuth = Effect.gen(function* () {
+  const host = yield* DevHost
+  const fromEnvironment = environmentToken(host.env)
 
-    if (Option.isSome(fromEnvironment)) {
-      return {
-        kind: 'token',
-        source: 'environment',
-        token: fromEnvironment.value
-      } satisfies DevAuth
-    }
-
-    const stored = yield* Effect.result(readStoredDevToken)
-
-    if (Result.isFailure(stored)) {
-      return { kind: 'none', reason: stored.failure.message } satisfies DevAuth
-    }
-
-    if (Option.isSome(stored.success)) {
-      return { kind: 'token', source: 'stored', token: stored.success.value } satisfies DevAuth
-    }
-
-    if (host.platform === 'darwin') {
-      return { kind: 'desktop', account: desktopAccount(host) } satisfies DevAuth
-    }
-
+  if (Option.isSome(fromEnvironment)) {
     return {
-      kind: 'none',
-      reason: 'no OP_SERVICE_ACCOUNT_TOKEN and no stored development token'
+      kind: 'token',
+      source: 'environment',
+      token: fromEnvironment.value
     } satisfies DevAuth
-  })
+  }
+
+  const stored = yield* Effect.result(readStoredDevToken)
+
+  if (Result.isFailure(stored)) {
+    return { kind: 'none', reason: stored.failure.message } satisfies DevAuth
+  }
+
+  if (Option.isSome(stored.success)) {
+    return { kind: 'token', source: 'stored', token: stored.success.value } satisfies DevAuth
+  }
+
+  if (host.platform === 'darwin') {
+    return { kind: 'desktop', account: desktopAccount(host) } satisfies DevAuth
+  }
+
+  return {
+    kind: 'none',
+    reason: 'no OP_SERVICE_ACCOUNT_TOKEN and no stored development token'
+  } satisfies DevAuth
+})
 
 /** `provision config dev-token status`: where the token would come from, without reading it. */
 export type DevAuthStatus =
@@ -236,25 +274,25 @@ export type DevAuthStatus =
   | { readonly auth: 'desktop'; readonly account: string }
   | { readonly auth: 'none' }
 
-export const devAuthStatus = (host: DevAuthHost = currentHost) =>
-  Effect.gen(function* () {
-    if (Option.isSome(environmentToken(host.env))) {
-      return { auth: 'environment' } satisfies DevAuthStatus
-    }
+export const devAuthStatus = Effect.gen(function* () {
+  const host = yield* DevHost
+  if (Option.isSome(environmentToken(host.env))) {
+    return { auth: 'environment' } satisfies DevAuthStatus
+  }
 
-    const stored = yield* storedDevToken
+  const stored = yield* storedDevToken
 
-    if (Option.isSome(stored)) {
-      return {
-        auth: 'stored',
-        storage: stored.value.kind,
-        file: stored.value.file
-      } satisfies DevAuthStatus
-    }
+  if (Option.isSome(stored)) {
+    return {
+      auth: 'stored',
+      storage: stored.value.kind,
+      file: stored.value.file
+    } satisfies DevAuthStatus
+  }
 
-    if (host.platform === 'darwin') {
-      return { auth: 'desktop', account: desktopAccount(host) } satisfies DevAuthStatus
-    }
+  if (host.platform === 'darwin') {
+    return { auth: 'desktop', account: desktopAccount(host) } satisfies DevAuthStatus
+  }
 
-    return { auth: 'none' } satisfies DevAuthStatus
-  })
+  return { auth: 'none' } satisfies DevAuthStatus
+})

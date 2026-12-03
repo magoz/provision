@@ -27,21 +27,44 @@ export const environmentToken = (
   return value === '' ? Option.none<Redacted.Redacted<string>>() : Option.some(Redacted.make(value))
 }
 
-/** What `systemd-creds` did: `unavailable` when it cannot run at all (not installed). */
+/**
+ * What a `systemd-creds` call did: `ok`, `exit` (it ran and failed), `not-installed` (no
+ * executable), or `broken` (it could not be run, or its output could not be read).
+ */
 export type CredsOutcome =
   | { readonly kind: 'ok'; readonly stdout: string }
-  | { readonly kind: 'failed'; readonly exitCode: number }
-  | { readonly kind: 'unavailable' }
+  | { readonly kind: 'exit'; readonly exitCode: number }
+  | { readonly kind: 'not-installed' }
+  | { readonly kind: 'broken' }
 
 const run = (args: ReadonlyArray<string>, input?: string) =>
   capture('systemd-creds', args, input === undefined ? {} : { input }).pipe(
     Effect.map((result): CredsOutcome =>
       result.exitCode === 0
         ? { kind: 'ok', stdout: result.stdout }
-        : { kind: 'failed', exitCode: result.exitCode }
+        : { kind: 'exit', exitCode: result.exitCode }
     ),
-    Effect.orElseSucceed((): CredsOutcome => ({ kind: 'unavailable' }))
+    Effect.catchTag('ProcessError', error =>
+      Effect.succeed<CredsOutcome>(
+        error.failure.kind === 'not-found' ? { kind: 'not-installed' } : { kind: 'broken' }
+      )
+    )
   )
+
+/**
+ * Whether per-user credentials (`systemd-creds --user`, systemd 256 and later) can be used:
+ * `unavailable` when `systemd-creds` is not installed or rejects `--user` (older systemd), probed
+ * with a harmless `--user --help`; `broken` when it could not be run at all.
+ */
+export const userCredentialsSupport = run(['--user', '--help']).pipe(
+  Effect.map(outcome =>
+    outcome.kind === 'ok'
+      ? ('supported' as const)
+      : outcome.kind === 'broken'
+        ? ('broken' as const)
+        : ('unavailable' as const)
+  )
+)
 
 /** Encrypts `plaintext` (through stdin, never argv) into `file` under credential `name`. */
 export const encryptCredential = (name: string, file: string, plaintext: string) =>

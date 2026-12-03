@@ -1,31 +1,56 @@
 import { execFileSync } from 'node:child_process'
-import { readFile, stat, writeFile } from 'node:fs/promises'
+import { readdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { describe, expect, it } from '@effect/vitest'
 import { Effect, Layer, Option, Redacted } from 'effect'
 import { scriptedProcessLayer, type Invocation } from '../testing/scripted-process.ts'
 import { nodeTestLayer, temporaryDirectory } from '../testing/temporary.ts'
+import { configHome } from './config-home.ts'
 import {
+  DevHost,
   DevTokenLocation,
   devAuthStatus,
   readStoredDevToken,
   removeDevToken,
   resolveDevAuth,
-  storeDevToken
+  storeDevToken,
+  type DevAuthHost
 } from './dev-token.ts'
 
 const token = `ops_${'d'.repeat(40)}`
+const otherToken = `ops_${'o'.repeat(40)}`
 const environment = `ops_${'e'.repeat(40)}`
 
-const linux = { env: {}, platform: 'linux' }
+const linux: DevAuthHost = { env: {}, platform: 'linux' }
 
-/** A systemd-creds stand-in that stores its input as the "encrypted" file, or is not installed. */
-const fakeCreds = (invocations: Array<Invocation>, installed: boolean) =>
+/**
+ * A systemd-creds stand-in: `supported` stores its input as the "encrypted" file; `not-installed`
+ * has no executable; `no-user` is an older systemd rejecting `--user`; `broken` cannot be run;
+ * `encrypt-exits` / `encrypt-broken` fail only the encryption.
+ */
+type Creds =
+  | 'supported'
+  | 'not-installed'
+  | 'no-user'
+  | 'broken'
+  | 'encrypt-exits'
+  | 'encrypt-broken'
+
+const fakeCreds = (invocations: Array<Invocation>, creds: Creds) =>
   scriptedProcessLayer(invocation => {
     if (invocation.command !== 'systemd-creds') return { exitCode: 127 }
-    if (!installed) return { notStarted: true }
+    if (creds === 'not-installed') return { fails: 'not-found' }
+    if (creds === 'broken') return { fails: 'failed' }
 
-    if (invocation.args[1] === 'encrypt') {
+    const [, verb] = invocation.args
+
+    if (verb === '--help') return creds === 'no-user' ? { exitCode: 1 } : undefined
+    if (creds === 'no-user') return { exitCode: 1 }
+
+    if (verb === 'encrypt') {
+      if (creds === 'encrypt-exits') return { exitCode: 1 }
+      if (creds === 'encrypt-broken') return { fails: 'failed' }
+
       return Effect.promise(() => writeFile(invocation.args[4] ?? '', invocation.input ?? '')).pipe(
         Effect.as(undefined)
       )
@@ -36,13 +61,14 @@ const fakeCreds = (invocations: Array<Invocation>, installed: boolean) =>
     )
   }, invocations)
 
-const setup = (installed = true) =>
+const setup = (creds: Creds = 'supported', host: DevAuthHost = linux) =>
   Effect.gen(function* () {
     const directory = yield* temporaryDirectory('provision-dev-token')
     const invocations: Array<Invocation> = []
     const layer = Layer.mergeAll(
-      fakeCreds(invocations, installed),
-      Layer.succeed(DevTokenLocation, { directory })
+      fakeCreds(invocations, creds),
+      Layer.succeed(DevTokenLocation, { directory }),
+      Layer.succeed(DevHost, host)
     )
 
     return { directory, invocations, layer }
@@ -50,6 +76,8 @@ const setup = (installed = true) =>
 
 const mode = (file: string) =>
   Effect.promise(() => stat(file)).pipe(Effect.map(info => info.mode & 0o777))
+
+const read = (file: string) => Effect.promise(() => readFile(file, 'utf8'))
 
 describe('development token', () => {
   it.live('encrypts with systemd-creds through stdin, never argv, into a 0600 file', () =>
@@ -63,58 +91,76 @@ describe('development token', () => {
         file: join(directory, 'dev-service-account.cred')
       })
       expect(yield* mode(stored.file)).toBe(0o600)
-      expect(invocations.map(invocation => invocation.args)).toEqual([
-        ['--user', 'encrypt', '--name=provision-dev-token', '-', stored.file]
+      expect(invocations.map(invocation => invocation.args.slice(0, 4))).toEqual([
+        ['--user', '--help'],
+        ['--user', 'encrypt', '--name=provision-dev-token', '-']
       ])
+      // Encrypted next to the target, then renamed over it.
+      expect(invocations[1]?.args[4]).toMatch(/dev-service-account\.cred\.\d+\.[0-9a-f]+\.tmp$/)
       expect(
         invocations.every(invocation => !invocation.args.some(arg => arg.includes('ops_')))
       ).toBe(true)
-      expect(invocations[0]?.input).toBe(token)
+      expect(invocations[1]?.input).toBe(token)
+      expect(yield* Effect.promise(() => readdir(directory))).toEqual(['dev-service-account.cred'])
 
-      const read = yield* readStoredDevToken.pipe(Effect.provide(layer))
-      expect(Option.map(read, Redacted.value)).toEqual(Option.some(token))
+      const stored2 = yield* readStoredDevToken.pipe(Effect.provide(layer))
+      expect(Option.map(stored2, Redacted.value)).toEqual(Option.some(token))
     })
   )
 
-  it.live('falls back to a 0600 plain file without systemd-creds', () =>
-    Effect.gen(function* () {
-      const { directory, layer } = yield* setup(false)
+  for (const creds of ['not-installed', 'no-user'] as const) {
+    it.live(`falls back to a 0600 plain file when systemd-creds is ${creds}`, () =>
+      Effect.gen(function* () {
+        const { directory, layer } = yield* setup(creds)
 
-      const stored = yield* storeDevToken(Redacted.make(token)).pipe(Effect.provide(layer))
+        const stored = yield* storeDevToken(Redacted.make(token)).pipe(Effect.provide(layer))
 
-      expect(stored).toEqual({ kind: 'plain', file: join(directory, 'dev-service-account.token') })
-      expect(yield* mode(stored.file)).toBe(0o600)
-      expect(yield* devAuthStatus(linux).pipe(Effect.provide(layer))).toEqual({
-        auth: 'stored',
-        storage: 'plain',
-        file: stored.file
+        expect(stored).toEqual({
+          kind: 'plain',
+          file: join(directory, 'dev-service-account.token')
+        })
+        expect(yield* mode(stored.file)).toBe(0o600)
+        expect(yield* devAuthStatus.pipe(Effect.provide(layer))).toEqual({
+          auth: 'stored',
+          storage: 'plain',
+          file: stored.file
+        })
       })
-    })
-  )
+    )
+  }
 
-  it.live('stores nothing when systemd-creds is installed but fails', () =>
-    Effect.gen(function* () {
-      const directory = yield* temporaryDirectory('provision-dev-token')
-      const layer = Layer.mergeAll(
-        scriptedProcessLayer(() => ({ exitCode: 1 }), []),
-        Layer.succeed(DevTokenLocation, { directory })
-      )
+  for (const creds of ['broken', 'encrypt-exits', 'encrypt-broken'] as const) {
+    it.live(`stores nothing and keeps both stored forms when systemd-creds is ${creds}`, () =>
+      Effect.gen(function* () {
+        const { directory, layer } = yield* setup(creds)
+        const encrypted = join(directory, 'dev-service-account.cred')
+        const plain = join(directory, 'dev-service-account.token')
+        yield* Effect.promise(async () => {
+          await writeFile(encrypted, 'previous encrypted\n', { mode: 0o600 })
+          await writeFile(plain, `${otherToken}\n`, { mode: 0o600 })
+        })
 
-      const error = yield* storeDevToken(Redacted.make(token)).pipe(
-        Effect.provide(layer),
-        Effect.flip
-      )
+        const error = yield* storeDevToken(Redacted.make(token)).pipe(
+          Effect.provide(layer),
+          Effect.flip
+        )
 
-      expect(error.message).toContain('nothing stored')
-      expect(yield* devAuthStatus(linux).pipe(Effect.provide(layer))).toEqual({ auth: 'none' })
-    })
-  )
+        expect(error.message).toContain('nothing stored')
+        expect(yield* read(encrypted)).toBe('previous encrypted\n')
+        expect(yield* read(plain)).toBe(`${otherToken}\n`)
+        expect((yield* Effect.promise(() => readdir(directory))).toSorted()).toEqual([
+          'dev-service-account.cred',
+          'dev-service-account.token'
+        ])
+      })
+    )
+  }
 
   it.live('resolves auth: environment, then stored, then desktop on macOS, then none', () =>
     Effect.gen(function* () {
       const { layer } = yield* setup()
-      const resolve = (host: Parameters<typeof resolveDevAuth>[0]) =>
-        resolveDevAuth(host).pipe(Effect.provide(layer))
+      const resolve = (host: DevAuthHost) =>
+        resolveDevAuth.pipe(Effect.provideService(DevHost, host), Effect.provide(layer))
 
       expect(yield* resolve(linux)).toMatchObject({ kind: 'none' })
       expect(yield* resolve({ env: {}, platform: 'darwin' })).toEqual({
@@ -146,12 +192,12 @@ describe('development token', () => {
 
   it.live('treats an unreadable stored token as none, with the reason', () =>
     Effect.gen(function* () {
-      const { directory, layer } = yield* setup(false)
+      const { directory, layer } = yield* setup('not-installed')
       yield* Effect.promise(() =>
         writeFile(join(directory, 'dev-service-account.token'), 'not a token\n', { mode: 0o600 })
       )
 
-      const auth = yield* resolveDevAuth(linux).pipe(Effect.provide(layer))
+      const auth = yield* resolveDevAuth.pipe(Effect.provide(layer))
 
       expect(auth).toMatchObject({
         kind: 'none',
@@ -162,13 +208,40 @@ describe('development token', () => {
 
   it.live('removes every stored form', () =>
     Effect.gen(function* () {
-      const { layer } = yield* setup(false)
+      const { layer } = yield* setup('not-installed')
       yield* storeDevToken(Redacted.make(token)).pipe(Effect.provide(layer))
 
       expect(yield* removeDevToken.pipe(Effect.provide(layer))).toHaveLength(1)
       expect(yield* removeDevToken.pipe(Effect.provide(layer))).toEqual([])
     })
   )
+
+  it.live('refuses a relative location instead of writing under the working directory', () =>
+    Effect.gen(function* () {
+      const layer = Layer.mergeAll(
+        scriptedProcessLayer(() => undefined, []),
+        Layer.succeed(DevTokenLocation, { directory: '' }),
+        Layer.succeed(DevHost, linux)
+      )
+
+      const error = yield* storeDevToken(Redacted.make(token)).pipe(
+        Effect.provide(layer),
+        Effect.flip
+      )
+
+      expect(error.message).toContain('set HOME')
+    })
+  )
+})
+
+describe('configHome', () => {
+  it('uses XDG_CONFIG_HOME, else HOME/.config, and never a relative path', () => {
+    expect(configHome({ XDG_CONFIG_HOME: '/x', HOME: '/h' })).toBe('/x')
+    expect(configHome({ XDG_CONFIG_HOME: '', HOME: '/h' })).toBe('/h/.config')
+    expect(configHome({ XDG_CONFIG_HOME: 'relative', HOME: '/h' })).toBe('/h/.config')
+    expect(configHome({ HOME: '' })).toBeUndefined()
+    expect(configHome({})).toBeUndefined()
+  })
 })
 
 // A real per-user encryption: CI runners ship systemd-creds without a usable user key.
@@ -193,15 +266,15 @@ describeSystemdCreds('development token with the real systemd-creds', () => {
       const directory = yield* temporaryDirectory('provision-dev-token-real')
       const layer = Layer.mergeAll(nodeTestLayer, Layer.succeed(DevTokenLocation, { directory }))
 
-      const read = yield* Effect.gen(function* () {
-        const stored = yield* storeDevToken(Redacted.make(token))
-        expect(stored.kind).toBe('encrypted')
-        expect(yield* mode(stored.file)).toBe(0o600)
+      const stored = yield* Effect.gen(function* () {
+        const result = yield* storeDevToken(Redacted.make(token))
+        expect(result.kind).toBe('encrypted')
+        expect(yield* mode(result.file)).toBe(0o600)
 
         return yield* readStoredDevToken
       }).pipe(Effect.provide(layer))
 
-      expect(Option.map(read, Redacted.value)).toEqual(Option.some(token))
+      expect(Option.map(stored, Redacted.value)).toEqual(Option.some(token))
     })
   )
 })

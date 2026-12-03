@@ -9,7 +9,7 @@ import type { HttpClient } from 'effect/http'
 import { readLease } from '../db/lease.ts'
 import type { DbEnvironment } from '../db/environment.ts'
 import { retireCommand } from '../retire/commands.ts'
-import { DevTokenLocation } from '../shared/dev-token.ts'
+import { DevHost, DevTokenLocation, type DevAuthHost } from '../shared/dev-token.ts'
 import type { OnePasswordItems } from '../shared/onepassword-items.ts'
 import { captureOutput, type CapturedOutput } from '../testing/console.ts'
 import { fakeOnePassword, type FakeItem } from '../testing/fake-onepassword.ts'
@@ -79,6 +79,8 @@ interface Fixture {
   readonly lockfile?: boolean
   /** Extra committed files, relative to the checkout root. */
   readonly files?: Readonly<Record<string, string>>
+  /** The environment and OS the development-values auth sees (default: Linux, no token). */
+  readonly host?: DevAuthHost
   /** The `provision.env` item (default: one with no fields). */
   readonly onePassword?: FakeItem
   /** Answers each setup command (default: success). */
@@ -161,13 +163,15 @@ const fixture = (options: Fixture = {}) =>
       | DbEnvironment
       | HttpClient.HttpClient
       | DevTokenLocation
+      | DevHost
       | OnePasswordItems
     > = Layer.mergeAll(
       scriptedProcessLayer(script, invocations),
       dbEnvironmentLayer({ configHome, stateHome }),
       neon.layer,
       onePassword.layer,
-      Layer.succeed(DevTokenLocation, { directory: join(configHome, 'provision') })
+      Layer.succeed(DevTokenLocation, { directory: join(configHome, 'provision') }),
+      Layer.succeed(DevHost, options.host ?? { env: {}, platform: 'linux' })
     )
 
     const run = (...args: ReadonlyArray<string>) =>
@@ -188,7 +192,6 @@ const setupCommands = (invocations: ReadonlyArray<Invocation>) =>
 
 afterEach(() => {
   process.exitCode = undefined
-  delete process.env['OP_SERVICE_ACCOUNT_TOKEN']
 })
 
 describe('provision env', () => {
@@ -630,8 +633,14 @@ describe('provision env', () => {
     const secret = 'dev-secret-value-9f8e7d'
 
     /** A Cloudflare app (not ignored: only .env.local) whose item holds development values. */
+    const withToken: DevAuthHost = {
+      env: { OP_SERVICE_ACCOUNT_TOKEN: devToken },
+      platform: 'linux'
+    }
+
     const cloudflareWithEnv = (extra: Partial<Fixture> = {}) =>
       fixture({
+        host: withToken,
         packageJson: {
           provision: { env: 'op://dev/acme-app', setup: ['pnpm env:local'] }
         },
@@ -663,7 +672,6 @@ describe('provision env', () => {
 
     it.live('merges the item into .env.local before setup, keeping every other line', () =>
       Effect.gen(function* () {
-        process.env['OP_SERVICE_ACCOUNT_TOKEN'] = devToken
         const seenBySetup: Array<string | undefined> = []
 
         const env = yield* cloudflareWithEnv({
@@ -727,7 +735,6 @@ describe('provision env', () => {
 
     it.live('creates .env.local when the checkout has none', () =>
       Effect.gen(function* () {
-        process.env['OP_SERVICE_ACCOUNT_TOKEN'] = devToken
         const env = yield* cloudflareWithEnv()
 
         yield* captureOutput(env.run('--repo', env.worktree, '--non-interactive'))
@@ -741,7 +748,6 @@ describe('provision env', () => {
 
     it.live('keeps existing values with --env-conflict=preserve, adding only missing keys', () =>
       Effect.gen(function* () {
-        process.env['OP_SERVICE_ACCOUNT_TOKEN'] = devToken
         const env = yield* cloudflareWithEnv()
         yield* Effect.promise(() => writeFile(join(env.worktree, '.env.local'), existing))
 
@@ -758,7 +764,6 @@ describe('provision env', () => {
 
     it.live('stops before setup with --env-conflict=error when a value differs', () =>
       Effect.gen(function* () {
-        process.env['OP_SERVICE_ACCOUNT_TOKEN'] = devToken
         const env = yield* cloudflareWithEnv()
         yield* Effect.promise(() => writeFile(join(env.worktree, '.env.local'), existing))
 
@@ -774,7 +779,7 @@ describe('provision env', () => {
 
     it.live('warns, skips the pull, and still runs setup without a token', () =>
       Effect.gen(function* () {
-        const env = yield* cloudflareWithEnv()
+        const env = yield* cloudflareWithEnv({ host: { env: {}, platform: 'linux' } })
 
         const output = yield* captureOutput(env.run('--repo', env.worktree, '--non-interactive'))
 
@@ -795,7 +800,6 @@ describe('provision env', () => {
 
     it.live('warns and still runs setup when 1Password cannot be read', () =>
       Effect.gen(function* () {
-        process.env['OP_SERVICE_ACCOUNT_TOKEN'] = devToken
         const env = yield* cloudflareWithEnv({ onePassword: 'unreachable' })
 
         const output = yield* captureOutput(env.run('--repo', env.worktree, '--non-interactive'))
@@ -809,7 +813,6 @@ describe('provision env', () => {
 
     it.live('fails on two fields with the same name', () =>
       Effect.gen(function* () {
-        process.env['OP_SERVICE_ACCOUNT_TOKEN'] = devToken
         const env = yield* cloudflareWithEnv({
           onePassword: {
             fields: [
@@ -829,7 +832,6 @@ describe('provision env', () => {
 
     it.live('refuses to write values into an .env.local Git would track', () =>
       Effect.gen(function* () {
-        process.env['OP_SERVICE_ACCOUNT_TOKEN'] = devToken
         const env = yield* cloudflareWithEnv({ gitignore: 'node_modules\n' })
 
         yield* captureOutput(env.run('--repo', env.worktree, '--non-interactive'))
@@ -842,7 +844,6 @@ describe('provision env', () => {
 
     it.live('pulls nothing in install-only runs', () =>
       Effect.gen(function* () {
-        process.env['OP_SERVICE_ACCOUNT_TOKEN'] = devToken
         const env = yield* cloudflareWithEnv()
 
         yield* captureOutput(env.run('--repo', env.worktree, '--skip-vercel', '--non-interactive'))
@@ -854,7 +855,6 @@ describe('provision env', () => {
 
     it.live('refuses provision.env for a Vercel app before any change', () =>
       Effect.gen(function* () {
-        process.env['OP_SERVICE_ACCOUNT_TOKEN'] = devToken
         const env = yield* fixture({ packageJson: { provision: { env: 'op://dev/acme-app' } } })
 
         const output = yield* captureOutput(env.run('--repo', env.worktree, '--non-interactive'))

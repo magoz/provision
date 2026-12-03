@@ -91,7 +91,7 @@ const resolveConflicts = (request: DevValuesRequest, conflicts: ReadonlyArray<st
 export const pullDevValues = (request: DevValuesRequest) =>
   Effect.gen(function* () {
     const { reference } = request.reference
-    const auth = yield* resolveDevAuth()
+    const auth = yield* resolveDevAuth
 
     if (auth.kind === 'none') {
       yield* warn(

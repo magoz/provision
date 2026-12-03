@@ -11,7 +11,7 @@ import {
   temporaryDirectory,
   testPassphrase
 } from '../testing/temporary.ts'
-import { DevTokenLocation } from '../shared/dev-token.ts'
+import { DevHost, DevTokenLocation } from '../shared/dev-token.ts'
 import { configCommand } from './config-commands.ts'
 import {
   parseServiceAccountToken,
@@ -116,7 +116,8 @@ const setup = (answer?: string) =>
         fakeCreds(invocations),
         passphraseLayer(passphrase ?? answer),
         Layer.succeed(RegistryLocation, { file }),
-        Layer.succeed(DevTokenLocation, { directory })
+        Layer.succeed(DevTokenLocation, { directory }),
+        Layer.succeed(DevHost, { env: {}, platform: 'linux' })
       )
 
     return { directory, file, invocations, layer }

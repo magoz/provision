@@ -7,7 +7,7 @@ import {
   serviceAccountTokenVariable
 } from '../shared/service-account.ts'
 import { Passphrase } from './passphrase.ts'
-import { RegistryLocation } from './registry.ts'
+import { registryFile } from './registry.ts'
 import { seal, unseal } from './sealed.ts'
 
 /**
@@ -32,7 +32,7 @@ const credentialPattern = /^op-service-account\.([a-z][a-z0-9-]{0,31})\.cred$/
 export { serviceAccountTokenVariable }
 
 const registryDirectory = Effect.gen(function* () {
-  const { file } = yield* RegistryLocation
+  const file = yield* registryFile
 
   return file.slice(0, file.lastIndexOf('/'))
 })
@@ -77,9 +77,9 @@ const decryptSealed = (factory: string, file: string) =>
   Effect.gen(function* () {
     const result = yield* decryptCredential(credentialName(factory), file)
 
-    if (result.kind === 'unavailable') return yield* unavailable()
+    if (result.kind === 'not-installed' || result.kind === 'broken') return yield* unavailable()
 
-    if (result.kind === 'failed') {
+    if (result.kind === 'exit') {
       return yield* new OpCredentialError({
         message: `cannot decrypt ${file} (exit ${result.exitCode}); store the token again with \`provision config op-token set --factory ${factory}\``
       })
@@ -141,9 +141,9 @@ export const storeServiceAccountToken = (factory: string, token: Redacted.Redact
 
     const result = yield* encryptCredential(credentialName(factory), file, sealed)
 
-    if (result.kind === 'unavailable') return yield* unavailable()
+    if (result.kind === 'not-installed' || result.kind === 'broken') return yield* unavailable()
 
-    if (result.kind === 'failed') {
+    if (result.kind === 'exit') {
       return yield* new OpCredentialError({
         message: `systemd-creds could not encrypt the token (exit ${result.exitCode})`
       })

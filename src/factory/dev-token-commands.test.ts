@@ -2,7 +2,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from '@effect/vitest'
 import { Effect, Layer } from 'effect'
 import { Command } from 'effect/cli'
-import { DevTokenLocation } from '../shared/dev-token.ts'
+import { DevHost, DevTokenLocation } from '../shared/dev-token.ts'
 import { captureOutput } from '../testing/console.ts'
 import { scriptedProcessLayer, type Invocation } from '../testing/scripted-process.ts'
 import { passphraseLayer, temporaryDirectory } from '../testing/temporary.ts'
@@ -23,7 +23,8 @@ describe('provision config dev-token', () => {
         scriptedProcessLayer(() => undefined, invocations),
         passphraseLayer(),
         Layer.succeed(RegistryLocation, { file: join(directory, 'config.json') }),
-        Layer.succeed(DevTokenLocation, { directory })
+        Layer.succeed(DevTokenLocation, { directory }),
+        Layer.succeed(DevHost, { env: {}, platform: 'linux' })
       )
       const run = (...args: ReadonlyArray<string>) =>
         captureOutput(

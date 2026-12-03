@@ -9,10 +9,10 @@ import {
 } from '../shared/process.ts'
 
 /**
- * A scripted answer; omitted output fields default to empty. `notStarted` makes the command fail
- * as if it were not installed.
+ * A scripted answer; omitted output fields default to empty. `fails` makes the command fail
+ * before producing an exit code: `not-found` (not installed) or `failed` (spawn or stream error).
  */
-export type ScriptResult = Partial<CapturedProcess> & { readonly notStarted?: true }
+export type ScriptResult = Partial<CapturedProcess> & { readonly fails?: 'not-found' | 'failed' }
 
 export interface Invocation {
   readonly mode: 'capture' | 'inherit'
@@ -29,7 +29,7 @@ export interface Invocation {
 /**
  * Scripts external tools for tests. `git` always runs for real; every other command is recorded
  * and answered by `script`, which returns captured output (or `undefined` for empty success).
- * Throwing from `script` fails the invocation with a non-zero exit.
+ * A defect in `script` (a bug in the test double) stays a defect.
  */
 export const scriptedProcessLayer = (
   script: (
@@ -45,10 +45,11 @@ export const scriptedProcessLayer = (
 
       return Effect.isEffect(result) ? result : Effect.succeed(result)
     }).pipe(
-      Effect.catchDefect(() => Effect.succeed<ScriptResult>({ exitCode: 1 })),
       Effect.flatMap(result =>
-        result?.notStarted === true
-          ? Effect.fail(new ProcessError({ command: invocation.command, exitCode: undefined }))
+        result?.fails !== undefined
+          ? Effect.fail(
+              new ProcessError({ command: invocation.command, failure: { kind: result.fails } })
+            )
           : Effect.succeed<CapturedProcess>({
               exitCode: result?.exitCode ?? 0,
               stdout: result?.stdout ?? '',
@@ -93,7 +94,12 @@ export const scriptedProcessLayer = (
                 Effect.flatMap(result =>
                   result.exitCode === 0
                     ? Effect.void
-                    : Effect.fail(new ProcessError({ command, exitCode: result.exitCode }))
+                    : Effect.fail(
+                        new ProcessError({
+                          command,
+                          failure: { kind: 'exit', exitCode: result.exitCode }
+                        })
+                      )
                 )
               )
       })

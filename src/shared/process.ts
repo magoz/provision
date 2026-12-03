@@ -1,4 +1,5 @@
-import { Context, Data, Effect, Layer, Stream } from 'effect'
+import { Context, Data, Effect, Layer, Predicate, Stream } from 'effect'
+import type { PlatformError } from 'effect'
 import { ChildProcess, ChildProcessSpawner } from 'effect/process'
 
 export interface CapturedProcess {
@@ -8,14 +9,29 @@ export interface CapturedProcess {
   readonly stderr: string
 }
 
+/**
+ * Why a process failed: `not-found` (the executable does not exist: not installed), `failed` (it
+ * could not be started, or its streams failed), or `exit` (non-zero exit; `inherit` only, since
+ * `capture` returns exit codes as data).
+ */
+export type ProcessFailure =
+  | { readonly kind: 'not-found' }
+  | { readonly kind: 'failed' }
+  | { readonly kind: 'exit'; readonly exitCode: number }
+
 export class ProcessError extends Data.TaggedError('ProcessError')<{
   readonly command: string
-  readonly exitCode: number | undefined
+  readonly failure: ProcessFailure
 }> {
   override get message() {
-    return this.exitCode === undefined
-      ? `${this.command}: could not be started`
-      : `${this.command}: exited with ${this.exitCode}`
+    switch (this.failure.kind) {
+      case 'not-found':
+        return `${this.command}: not installed`
+      case 'failed':
+        return `${this.command}: could not be run`
+      case 'exit':
+        return `${this.command}: exited with ${this.failure.exitCode}`
+    }
   }
 }
 
@@ -66,7 +82,17 @@ export class ProcessRunner extends Context.Service<ProcessRunner, ProcessRunnerS
   'provision/ProcessRunner'
 ) {}
 
-const notStarted = (command: string) => () => new ProcessError({ command, exitCode: undefined })
+/** A spawn or stream failure, keeping only whether the executable was missing. */
+const notStarted = (command: string) => (error: PlatformError.PlatformError) =>
+  new ProcessError({
+    command,
+    failure:
+      Predicate.isTagged(error.reason, 'NotFound') &&
+      'syscall' in error.reason &&
+      error.reason.syscall?.startsWith('spawn') === true
+        ? { kind: 'not-found' }
+        : { kind: 'failed' }
+  })
 
 export const makeProcessRunner = Effect.gen(function* () {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
@@ -137,7 +163,9 @@ export const makeProcessRunner = Effect.gen(function* () {
       ).pipe(
         Effect.mapError(notStarted(command)),
         Effect.flatMap(exitCode =>
-          exitCode === 0 ? Effect.void : Effect.fail(new ProcessError({ command, exitCode }))
+          exitCode === 0
+            ? Effect.void
+            : Effect.fail(new ProcessError({ command, failure: { kind: 'exit', exitCode } }))
         )
       )
   })

@@ -450,7 +450,7 @@ const describeDevAuthStatus = (status: DevAuthStatus) => {
 const devTokenStatus = Command.make('status', { json: jsonFlag }, ({ json }) =>
   handled(
     Effect.gen(function* () {
-      const status = yield* devAuthStatus()
+      const status = yield* devAuthStatus
 
       if (json) return yield* Console.log(JSON.stringify(status, null, 2))
 
