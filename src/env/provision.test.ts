@@ -412,14 +412,27 @@ describe('provision env', () => {
       expect(output.stdout.at(-1)).toMatch(
         /^provision env: Vercel app \(Vercel link .*\); link ok$/
       )
+      expect(output.stderr).toEqual([
+        expect.stringMatching(
+          /^provision env: notice: both Vercel \(Vercel link .*\) and Cloudflare \(alchemy\.run\.ts\) evidence; using vercel\. Declare package\.json "provision": \{ "platform": "vercel" \}/
+        )
+      ])
     })
   )
 
   it.live('follows provision.platform "cloudflare" even when a Vercel link exists', () =>
     Effect.gen(function* () {
-      const env = yield* fixture({ packageJson: { provision: { platform: 'cloudflare' } } })
+      const env = yield* fixture({
+        packageJson: { provision: { platform: 'cloudflare' } },
+        files: { 'alchemy.run.ts': '' }
+      })
 
-      yield* env.run('--repo', env.worktree, '--database', '--non-interactive')
+      const output = yield* captureOutput(
+        env.run('--repo', env.worktree, '--database', '--non-interactive')
+      )
+
+      // The override decides: no mixed-evidence notice.
+      expect(output.stderr).toEqual([])
 
       expect(process.exitCode).toBeUndefined()
       expect(env.invocations.some(invocation => invocation.command === 'vercel')).toBe(false)

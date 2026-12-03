@@ -1,4 +1,4 @@
-import { Effect, FileSystem, Option, Path, Schema } from 'effect'
+import { Effect, Option, Path } from 'effect'
 import type { RepoConfig } from '../shared/repo-config.ts'
 import { fail } from './domain.ts'
 import { findVercelEvidence, occupied } from './vercel.ts'
@@ -16,11 +16,19 @@ export type Platform = (typeof platforms)[number]
  * - `none`: a library or tool.
  */
 export type PlatformDetection =
-  | { readonly platform: 'vercel'; readonly evidence: string }
+  | {
+      readonly platform: 'vercel'
+      readonly evidence: string
+      /**
+       * Cloudflare evidence found beside the Vercel evidence (an app mid-migration) when
+       * `provision.platform` does not decide; `env` prints a notice naming both.
+       */
+      readonly cloudflareEvidence: string | undefined
+    }
   | { readonly platform: 'cloudflare'; readonly evidence: string }
   | { readonly platform: 'none' }
 
-/** Files at the app root that only a Cloudflare (Alchemy or Wrangler) app has. */
+/** Marker files at the app root that only a Cloudflare (Alchemy or Wrangler) app has. */
 export const cloudflareFiles = [
   'alchemy.run.ts',
   'alchemy.run.mts',
@@ -30,36 +38,16 @@ export const cloudflareFiles = [
   'wrangler.jsonc'
 ] as const
 
-const Dependencies = Schema.optionalKey(Schema.Record(Schema.String, Schema.Unknown))
-
-const AppManifest = Schema.fromJsonString(
-  Schema.Struct({ dependencies: Dependencies, devDependencies: Dependencies })
-)
-
-/** Why the app at `directory` is a Cloudflare app, if it is. */
+/** Why the app at `directory` is a Cloudflare app, if it is: the first marker file found. */
 export const findCloudflareEvidence = (directory: string) =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem
     const path = yield* Path.Path
 
     for (const file of cloudflareFiles) {
       if (yield* occupied(path.join(directory, file))) return Option.some(file)
     }
 
-    const manifestFile = path.join(directory, 'package.json')
-
-    if (!(yield* occupied(manifestFile))) return Option.none<string>()
-
-    const manifest = yield* fs.readFileString(manifestFile).pipe(
-      Effect.flatMap(Schema.decodeUnknownEffect(AppManifest)),
-      Effect.mapError(() => fail(`cannot read app dependencies from ${manifestFile}`))
-    )
-
-    const declaresAlchemy = [manifest.dependencies, manifest.devDependencies].some(
-      dependencies => dependencies !== undefined && Object.hasOwn(dependencies, 'alchemy')
-    )
-
-    return declaresAlchemy ? Option.some('alchemy dependency') : Option.none<string>()
+    return Option.none<string>()
   })
 
 export interface PlatformRequest {
@@ -81,8 +69,8 @@ export interface PlatformRequest {
  * 1. `provision.platform` (explicit; `--vercel-project` contradicting it fails);
  * 2. Vercel evidence (see {@link findVercelEvidence}), so every app that was a Vercel app before
  *    Cloudflare support stays one, including one mid-migration that already has an Alchemy stack;
- * 3. Cloudflare evidence at the app root: `alchemy.run.{ts,mts,js}`, `wrangler.{toml,json,jsonc}`,
- *    or `alchemy` in the app's `dependencies`/`devDependencies`;
+ * 3. Cloudflare evidence: a marker file at the app root (`alchemy.run.{ts,mts,js}`,
+ *    `wrangler.{toml,json,jsonc}`); dependencies are not evidence (tools and libraries use them);
  * 4. otherwise `none`.
  */
 export const detectPlatform = (request: PlatformRequest) =>
@@ -98,7 +86,11 @@ export const detectPlatform = (request: PlatformRequest) =>
     }
 
     if (declared === 'vercel') {
-      return { platform: 'vercel', evidence: 'provision.platform' } satisfies PlatformDetection
+      return {
+        platform: 'vercel',
+        evidence: 'provision.platform',
+        cloudflareEvidence: undefined
+      } satisfies PlatformDetection
     }
 
     const vercel = yield* findVercelEvidence({
@@ -113,11 +105,15 @@ export const detectPlatform = (request: PlatformRequest) =>
       vercelProject: request.vercelProject
     })
 
-    if (Option.isSome(vercel)) {
-      return { platform: 'vercel', evidence: vercel.value } satisfies PlatformDetection
-    }
-
     const cloudflare = yield* findCloudflareEvidence(request.directory)
+
+    if (Option.isSome(vercel)) {
+      return {
+        platform: 'vercel',
+        evidence: vercel.value,
+        cloudflareEvidence: Option.getOrUndefined(cloudflare)
+      } satisfies PlatformDetection
+    }
 
     if (Option.isSome(cloudflare)) {
       return { platform: 'cloudflare', evidence: cloudflare.value } satisfies PlatformDetection
@@ -125,6 +121,19 @@ export const detectPlatform = (request: PlatformRequest) =>
 
     return { platform: 'none' } satisfies PlatformDetection
   })
+
+/**
+ * The notice for an app with both Vercel and Cloudflare evidence and no `provision.platform`:
+ * it stays a Vercel app, as it was before Cloudflare support.
+ */
+export const mixedEvidenceNotice = (detection: PlatformDetection) =>
+  detection.platform === 'vercel' && detection.cloudflareEvidence !== undefined
+    ? Option.some(
+        `both Vercel (${detection.evidence}) and Cloudflare (${detection.cloudflareEvidence}) evidence; ` +
+          'using vercel. Declare package.json "provision": { "platform": "vercel" } or ' +
+          '{ "platform": "cloudflare" } to choose'
+      )
+    : Option.none<string>()
 
 /** `cloudflare (alchemy.run.ts)`: the platform and its evidence, for output. */
 export const describePlatform = (detection: PlatformDetection) =>

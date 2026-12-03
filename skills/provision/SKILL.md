@@ -58,8 +58,10 @@ env files keep whatever database Vercel provides; prefer `--database` for anythi
 
 - **Platform**: the summary's `platform:` line says how the app was classified: `vercel`,
   `cloudflare`, or `none`. Vercel evidence (`provision.appDir`/`factory`, `vercel.json`, a Vercel
-  link in any checkout) wins over Cloudflare evidence (`alchemy.run.ts`, an `alchemy` dependency,
-  `wrangler.toml`/`.json`/`.jsonc`); `package.json` `provision.platform` overrides both.
+  link in any checkout) wins over Cloudflare marker files at the app root (`alchemy.run.ts`,
+  `wrangler.toml`/`.json`/`.jsonc`); `package.json` `provision.platform` overrides both. A
+  `notice:` naming both means the app is mid-migration: ask the human which platform it deploys
+  to before suggesting `"platform"`.
 - **Cloudflare app**: dependencies and `provision.setup` only. No Vercel link or pull, no env
   files, no Neon leases: `--database` is ignored (informational line, exit 0) because deployed
   secrets come from the deploy tooling and `provision.setup` creates the local databases. Don't

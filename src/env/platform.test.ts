@@ -2,10 +2,15 @@ import { execFileSync } from 'node:child_process'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { describe, expect, it } from '@effect/vitest'
-import { Effect } from 'effect'
+import { Effect, Option } from 'effect'
 import { defaultRepoConfig, type RepoConfig } from '../shared/repo-config.ts'
 import { nodeTestLayer, temporaryDirectory } from '../testing/temporary.ts'
-import { detectPlatform, describePlatform, type PlatformDetection } from './platform.ts'
+import {
+  detectPlatform,
+  describePlatform,
+  mixedEvidenceNotice,
+  type PlatformDetection
+} from './platform.ts'
 
 interface Case {
   readonly files?: Readonly<Record<string, string>>
@@ -50,18 +55,22 @@ describe('detectPlatform', () => {
     [
       'a committed vercel.json',
       { files: { 'vercel.json': '{}' } },
-      { platform: 'vercel', evidence: 'vercel.json' }
+      { platform: 'vercel', evidence: 'vercel.json', cloudflareEvidence: undefined }
     ],
     [
       'provision.appDir',
       { config: { declaresVercelApp: true } },
-      { platform: 'vercel', evidence: 'provision.appDir/factory' }
+      { platform: 'vercel', evidence: 'provision.appDir/factory', cloudflareEvidence: undefined }
     ],
-    ['--app-dir', { appDirFlag: true }, { platform: 'vercel', evidence: '--app-dir' }],
+    [
+      '--app-dir',
+      { appDirFlag: true },
+      { platform: 'vercel', evidence: '--app-dir', cloudflareEvidence: undefined }
+    ],
     [
       '--vercel-project',
       { vercelProject: 'acme-web' },
-      { platform: 'vercel', evidence: '--vercel-project' }
+      { platform: 'vercel', evidence: '--vercel-project', cloudflareEvidence: undefined }
     ],
     [
       'alchemy.run.ts',
@@ -84,18 +93,15 @@ describe('detectPlatform', () => {
       { platform: 'cloudflare', evidence: 'wrangler.toml' }
     ],
     [
-      'an alchemy dependency',
-      { files: { 'package.json': manifest({ dependencies: { alchemy: '2.0.0' } }) } },
-      { platform: 'cloudflare', evidence: 'alchemy dependency' }
-    ],
-    [
-      'an alchemy devDependency',
-      { files: { 'package.json': manifest({ devDependencies: { alchemy: '2.0.0' } }) } },
-      { platform: 'cloudflare', evidence: 'alchemy dependency' }
-    ],
-    [
-      'an unrelated dependency named like alchemy',
-      { files: { 'package.json': manifest({ dependencies: { '@alchemy.run/cloudflare': '2' } }) } },
+      'an alchemy dependency without a marker file (not evidence)',
+      {
+        files: {
+          'package.json': manifest({
+            dependencies: { alchemy: '2.0.0' },
+            devDependencies: { alchemy: '2.0.0' }
+          })
+        }
+      },
       { platform: 'none' }
     ],
     [
@@ -103,11 +109,10 @@ describe('detectPlatform', () => {
       {
         files: {
           '.vercel/project.json': vercelLink,
-          'alchemy.run.ts': '',
-          'package.json': manifest({ dependencies: { alchemy: '2.0.0' } })
+          'alchemy.run.ts': ''
         }
       },
-      { platform: 'vercel', evidence: 'Vercel link' }
+      { platform: 'vercel', evidence: 'Vercel link', cloudflareEvidence: 'alchemy.run.ts' }
     ],
     [
       'provision.platform cloudflare over a Vercel link',
@@ -117,7 +122,7 @@ describe('detectPlatform', () => {
     [
       'provision.platform vercel over Alchemy',
       { files: { 'alchemy.run.ts': '' }, config: { platform: 'vercel' } },
-      { platform: 'vercel', evidence: 'provision.platform' }
+      { platform: 'vercel', evidence: 'provision.platform', cloudflareEvidence: undefined }
     ],
     [
       'Cloudflare evidence in the app directory of a monorepo',
@@ -136,10 +141,17 @@ describe('detectPlatform', () => {
 
         // A Vercel link's evidence names the link file, whose temporary path varies.
         if (expected.platform === 'vercel' && expected.evidence === 'Vercel link') {
-          expect(detection.platform).toBe('vercel')
+          expect(detection).toMatchObject({
+            platform: 'vercel',
+            cloudflareEvidence: expected.cloudflareEvidence
+          })
           expect(describePlatform(detection)).toMatch(/^vercel \(Vercel link .*project\.json\)$/)
+          expect(Option.getOrUndefined(mixedEvidenceNotice(detection))).toMatch(
+            /^both Vercel \(Vercel link .*\) and Cloudflare \(alchemy\.run\.ts\) evidence; using vercel\. Declare package\.json "provision": \{ "platform": "vercel" \} or \{ "platform": "cloudflare" \} to choose$/
+          )
         } else {
           expect(detection).toEqual(expected)
+          expect(Option.isNone(mixedEvidenceNotice(detection))).toBe(true)
         }
       })
     )
@@ -164,14 +176,6 @@ describe('detectPlatform', () => {
       }).pipe(Effect.flip)
 
       expect(error.message).toContain('provision.platform')
-    })
-  )
-
-  it.live('fails on an unreadable app package.json instead of guessing', () =>
-    Effect.gen(function* () {
-      const error = yield* detect({ files: { 'package.json': '{' } }).pipe(Effect.flip)
-
-      expect(error.message).toContain('cannot read app dependencies')
     })
   )
 })

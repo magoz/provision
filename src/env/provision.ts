@@ -20,7 +20,7 @@ import {
   resolveAppDirectory,
   resolveCheckout
 } from './paths.ts'
-import { describePlatform, detectPlatform } from './platform.ts'
+import { describePlatform, detectPlatform, mixedEvidenceNotice } from './platform.ts'
 import {
   ensureNoLocalResetConsent,
   keepExistingDatabaseUrls,
@@ -36,7 +36,7 @@ import {
 type LeaseSlot = 'default' | 'test'
 
 const notAVercelApp =
-  'not a Vercel or Cloudflare app (no provision.appDir/factory/platform, vercel.json, Vercel link, alchemy.run.ts, alchemy dependency, or wrangler config)'
+  'not a Vercel or Cloudflare app (no provision.appDir/factory/platform, vercel.json, Vercel link, alchemy.run.ts, or wrangler config)'
 
 /** What this invocation created or replaced, so a failed run can restore the previous state. */
 interface RollbackState {
@@ -287,6 +287,9 @@ export const provisionEnvironment = (options: EnvOptions) =>
 
     const vercel = detection.platform === 'vercel'
     const platform = describePlatform(detection)
+    const notice = mixedEvidenceNotice(detection)
+
+    if (Option.isSome(notice)) yield* Console.error(`provision env: notice: ${notice.value}`)
 
     // Preflight for callers about to create a worktree: validate or reuse a local link only.
     if (options.checkVercelLink) {

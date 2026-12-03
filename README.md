@@ -454,13 +454,14 @@ and prints the result (`platform:` in its summary):
    or `--vercel-project` is given, the app directory has a committed `vercel.json`, or a Vercel
    link (the app's `.vercel/project.json` or a root `.vercel/repo.json`) exists in this checkout,
    `--source`, or any worktree of the repository;
-3. **`cloudflare`** when the app directory has `alchemy.run.ts` (`.mts`, `.js`) or
-   `wrangler.toml` (`.json`, `.jsonc`), or its `package.json` lists `alchemy` in `dependencies` or
-   `devDependencies`;
+3. **`cloudflare`** when the app directory has a marker file: `alchemy.run.ts` (`.mts`, `.js`) or
+   `wrangler.toml` (`.json`, `.jsonc`). Dependencies are not evidence;
 4. **`none`** otherwise (a library or tool).
 
 Vercel evidence wins over Cloudflare evidence, so an app migrating from Vercel to Cloudflare stays
 a Vercel app until its link and declarations go, or until it declares `"platform": "cloudflare"`.
+With both and no `platform`, `env` prints a notice on stderr naming both and suggesting
+`"platform"`.
 A Cloudflare monorepo app that declares `provision.appDir` must also declare
 `"platform": "cloudflare"`, since `appDir` alone declares a Vercel app.
 
