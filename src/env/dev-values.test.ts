@@ -30,7 +30,7 @@ describe('pullDevValues', () => {
           reference,
           repo: directory,
           appDir: '.',
-          directory,
+          pinned: { canonicalRoot: directory, canonicalDirectory: directory },
           envConflict: 'overwrite',
           nonInteractive: true,
           timeout: Duration.millis(50)

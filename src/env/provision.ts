@@ -20,6 +20,7 @@ import {
   ensureLocalDirectory,
   ensurePrivateMode,
   ensureProvisionPaths,
+  ensureSameTarget,
   ensureSecretPath,
   resolveAppDirectory,
   resolveCheckout
@@ -278,7 +279,12 @@ export const provisionEnvironment = (options: EnvOptions) =>
     // Read and validate repository configuration (including setup) before any mutation.
     const config = yield* readRepoConfig(repo).pipe(Effect.mapError(error => fail(error.message)))
 
-    const { appDir, directory } = yield* resolveAppDirectory(repo, options.appDir ?? config.appDir)
+    // Pinned before install: every later write checks the root and app still resolve here.
+    const { appDir, directory, canonicalRoot, canonicalDirectory } = yield* resolveAppDirectory(
+      repo,
+      options.appDir ?? config.appDir
+    )
+    const pinned = { canonicalRoot, canonicalDirectory }
     const vercelLinkRelative = path.join(appDir, '.vercel', 'project.json')
 
     const detection = yield* detectPlatform({
@@ -363,7 +369,9 @@ export const provisionEnvironment = (options: EnvOptions) =>
 
     if (detection.platform === 'cloudflare' && options.database) {
       yield* Console.log(
-        `provision env: Cloudflare app (${detection.evidence}); --database ignored: provision.setup owns local databases`
+        options.skipVercel
+          ? `provision env: Cloudflare app (${detection.evidence}); --database ignored: --skip-vercel makes this an install-only run (no setup)`
+          : `provision env: Cloudflare app (${detection.evidence}); --database ignored: provision.setup owns local databases`
       )
     }
 
@@ -508,6 +516,8 @@ export const provisionEnvironment = (options: EnvOptions) =>
 
         yield* ensureEnvUnchanged(localEnvFile, localExists, state.localEnvSnapshot)
         yield* ensureEnvUnchanged(testEnvFile, testExists, state.testEnvSnapshot)
+        // The install ran repository code since the paths were checked.
+        yield* ensureSameTarget(repo, appDir, pinned, ['.env.local', '.env.test'])
 
         yield* Effect.uninterruptible(
           Effect.gen(function* () {
@@ -670,7 +680,7 @@ export const provisionEnvironment = (options: EnvOptions) =>
             reference: devValues,
             repo,
             appDir,
-            directory,
+            pinned,
             envConflict: options.envConflict,
             nonInteractive: options.nonInteractive,
             timeout: Duration.seconds(60)

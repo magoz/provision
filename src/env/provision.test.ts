@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { realpathSync } from 'node:fs'
-import { chmod, mkdir, readFile, stat, symlink, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, readdir, readFile, rename, stat, symlink, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from '@effect/vitest'
 import { Effect, Layer, Option } from 'effect'
@@ -342,6 +342,40 @@ describe('provision env', () => {
     })
   )
 
+  const swaps: ReadonlyArray<readonly [string, (worktree: string) => Promise<void>, string]> = [
+    [
+      'swapped the checkout for another one',
+      async worktree => {
+        await rename(worktree, `${worktree}-moved`)
+        await symlink(join(worktree, '..', 'primary'), worktree)
+      },
+      'resolves elsewhere than before install'
+    ],
+    [
+      'stopped ignoring .env.test',
+      worktree => writeFile(join(worktree, '.gitignore'), '.env.local\n.vercel\n'),
+      'refusing to write .env.test because it is not git-ignored'
+    ]
+  ]
+
+  for (const [change, swap, message] of swaps) {
+    it.live(`does not publish Vercel env files when an install script ${change}`, () =>
+      Effect.gen(function* () {
+        const env = yield* fixture({ onInstall: worktree => Effect.promise(() => swap(worktree)) })
+
+        const output = yield* captureOutput(env.run('--repo', env.worktree, '--non-interactive'))
+
+        expect(process.exitCode).toBe(2)
+        expect(output.stderr.join('\n')).toContain(message)
+        for (const checkout of [env.primary, env.worktree]) {
+          const entries = yield* Effect.promise(() => readdir(checkout))
+          expect(entries).not.toContain('.env.local')
+          expect(entries).not.toContain('.env.test')
+        }
+      })
+    )
+  }
+
   it.live('still fails a Vercel app without a lockfile', () =>
     Effect.gen(function* () {
       const env = yield* fixture({ lockfile: false })
@@ -495,12 +529,16 @@ describe('provision env', () => {
         gitignore: 'node_modules\n'
       })
 
-      yield* captureOutput(
+      const output = yield* captureOutput(
         env.run('--repo', env.worktree, '--skip-vercel', '--database', '--non-interactive')
       )
 
       expect(process.exitCode).toBeUndefined()
       expect(env.invocations.map(invocation => invocation.command)).toEqual(['pnpm'])
+      expect(output.stdout).toContain(
+        'provision env: Cloudflare app (alchemy.run.ts); --database ignored: --skip-vercel makes this an install-only run (no setup)'
+      )
+      expect(output.stdout).toContainEqual(expect.stringContaining('setup:      skipped'))
     })
   )
 
@@ -1048,6 +1086,29 @@ describe('provision env', () => {
 
         expect(process.exitCode).toBe(2)
         expect(yield* env.read('.env.local')).toBe(existing)
+        expect(setupCommands(env.invocations)).toEqual([])
+      })
+    )
+
+    it.live('refuses to write when an install script swapped the checkout for another one', () =>
+      Effect.gen(function* () {
+        const env = yield* cloudflareWithEnv({
+          onInstall: worktree =>
+            Effect.promise(async () => {
+              await rename(worktree, `${worktree}-moved`)
+              await symlink(join(worktree, '..', 'primary'), worktree)
+            })
+        })
+        yield* Effect.promise(() => writeFile(join(env.worktree, '.env.local'), existing))
+
+        const output = yield* captureOutput(env.run('--repo', env.worktree, '--non-interactive'))
+
+        expect(process.exitCode).toBe(2)
+        expect(output.stderr.at(-1)).toContain('resolves elsewhere than before install')
+        expect(yield* Effect.promise(() => readdir(env.primary))).not.toContain('.env.local')
+        expect(
+          yield* Effect.promise(() => readFile(join(`${env.worktree}-moved`, '.env.local'), 'utf8'))
+        ).toBe(existing)
         expect(setupCommands(env.invocations)).toEqual([])
       })
     )

@@ -12,7 +12,7 @@ import {
 import { readPrivately, writePrivately } from '../shared/private-file.ts'
 import type { ItemReference } from '../shared/repo-config.ts'
 import { fail, type EnvConflictPolicy } from './domain.ts'
-import { ensureProvisionPaths, ensureSecretPath, resolveAppDirectory } from './paths.ts'
+import { ensureSameTarget, type PinnedTarget } from './paths.ts'
 import { ensureNoLocalResetConsent, resetConsentKey } from './sanitize.ts'
 
 export interface DevValueSelection {
@@ -57,9 +57,10 @@ export interface DevValuesRequest {
   readonly reference: ItemReference
   /** Absolute checkout root. */
   readonly repo: string
-  /** Checkout-relative app directory, and the absolute one it resolved to before install. */
+  /** Checkout-relative app directory. */
   readonly appDir: string
-  readonly directory: string
+  /** The canonical checkout root and app directory, resolved before install. */
+  readonly pinned: PinnedTarget
   readonly envConflict: EnvConflictPolicy
   readonly nonInteractive: boolean
   /** How long the 1Password read may take while the checkout lock is held. */
@@ -67,23 +68,17 @@ export interface DevValuesRequest {
 }
 
 /**
- * Revalidates, right before writing, what was checked before install (a lifecycle script may have
- * changed it since): the app directory still resolves to the same canonical path, and
- * `.env.local` is still reached without symlinks, untracked, and git-ignored. Returns the file.
+ * Revalidates, right before reading and again right before writing, what was checked before
+ * install (a lifecycle script may have changed it since): the checkout root and app directory
+ * still resolve to the canonical paths pinned before install, and `.env.local` is still reached
+ * without symlinks, untracked, and git-ignored. Returns the file.
  */
 const revalidateEnvFile = (request: DevValuesRequest) =>
   Effect.gen(function* () {
     const path = yield* Path.Path
-    const { directory } = yield* resolveAppDirectory(request.repo, request.appDir)
-
-    if (directory !== request.directory) {
-      return yield* fail(
-        `app directory ${request.appDir} changed during install; refusing to write`
-      )
-    }
-
-    yield* ensureProvisionPaths(directory, ['.env.local'])
-    yield* ensureSecretPath(request.repo, path.join(request.appDir, '.env.local'))
+    const directory = yield* ensureSameTarget(request.repo, request.appDir, request.pinned, [
+      '.env.local'
+    ])
 
     return path.join(directory, '.env.local')
   })
