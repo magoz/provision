@@ -60,10 +60,12 @@ const cloudflareGateway = (context: FactoryContext, platform: CloudflarePlatform
     ] as const
 
     for (const target of targets) {
+      const description = `AI Gateway key ${target.name} (${variableKey}: ${target.destination.place})`
+
       yield* ensureScopedKey(context, {
-        description: `AI Gateway key ${target.name} (${variableKey}: ${target.destination.place})`,
+        description,
         existing: yield* keyIdNamed(keys, target.name),
-        ...delivery(target.destination, [variableKey]),
+        ...delivery(target.destination, description, [variableKey]),
         createAndWrite: Effect.gen(function* () {
           const key = yield* createGatewayKey(teamId, target.name)
 

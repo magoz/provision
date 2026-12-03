@@ -1,5 +1,5 @@
 import { Effect, Option } from 'effect'
-import { detectPlatform } from '../env/platform.ts'
+import { detectPlatform, mixedEvidenceNotice } from '../env/platform.ts'
 import { factorySteps, type FactoryStep, type RepoConfig } from '../shared/repo-config.ts'
 import { factoryError } from './context.ts'
 
@@ -34,7 +34,10 @@ const notForPlatform = (platform: FactoryPlatform['kind']) =>
     ? 'not for Cloudflare apps: Alchemy owns their Cloudflare resources (Workers, R2, domains) and they have no Vercel project'
     : 'for Cloudflare apps only; this checkout is a Vercel app (declare package.json "provision": { "platform": "cloudflare" } if it is not)'
 
-/** Detects the checkout's platform the way `provision env` does, from local evidence only. */
+/**
+ * Detects the checkout's platform the way `provision env` does, from local evidence only, with
+ * the notice `env` prints for an app that has both Vercel and Cloudflare evidence.
+ */
 export const resolveFactoryPlatform = (root: string, config: RepoConfig, directory: string) =>
   detectPlatform({
     checkout: root,
@@ -46,11 +49,13 @@ export const resolveFactoryPlatform = (root: string, config: RepoConfig, directo
     vercelProject: undefined
   }).pipe(
     Effect.mapError(error => factoryError(error.message)),
-    Effect.map((detection): FactoryPlatform =>
-      detection.platform === 'cloudflare'
-        ? { kind: 'cloudflare', evidence: detection.evidence }
-        : { kind: 'vercel' }
-    )
+    Effect.map(detection => ({
+      platform:
+        detection.platform === 'cloudflare'
+          ? ({ kind: 'cloudflare', evidence: detection.evidence } satisfies FactoryPlatform)
+          : ({ kind: 'vercel' } satisfies FactoryPlatform),
+      notice: mixedEvidenceNotice(detection)
+    }))
   )
 
 const isFactoryStep = (value: string): value is FactoryStep =>

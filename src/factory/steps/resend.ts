@@ -44,10 +44,12 @@ export const resendStep = (context: FactoryContext) =>
     ]
 
     for (const target of targets) {
+      const description = `Resend key ${target.name}`
+
       yield* ensureScopedKey(context, {
-        description: `Resend key ${target.name}`,
+        description,
         existing: yield* findApiKey(resend.apiKey, target.name),
-        ...delivery(target.destination, [variableKey]),
+        ...delivery(target.destination, description, [variableKey]),
         createAndWrite: Effect.gen(function* () {
           const key = yield* createSendingKey(resend.apiKey, target.name)
 

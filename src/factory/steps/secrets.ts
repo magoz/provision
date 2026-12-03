@@ -80,7 +80,7 @@ export const parseSecretSpecs = (values: ReadonlyArray<string>) =>
     return specs
   })
 
-const specKeys = (spec: SecretSpec) =>
+export const specKeys = (spec: SecretSpec) =>
   spec.format.kind === 'vapid'
     ? [`${spec.name}_PUBLIC_KEY`, `${spec.name}_PRIVATE_KEY`]
     : [spec.name]
@@ -119,17 +119,41 @@ export const secretsStep = (context: FactoryContext) =>
       return
     }
 
-    if (fromAddress !== undefined) {
-      if (resend === undefined) {
-        return yield* factoryError('AUTH_EMAIL_FROM needs the resend section to verify its domain')
-      }
+    // The sender is checked only when it will be written: a value the destination keeps (reuse,
+    // or held by an import) needs no Resend domain at all.
+    const sender =
+      fromAddress === undefined
+        ? Effect.succeed<ReadonlyArray<EnvEntry>>([])
+        : Effect.gen(function* () {
+            if (resend === undefined) {
+              return yield* factoryError(
+                'AUTH_EMAIL_FROM needs the resend section to verify its domain'
+              )
+            }
 
-      yield* requireVerifiedDomain(resend.apiKey, fromAddress.slice(fromAddress.indexOf('@') + 1))
-    }
+            yield* requireVerifiedDomain(
+              resend.apiKey,
+              fromAddress.slice(fromAddress.indexOf('@') + 1),
+              context.emailFrom === undefined ? 'resend.sending_domain' : '--email-from'
+            )
+
+            return [
+              {
+                key: 'AUTH_EMAIL_FROM',
+                value: Redacted.make(`${context.senderName} <${fromAddress}>`),
+                type: 'plain'
+              } satisfies EnvEntry
+            ]
+          })
 
     const destinations = yield* stepDestinations(context)
 
-    if (Option.isNone(destinations)) return yield* wouldRunAfterVercel
+    if (Option.isNone(destinations)) {
+      // Nothing exists yet that could be kept: check the sender now, as the write would.
+      yield* sender
+
+      return yield* wouldRunAfterVercel
+    }
 
     const { preproduction, production } = destinations.value
 
@@ -140,19 +164,19 @@ export const secretsStep = (context: FactoryContext) =>
         [preproduction, 'encrypted'],
         [production, 'sensitive']
       ] as const) {
-        yield* ensureValues(context, destination, 'secret', keys.join(', '), keys, () =>
-          generate(spec, type)
+        yield* ensureValues(
+          context,
+          destination,
+          'secret',
+          keys.join(', '),
+          keys,
+          Effect.sync(() => generate(spec, type))
         )
       }
     }
 
     if (fromAddress !== undefined) {
-      const entry: EnvEntry = {
-        key: 'AUTH_EMAIL_FROM',
-        value: Redacted.make(`${context.senderName} <${fromAddress}>`),
-        type: 'plain'
-      }
-      const sender =
+      const destination =
         destinations.value.kind === 'vercel'
           ? vercelDestination(
               context,
@@ -162,6 +186,13 @@ export const secretsStep = (context: FactoryContext) =>
             )
           : production
 
-      yield* ensureValues(context, sender, 'setting', entry.key, [entry.key], () => [entry])
+      yield* ensureValues(
+        context,
+        destination,
+        'setting',
+        'AUTH_EMAIL_FROM',
+        ['AUTH_EMAIL_FROM'],
+        sender
+      )
     }
   })

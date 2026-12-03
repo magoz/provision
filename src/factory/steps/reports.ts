@@ -43,10 +43,12 @@ export const reportsStep = (context: FactoryContext) =>
     ] as const
 
     for (const target of targets) {
+      const description = `report token ${target.name}`
+
       yield* ensureScopedKey(context, {
-        description: `report token ${target.name}`,
+        description,
         existing: yield* findReportToken(receiver, target.name),
-        ...delivery(target.destination, reportVariableKeys),
+        ...delivery(target.destination, description, reportVariableKeys),
         createAndWrite: Effect.gen(function* () {
           const created = yield* createReportToken(receiver, target.name)
 

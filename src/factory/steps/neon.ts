@@ -14,7 +14,7 @@ import {
   type FactoryError,
   type ProjectHandle
 } from '../context.ts'
-import { itemDestination } from '../destination.ts'
+import { held, itemDestination } from '../destination.ts'
 import {
   connectionUri,
   createProject,
@@ -543,13 +543,16 @@ const cloudflareNeon = (context: FactoryContext, admin: NeonAdmin, platform: Clo
     ]
 
     for (const target of targets) {
-      const project = yield* ensureProject(
+      const branch = yield* namedBranch(
         context,
         admin,
         target.project,
         target.branch,
         target.options
       )
+
+      // Values an import decided, or fields of another type, are never written here.
+      if (yield* held(target.destination, target.key, [target.key])) continue
 
       if (target.destination.state([target.key]) !== 'none') {
         const decision = yield* decide(
@@ -561,16 +564,89 @@ const cloudflareNeon = (context: FactoryContext, admin: NeonAdmin, platform: Clo
         if (decision === 'reuse') continue
       }
 
-      if (Option.isNone(project)) {
+      if (Option.isNone(branch)) {
         yield* Console.log(`  would write ${target.key} to ${target.destination.place}`)
         continue
       }
 
-      const { projectId, branch } = project.value
-      const url = yield* connectionUri(admin, projectId, branch.id, false)
+      const url = yield* connectionUri(admin, branch.value.projectId, branch.value.branchId, false)
 
       yield* target.destination.write([{ key: target.key, value: url, type: 'sensitive' }])
     }
+  })
+
+/**
+ * The project `name` and its protected branch named `branchName`, found BY NAME, never as
+ * "whichever branch is the default": a production URL must come from `production`. A missing
+ * branch is the default branch renamed when `renameDefault` (a dev project's Neon default
+ * `production` becomes `baseline`), otherwise a failure before anything is written, as are several
+ * branches of that name. `None` in a dry run that would create the project (or rename the
+ * branch).
+ */
+const namedBranch = (
+  context: FactoryContext,
+  admin: NeonAdmin,
+  name: string,
+  branchName: string,
+  options: { readonly historyRetentionSeconds?: number; readonly renameDefault?: boolean }
+) =>
+  Effect.gen(function* () {
+    const existing = yield* findProject(admin, name)
+
+    if (Option.isNone(existing)) {
+      const created = yield* ensureProject(context, admin, name, branchName, options)
+
+      return Option.map(created, project => ({
+        projectId: project.projectId,
+        branchId: project.branch.id
+      }))
+    }
+
+    yield* decide(context, 'data', `Neon project ${name}`)
+    const projectId = existing.value.id
+    const branches = yield* listBranches(admin, projectId)
+    const named = branches.filter(branch => branch.name === branchName)
+
+    if (named.length > 1) {
+      return yield* factoryError(
+        `Neon project ${name} has ${named.length} branches named ${branchName}; rename all but one in Neon, then rerun`
+      )
+    }
+
+    const [found] = named
+    const fallback =
+      found === undefined && options.renameDefault === true
+        ? branches.find(branch => branch.default === true)
+        : undefined
+
+    if (found === undefined && fallback === undefined) {
+      return yield* factoryError(
+        `Neon project ${name} has no branch named ${branchName}; create or rename it in Neon, then rerun (nothing was written)`
+      )
+    }
+
+    const branch = found ?? fallback
+
+    if (branch === undefined) return Option.none<{ projectId: string; branchId: string }>()
+
+    const renamed =
+      branch.name === branchName
+        ? Option.some(branch)
+        : yield* mutate(
+            context,
+            `rename Neon branch ${name}/${branch.name} to ${branchName}`,
+            renameBranch(admin, projectId, branch.id, branchName)
+          ).pipe(Effect.map(Option.as(branch)))
+
+    if (branch.protected !== true) {
+      yield* mutate(
+        context,
+        `protect Neon branch ${name}/${branchName}`,
+        protectBranch(admin, projectId, branch.id)
+      )
+    }
+
+    return Option.map(renamed, ({ id }) => ({ projectId, branchId: id }))
   })
 
 /**

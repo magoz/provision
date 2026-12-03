@@ -55,7 +55,7 @@ export class CheckoutLockError extends Data.TaggedError('CheckoutLockError')<{
   readonly message: string
 }> {}
 
-export const lockHolders = ['env', 'retire', 'db-create', 'link-check'] as const
+export const lockHolders = ['env', 'retire', 'db-create', 'link-check', 'factory'] as const
 
 export type LockHolder = (typeof lockHolders)[number]
 

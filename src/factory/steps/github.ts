@@ -3,16 +3,20 @@ import { decide, factoryError, mutate, type FactoryContext, type FactoryError } 
 import {
   createBranchPolicy,
   createRuleset,
+  environmentUpdate,
+  getDefaultBranch,
   getEnvironment,
   getRuleset,
   listBranchPolicies,
   listEnvironmentSecrets,
   listRulesets,
+  mainOnlyPolicy,
   putEnvironment,
   setEnvironmentSecret,
   updateRuleset,
   type GitHubEnvironment,
-  type Ruleset
+  type Ruleset,
+  type RulesetRule
 } from '../github-api.ts'
 import type { ProviderError } from '../http.ts'
 
@@ -21,28 +25,66 @@ export const deployEnvironment = 'production'
 
 const deployBranch = 'main'
 
-/** The ruleset protecting the default branch. */
+const deployRef = `refs/heads/${deployBranch}`
+
+/** The ruleset protecting the deploy branch. */
 const rulesetName = 'main'
 
 /** Something that exists and already matches: nothing to decide, nothing to change. */
 const matches = (context: FactoryContext, description: string) =>
   Console.log(context.dryRun ? `  exists: ${description}` : `  reusing ${description}`)
 
-const limitedToCustomBranches = (environment: GitHubEnvironment) =>
-  environment.deployment_branch_policy?.custom_branch_policies === true &&
-  environment.deployment_branch_policy.protected_branches === false
+// ---------------------------------------------------------------------------
+// the deploy environment
+// ---------------------------------------------------------------------------
 
-const describeBranches = (environment: GitHubEnvironment) =>
-  environment.deployment_branch_policy === null ||
-  environment.deployment_branch_policy === undefined
-    ? 'deploys from any branch'
-    : environment.deployment_branch_policy.protected_branches
-      ? 'deploys from protected branches'
-      : 'deploys from selected branches'
+interface BranchPolicy {
+  readonly name: string
+  readonly type?: string | undefined
+}
+
+const isDeployBranch = (policy: BranchPolicy) =>
+  policy.name === deployBranch && (policy.type ?? 'branch') === 'branch'
+
+const describePolicy = (policy: BranchPolicy) =>
+  `${(policy.type ?? 'branch') === 'tag' ? 'tag ' : ''}${policy.name}`
 
 /**
- * The `production` environment, deployable only from `main` (a custom deployment branch policy).
- * Returns whether it exists after this (not in a dry run that would create it).
+ * What keeps the environment from being deployable from `main` only; empty when it is: custom
+ * branch policies (not protected branches, not any branch) that are exactly `main`.
+ */
+const mainOnlyGaps = (environment: GitHubEnvironment, policies: ReadonlyArray<BranchPolicy>) => {
+  const policy = environment.deployment_branch_policy
+
+  if (policy === null || policy === undefined) return ['deploys from any branch']
+  if (policy.protected_branches) return ['deploys from protected branches']
+  if (!policy.custom_branch_policies) return ['has no deployment branch policy']
+
+  const others = policies.filter(candidate => !isDeployBranch(candidate))
+
+  return [
+    ...(policies.some(isDeployBranch) ? [] : [`does not allow ${deployBranch}`]),
+    ...(others.length === 0 ? [] : [`also deploys from ${others.map(describePolicy).join(', ')}`])
+  ]
+}
+
+const environmentPolicies = (repository: string, environment: GitHubEnvironment) =>
+  environment.deployment_branch_policy?.custom_branch_policies === true
+    ? listBranchPolicies(repository, deployEnvironment)
+    : Effect.succeed([])
+
+/** Where the secrets would leave the environment, for the `manual:` line that withholds them. */
+const withheld = (gaps: ReadonlyArray<string>, change: string) =>
+  Console.log(
+    `  manual: GitHub environment ${deployEnvironment} ${gaps.join('; ')}, so its deploy secrets are withheld; ${change} (Settings → Environments → ${deployEnvironment} → Deployment branches: selected branches, only ${deployBranch}), then rerun --only github`
+  )
+
+/**
+ * The `production` environment, verified deployable from `main` only. A new one is created that
+ * way; an existing one that is not is changed only on overwrite (keeping its reviewers, wait
+ * timer, and admin bypass; never when one of its rules cannot be sent back), and branch policies
+ * besides `main` are never removed automatically. Returns whether the deploy secrets may go to it:
+ * only an environment verified main-only (or, in a dry run, one this run would make so).
  */
 const ensureEnvironment = (context: FactoryContext) =>
   Effect.gen(function* () {
@@ -54,55 +96,95 @@ const ensureEnvironment = (context: FactoryContext) =>
       const created = yield* mutate(
         context,
         `create ${description}, deployable only from ${deployBranch}`,
-        putEnvironment(repository, deployEnvironment).pipe(
-          Effect.andThen(createBranchPolicy(repository, deployEnvironment, deployBranch))
-        )
+        putEnvironment(repository, deployEnvironment, {
+          deployment_branch_policy: mainOnlyPolicy
+        }).pipe(Effect.andThen(createBranchPolicy(repository, deployEnvironment, deployBranch)))
       )
 
-      return Option.isSome(created)
+      return Option.isNone(created) || (yield* verifyMainOnly(context))
     }
 
-    if (!limitedToCustomBranches(existing.value)) {
-      const decision = yield* decide(
-        context,
-        'setting',
-        `${description} (${describeBranches(existing.value)}, not only ${deployBranch})`
-      )
+    const policies = yield* environmentPolicies(repository, existing.value)
+    const gaps = mainOnlyGaps(existing.value, policies)
 
-      if (decision === 'reuse') return true
+    if (gaps.length === 0) {
+      yield* matches(context, `${description} (deployable only from ${deployBranch})`)
 
-      yield* mutate(
-        context,
-        `limit ${description} to selected deployment branches`,
-        putEnvironment(repository, deployEnvironment)
-      )
+      return true
     }
 
-    const policies = limitedToCustomBranches(existing.value)
-      ? yield* listBranchPolicies(repository, deployEnvironment)
-      : []
-    const others = policies.filter(
-      policy => policy.name !== deployBranch || (policy.type ?? 'branch') !== 'branch'
-    )
-
-    if (
-      policies.some(
-        policy => policy.name === deployBranch && (policy.type ?? 'branch') === 'branch'
-      )
-    ) {
-      yield* matches(context, `${description} (deployable from ${deployBranch})`)
-    } else {
-      yield* mutate(
-        context,
-        `allow ${description} to deploy from ${deployBranch}`,
-        createBranchPolicy(repository, deployEnvironment, deployBranch)
-      )
-    }
+    const others = policies.filter(policy => !isDeployBranch(policy))
 
     if (others.length > 0) {
-      yield* Console.log(
-        `  manual: ${description} also deploys from ${others.map(policy => policy.name).join(', ')}; remove them under Settings → Environments → ${deployEnvironment} unless intended (provision never removes them)`
+      yield* withheld(
+        gaps,
+        `remove ${others.map(describePolicy).join(', ')} by hand (provision never removes deployment branches)`
       )
+
+      return false
+    }
+
+    const decision = yield* decide(context, 'setting', `${description} (${gaps.join('; ')})`)
+    const fix = decision === 'overwrite' || (context.dryRun && context.onExisting === 'overwrite')
+
+    if (!fix) {
+      yield* withheld(
+        gaps,
+        'make it deployable only from main, or rerun with --on-existing overwrite'
+      )
+
+      return false
+    }
+
+    const update = environmentUpdate(existing.value)
+
+    if (update === undefined) {
+      yield* withheld(
+        gaps,
+        'it has a protection rule provision cannot send back unchanged, so change it by hand'
+      )
+
+      return false
+    }
+
+    const changed = yield* mutate(
+      context,
+      `make ${description} deployable only from ${deployBranch} (keeping its reviewers, wait timer, and admin bypass)`,
+      putEnvironment(repository, deployEnvironment, update).pipe(
+        Effect.andThen(
+          policies.some(isDeployBranch)
+            ? Effect.void
+            : createBranchPolicy(repository, deployEnvironment, deployBranch)
+        )
+      )
+    )
+
+    return Option.isNone(changed) || (yield* verifyMainOnly(context))
+  })
+
+/** Reads the environment again after a change and reports its deployment branches. */
+const verifyMainOnly = (context: FactoryContext) =>
+  Effect.gen(function* () {
+    const repository = context.checkout.repository
+    const environment = yield* getEnvironment(repository, deployEnvironment)
+
+    if (Option.isNone(environment)) {
+      return yield* factoryError(
+        `GitHub environment ${deployEnvironment} is gone after creating it`
+      )
+    }
+
+    const policies = yield* environmentPolicies(repository, environment.value)
+    const gaps = mainOnlyGaps(environment.value, policies)
+
+    yield* Console.log(
+      `  GitHub environment ${deployEnvironment} deploys from: ${policies.map(describePolicy).join(', ') || 'no branch'}`
+    )
+
+    if (gaps.length > 0) {
+      yield* withheld(gaps, 'check it by hand')
+
+      return false
     }
 
     return true
@@ -114,14 +196,11 @@ const ensureEnvironment = (context: FactoryContext) =>
  */
 const ensureSecrets = (
   context: FactoryContext,
-  secrets: ReadonlyArray<{ readonly name: string; readonly value: Redacted.Redacted<string> }>,
-  environmentExists: boolean
+  secrets: ReadonlyArray<{ readonly name: string; readonly value: Redacted.Redacted<string> }>
 ) =>
   Effect.gen(function* () {
     const repository = context.checkout.repository
-    const existing = environmentExists
-      ? yield* listEnvironmentSecrets(repository, deployEnvironment)
-      : []
+    const existing = yield* listEnvironmentSecrets(repository, deployEnvironment)
 
     for (const secret of secrets) {
       const description = `GitHub secret ${secret.name} (environment ${deployEnvironment})`
@@ -140,63 +219,109 @@ const ensureSecrets = (
     }
   })
 
-/** The ruleset body: pull requests (no approvals), the required checks, no force push or delete. */
+// ---------------------------------------------------------------------------
+// the ruleset on main
+// ---------------------------------------------------------------------------
+
+/**
+ * Whether a `ref_name` pattern covers `ref`, as GitHub matches them (fnmatch: `*` within a path
+ * segment, `**` across segments, `?` one character).
+ */
+export const refPatternMatches = (pattern: string, ref: string) => {
+  let source = ''
+
+  for (let index = 0; index < pattern.length; index += 1) {
+    const character = pattern[index] ?? ''
+
+    if (character === '*' && pattern[index + 1] === '*') {
+      source += '.*'
+      index += 1
+    } else if (character === '*') source += '[^/]*'
+    else if (character === '?') source += '[^/]'
+    else source += character.replace(/[.+^${}()|[\]\\]/g, '\\$&')
+  }
+
+  return new RegExp(`^${source}$`).test(ref)
+}
+
+/** Whether a ruleset `ref_name` entry covers `main`. */
+const coversMain = (pattern: string, defaultBranch: string) =>
+  pattern === '~ALL' ||
+  (pattern === '~DEFAULT_BRANCH' && defaultBranch === deployBranch) ||
+  refPatternMatches(pattern, deployRef)
+
+const pullRequestDefaults = {
+  required_approving_review_count: 0,
+  dismiss_stale_reviews_on_push: false,
+  require_code_owner_review: false,
+  require_last_push_approval: false,
+  required_review_thread_resolution: false
+}
+
+const statusChecksRule = (checks: ReadonlyArray<unknown>) => ({
+  type: 'required_status_checks',
+  parameters: {
+    strict_required_status_checks_policy: true,
+    do_not_enforce_on_create: false,
+    required_status_checks: checks
+  }
+})
+
+/** The ruleset a fresh repository gets: `main` only, pull requests, checks, no force push or delete. */
 export const rulesetBody = (requiredChecks: ReadonlyArray<string> | undefined) => ({
   name: rulesetName,
   target: 'branch',
   enforcement: 'active',
   bypass_actors: [],
-  conditions: { ref_name: { include: ['~DEFAULT_BRANCH'], exclude: [] } },
+  conditions: { ref_name: { include: [deployRef], exclude: [] } },
   rules: [
     { type: 'deletion' },
     { type: 'non_fast_forward' },
-    {
-      type: 'pull_request',
-      parameters: {
-        required_approving_review_count: 0,
-        dismiss_stale_reviews_on_push: false,
-        require_code_owner_review: false,
-        require_last_push_approval: false,
-        required_review_thread_resolution: false
-      }
-    },
+    { type: 'pull_request', parameters: pullRequestDefaults },
     ...(requiredChecks === undefined
       ? []
-      : [
-          {
-            type: 'required_status_checks',
-            parameters: {
-              strict_required_status_checks_policy: true,
-              do_not_enforce_on_create: false,
-              required_status_checks: requiredChecks.map(check => ({ context: check }))
-            }
-          }
-        ])
+      : [statusChecksRule(requiredChecks.map(check => ({ context: check })))])
   ]
 })
 
-const StatusChecks = Schema.Struct({
-  strict_required_status_checks_policy: Schema.optional(Schema.Boolean),
-  required_status_checks: Schema.Array(Schema.Struct({ context: Schema.String }))
-})
+const Parameters = Schema.Record(Schema.String, Schema.Unknown)
+
+const StatusChecks = Schema.StructWithRest(
+  Schema.Struct({
+    strict_required_status_checks_policy: Schema.optionalKey(Schema.Boolean),
+    required_status_checks: Schema.optionalKey(
+      Schema.Array(Schema.StructWithRest(Schema.Struct({ context: Schema.String }), [Parameters]))
+    )
+  }),
+  [Parameters]
+)
+
+const parameters = (rule: RulesetRule) =>
+  Option.getOrElse(Schema.decodeUnknownOption(Parameters)(rule.parameters), () => ({}))
+
+const statusChecks = (rule: RulesetRule) =>
+  Schema.decodeUnknownOption(StatusChecks)(rule.parameters)
 
 /**
- * What an existing ruleset lacks of {@link rulesetBody}; empty when it protects at least as much
- * (more approvals or more checks are kept).
+ * What an existing ruleset lacks of {@link rulesetBody}; empty when it protects `main` at least as
+ * much (more approvals, more checks, other rules are fine).
  */
 export const rulesetGaps = (
   ruleset: Ruleset,
-  requiredChecks: ReadonlyArray<string> | undefined
+  requiredChecks: ReadonlyArray<string> | undefined,
+  defaultBranch: string
 ) => {
   const rules = ruleset.rules ?? []
   const has = (type: string) => rules.some(rule => rule.type === type)
   const include = ruleset.conditions?.ref_name?.include ?? []
+  const exclude = ruleset.conditions?.ref_name?.exclude ?? []
+  const excluding = exclude.filter(pattern => coversMain(pattern, defaultBranch))
   const gaps: Array<string> = []
 
   if (ruleset.enforcement !== 'active') gaps.push(`enforcement ${ruleset.enforcement}`)
   if ((ruleset.target ?? 'branch') !== 'branch') gaps.push(`targets ${ruleset.target}`)
-  if (!['~DEFAULT_BRANCH', '~ALL', `refs/heads/${deployBranch}`].some(ref => include.includes(ref)))
-    gaps.push('not on the default branch')
+  if (!include.some(pattern => coversMain(pattern, defaultBranch))) gaps.push('does not cover main')
+  if (excluding.length > 0) gaps.push(`excludes main (${excluding.join(', ')})`)
   if ((ruleset.bypass_actors ?? []).length > 0) gaps.push('has bypass actors')
   if (!has('pull_request')) gaps.push('no pull request rule')
   if (!has('non_fast_forward')) gaps.push('allows force pushes')
@@ -205,8 +330,10 @@ export const rulesetGaps = (
   if (requiredChecks !== undefined) {
     const checks = rules
       .filter(rule => rule.type === 'required_status_checks')
-      .flatMap(rule => Option.toArray(Schema.decodeUnknownOption(StatusChecks)(rule.parameters)))
-    const contexts = checks.flatMap(check => check.required_status_checks.map(c => c.context))
+      .flatMap(rule => Option.toArray(statusChecks(rule)))
+    const contexts = checks.flatMap(check =>
+      (check.required_status_checks ?? []).map(entry => entry.context)
+    )
     const missing = requiredChecks.filter(check => !contexts.includes(check))
 
     if (missing.length > 0) gaps.push(`does not require ${missing.join(', ')}`)
@@ -218,6 +345,70 @@ export const rulesetGaps = (
   return gaps
 }
 
+/**
+ * The replacement for an existing ruleset, built from it: every other rule and stronger setting
+ * stays (more approvals and other pull request parameters, extra checks: the union), checks become
+ * strict, enforcement active, no bypass actors, `main` included and no longer excluded.
+ */
+export const rulesetReplacement = (
+  ruleset: Ruleset,
+  requiredChecks: ReadonlyArray<string> | undefined,
+  defaultBranch: string
+) => {
+  const rules = ruleset.rules ?? []
+  const refName = ruleset.conditions?.ref_name
+  const include = refName?.include ?? []
+  const has = (type: string) => rules.some(rule => rule.type === type)
+  const rebuilt = rules.map(rule => {
+    if (rule.type === 'pull_request') {
+      return { ...rule, parameters: { ...pullRequestDefaults, ...parameters(rule) } }
+    }
+
+    if (rule.type !== 'required_status_checks') return rule
+
+    const existing = Option.match(statusChecks(rule), {
+      onNone: () => [],
+      onSome: checks => checks.required_status_checks ?? []
+    })
+    const added = (requiredChecks ?? [])
+      .filter(check => !existing.some(entry => entry.context === check))
+      .map(check => ({ context: check }))
+
+    return {
+      ...rule,
+      parameters: {
+        ...parameters(rule),
+        strict_required_status_checks_policy: true,
+        required_status_checks: [...existing, ...added]
+      }
+    }
+  })
+
+  return {
+    name: ruleset.name,
+    target: 'branch',
+    enforcement: 'active',
+    bypass_actors: [],
+    conditions: {
+      ...ruleset.conditions,
+      ref_name: {
+        ...refName,
+        include: include.includes(deployRef) ? include : [...include, deployRef],
+        exclude: (refName?.exclude ?? []).filter(pattern => !coversMain(pattern, defaultBranch))
+      }
+    },
+    rules: [
+      ...rebuilt,
+      ...(has('deletion') ? [] : [{ type: 'deletion' }]),
+      ...(has('non_fast_forward') ? [] : [{ type: 'non_fast_forward' }]),
+      ...(has('pull_request') ? [] : [{ type: 'pull_request', parameters: pullRequestDefaults }]),
+      ...(has('required_status_checks') || requiredChecks === undefined
+        ? []
+        : [statusChecksRule(requiredChecks.map(check => ({ context: check })))])
+    ]
+  }
+}
+
 /** GitHub refuses rulesets (for example a private repository on a plan without them). */
 const refused = (error: FactoryError | ProviderError) =>
   Predicate.isTagged(error, 'ProviderError') && 'status' in error && error.status === 403
@@ -226,25 +417,26 @@ const protectionSteps = (requiredChecks: ReadonlyArray<string> | undefined) =>
   `require a pull request before merging (0 approvals)${requiredChecks === undefined ? '' : `, status checks ${requiredChecks.join(', ')} (up to date)`}, block force pushes and deletion`
 
 /**
- * A ruleset `main` on the default branch. Where GitHub refuses rulesets it leaves a `manual:`
- * line instead of failing the step.
+ * A ruleset `main` on `refs/heads/main`. Where GitHub refuses rulesets it leaves a `manual:` line
+ * instead of failing the step.
  */
 const ensureRuleset = (context: FactoryContext) =>
   Effect.gen(function* () {
     const repository = context.checkout.repository
     const requiredChecks = context.repoConfig.factory.github.requiredChecks
-    const body = rulesetBody(requiredChecks)
-    const description = `GitHub ruleset ${rulesetName} on the default branch`
+    const description = `GitHub ruleset ${rulesetName} on ${deployBranch}`
     const existing = (yield* listRulesets(repository)).find(ruleset => ruleset.name === rulesetName)
 
     if (existing === undefined) {
       yield* mutate(
         context,
         `create ${description}: ${protectionSteps(requiredChecks)}`,
-        createRuleset(repository, body)
+        createRuleset(repository, rulesetBody(requiredChecks))
       )
     } else {
-      const gaps = rulesetGaps(yield* getRuleset(repository, existing.id), requiredChecks)
+      const defaultBranch = yield* getDefaultBranch(repository)
+      const ruleset = yield* getRuleset(repository, existing.id)
+      const gaps = rulesetGaps(ruleset, requiredChecks, defaultBranch)
 
       if (gaps.length === 0) yield* matches(context, description)
       else {
@@ -253,8 +445,16 @@ const ensureRuleset = (context: FactoryContext) =>
         if (decision === 'overwrite') {
           yield* mutate(
             context,
-            `replace ${description}: ${protectionSteps(requiredChecks)}`,
-            updateRuleset(repository, existing.id, body)
+            `update ${description} (${gaps.join('; ')}), keeping its other rules and stronger settings`,
+            updateRuleset(
+              repository,
+              existing.id,
+              rulesetReplacement(ruleset, requiredChecks, defaultBranch)
+            )
+          )
+        } else {
+          yield* Console.log(
+            `  manual: ${description} ${gaps.join('; ')}; fix it by hand, or rerun --only github with --on-existing overwrite`
           )
         }
       }
@@ -276,8 +476,9 @@ const ensureRuleset = (context: FactoryContext) =>
 /**
  * A Cloudflare app's GitHub side (Alchemy deploys it from GitHub Actions on every push to `main`):
  * the `production` environment, deployable only from `main`, with the secrets the deploy reads
- * (the read-only 1Password service account, Cloudflare's token and account), and a ruleset that
- * protects `main`. The workflow files are the repository's own; this never touches them.
+ * (the read-only 1Password service account, Cloudflare's token and account) delivered only once it
+ * is verified main-only, and a ruleset that protects `main`. The workflow files are the
+ * repository's own; this never touches them.
  */
 export const githubStep = (context: FactoryContext) =>
   Effect.gen(function* () {
@@ -297,17 +498,13 @@ export const githubStep = (context: FactoryContext) =>
 
     const deployment = yield* Effect.result(
       Effect.gen(function* () {
-        const environmentExists = yield* ensureEnvironment(context)
+        if (!(yield* ensureEnvironment(context))) return
 
-        yield* ensureSecrets(
-          context,
-          [
-            { name: 'OP_SERVICE_ACCOUNT_TOKEN', value: platform.deploy.opServiceAccountToken },
-            { name: 'CLOUDFLARE_API_TOKEN', value: platform.deploy.cloudflareApiToken },
-            { name: 'CLOUDFLARE_ACCOUNT_ID', value: Redacted.make(cloudflare.accountId) }
-          ],
-          environmentExists
-        )
+        yield* ensureSecrets(context, [
+          { name: 'OP_SERVICE_ACCOUNT_TOKEN', value: platform.deploy.opServiceAccountToken },
+          { name: 'CLOUDFLARE_API_TOKEN', value: platform.deploy.cloudflareApiToken },
+          { name: 'CLOUDFLARE_ACCOUNT_ID', value: Redacted.make(cloudflare.accountId) }
+        ])
       })
     )
 

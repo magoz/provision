@@ -3,8 +3,9 @@ import { Data, Effect, FileSystem, Path, Predicate, Schema } from 'effect'
 
 /**
  * Factory steps in execution order. `--only` and `provision.factory.steps` select a subset of the
- * app's platform's steps (see `src/factory/platform.ts`): `github` is for Cloudflare apps only, and
- * `vercel`, `ai-gateway`, `r2`, and `domain` for Vercel apps only.
+ * app's platform's steps (see `src/factory/platform.ts`): `github` is for Cloudflare apps only,
+ * `vercel`, `r2`, and `domain` for Vercel apps only, and the rest (`ai-gateway` included) for
+ * both.
  */
 export const factorySteps = [
   'vercel',

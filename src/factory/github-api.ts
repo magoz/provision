@@ -62,7 +62,9 @@ const ghApi = (
 
       if (status === '404') return Option.none<unknown>()
 
-      const detail = ghMessage(result.stdout, result.stderr)
+      // A request with a body never repeats gh's output (it could echo the body).
+      const detail =
+        options.body === undefined ? ghMessage(result.stdout, result.stderr) : Option.none<string>()
 
       return yield* new ProviderError({
         message:
@@ -107,6 +109,8 @@ const repoPath = (repository: string) => `repos/${repository}`
 // ---------------------------------------------------------------------------
 
 const Environment = Schema.Struct({
+  can_admins_bypass: Schema.optional(Schema.Boolean),
+  protection_rules: Schema.optional(Schema.NullOr(Schema.Array(Schema.Unknown))),
   deployment_branch_policy: Schema.optional(
     Schema.NullOr(
       Schema.Struct({
@@ -118,6 +122,75 @@ const Environment = Schema.Struct({
 })
 
 export type GitHubEnvironment = typeof Environment.Type
+
+/** The protection rules an environment update can send back as they are. */
+const ProtectionRule = Schema.Union([
+  Schema.Struct({
+    type: Schema.Literal('required_reviewers'),
+    prevent_self_review: Schema.optional(Schema.Boolean),
+    reviewers: Schema.optional(
+      Schema.Array(
+        Schema.Struct({
+          type: Schema.Literals(['User', 'Team']),
+          reviewer: Schema.Struct({ id: Schema.Number })
+        })
+      )
+    )
+  }),
+  Schema.Struct({ type: Schema.Literal('wait_timer'), wait_timer: Schema.Number }),
+  Schema.Struct({ type: Schema.Literal('branch_policy') })
+])
+
+/** What an environment update sends: the branch policy, plus the protection it keeps. */
+export interface EnvironmentUpdate {
+  readonly wait_timer?: number
+  readonly prevent_self_review?: boolean
+  readonly reviewers?: ReadonlyArray<{ readonly type: 'User' | 'Team'; readonly id: number }>
+  readonly can_admins_bypass?: boolean
+  readonly deployment_branch_policy: {
+    readonly protected_branches: false
+    readonly custom_branch_policies: true
+  }
+}
+
+export const mainOnlyPolicy = { protected_branches: false, custom_branch_policies: true } as const
+
+/**
+ * The update that makes an environment deployable only from selected branches while keeping its
+ * protection: required reviewers (with self-review prevention), wait timer, and whether admins may
+ * bypass. `undefined` when a rule cannot be sent back exactly (a custom deployment protection
+ * rule, an unknown shape): updating it automatically could lose it.
+ */
+export const environmentUpdate = (
+  environment: GitHubEnvironment
+): EnvironmentUpdate | undefined => {
+  let update: EnvironmentUpdate = { deployment_branch_policy: mainOnlyPolicy }
+
+  for (const raw of environment.protection_rules ?? []) {
+    const rule = Schema.decodeUnknownOption(ProtectionRule)(raw)
+
+    if (Option.isNone(rule)) return undefined
+
+    if (rule.value.type === 'required_reviewers') {
+      update = {
+        ...update,
+        reviewers: (rule.value.reviewers ?? []).map(entry => ({
+          type: entry.type,
+          id: entry.reviewer.id
+        })),
+        ...(rule.value.prevent_self_review === undefined
+          ? {}
+          : { prevent_self_review: rule.value.prevent_self_review })
+      }
+    } else if (rule.value.type === 'wait_timer') {
+      update = { ...update, wait_timer: rule.value.wait_timer }
+    }
+  }
+
+  return environment.can_admins_bypass === undefined
+    ? update
+    : { ...update, can_admins_bypass: environment.can_admins_bypass }
+}
 
 export const getEnvironment = (repository: string, name: string) =>
   ghApi(
@@ -133,18 +206,25 @@ export const getEnvironment = (repository: string, name: string) =>
     )
   )
 
-/** Creates the environment, or limits an existing one, to custom deployment branch policies. */
-export const putEnvironment = (repository: string, name: string) =>
+/**
+ * Creates the environment, or updates an existing one, with `update` (see
+ * {@link environmentUpdate}; a new environment gets only the branch policy).
+ */
+export const putEnvironment = (repository: string, name: string, update: EnvironmentUpdate) =>
   ghApi(
     'GitHub environment update',
     `${repoPath(repository)}/environments/${encodeURIComponent(name)}`,
-    {
-      method: 'PUT',
-      body: {
-        deployment_branch_policy: { protected_branches: false, custom_branch_policies: true }
-      }
-    }
+    { method: 'PUT', body: update }
   ).pipe(Effect.flatMap(required('GitHub environment update')), Effect.asVoid)
+
+const Repository = Schema.Struct({ default_branch: Schema.String })
+
+export const getDefaultBranch = (repository: string) =>
+  ghApi('GitHub repository lookup', repoPath(repository)).pipe(
+    Effect.flatMap(required('GitHub repository lookup')),
+    Effect.flatMap(decode('GitHub repository lookup', Repository)),
+    Effect.map(found => found.default_branch)
+  )
 
 const BranchPolicies = Schema.Struct({
   branch_policies: Schema.Array(
@@ -210,13 +290,10 @@ export const setEnvironmentSecret = (
       { input: Redacted.value(value) }
     ).pipe(Effect.mapError(notStarted))
 
+    // gh's output is never repeated: it read the value from stdin.
     if (result.exitCode !== 0) {
-      const detail = ghMessage('', result.stderr)
-
       return yield* new ProviderError({
-        message:
-          `setting GitHub secret ${name} failed (gh exit ${result.exitCode})` +
-          Option.match(detail, { onNone: () => '', onSome: message => `: ${message}` })
+        message: `setting GitHub secret ${name} failed (gh exit ${result.exitCode}; gh's output is not shown because it may echo the value); check \`gh auth status\` and that you have admin access to ${repository}`
       })
     }
   })
@@ -231,6 +308,17 @@ const RulesetSummary = Schema.Struct({
   source_type: Schema.optional(Schema.String)
 })
 
+const keepRest = [Schema.Record(Schema.String, Schema.Unknown)] as const
+
+/** One rule; `parameters` and anything else are kept as they are. */
+const RulesetRule = Schema.StructWithRest(
+  Schema.Struct({ type: Schema.String, parameters: Schema.optionalKey(Schema.Unknown) }),
+  keepRest
+)
+
+export type RulesetRule = typeof RulesetRule.Type
+
+/** A ruleset as GitHub returns it, decoded as far as checking and rebuilding it needs. */
 export const Ruleset = Schema.Struct({
   id: Schema.Number,
   name: Schema.String,
@@ -239,23 +327,23 @@ export const Ruleset = Schema.Struct({
   bypass_actors: Schema.optional(Schema.NullOr(Schema.Array(Schema.Unknown))),
   conditions: Schema.optional(
     Schema.NullOr(
-      Schema.Struct({
-        ref_name: Schema.optional(
-          Schema.Struct({
-            include: Schema.optional(Schema.Array(Schema.String)),
-            exclude: Schema.optional(Schema.Array(Schema.String))
-          })
-        )
-      })
-    )
-  ),
-  rules: Schema.optional(
-    Schema.NullOr(
-      Schema.Array(
-        Schema.Struct({ type: Schema.String, parameters: Schema.optional(Schema.Unknown) })
+      Schema.StructWithRest(
+        Schema.Struct({
+          ref_name: Schema.optionalKey(
+            Schema.StructWithRest(
+              Schema.Struct({
+                include: Schema.optionalKey(Schema.Array(Schema.String)),
+                exclude: Schema.optionalKey(Schema.Array(Schema.String))
+              }),
+              keepRest
+            )
+          )
+        }),
+        keepRest
       )
     )
-  )
+  ),
+  rules: Schema.optional(Schema.NullOr(Schema.Array(RulesetRule)))
 })
 
 export type Ruleset = typeof Ruleset.Type

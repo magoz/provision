@@ -14,19 +14,27 @@ export interface FakeVercelProject {
 /** Vercel's region for a project created without one. */
 export const vercelDefaultRegion = 'iad1'
 
-/** A 1Password item as `op item get --format json` shows it (the fields delivery reads). */
+export interface FakeOpField {
+  id: string
+  type: string
+  label: string
+  value: string
+  /** Built-in fields only (`USERNAME`, `PASSWORD`, `NOTES`). */
+  purpose?: string
+  section?: { id: string; label?: string }
+  /** Every other property, kept through edits as `op` keeps them. */
+  extra?: Record<string, unknown>
+}
+
+/** A 1Password item as `op item get --format json` shows it. */
 export interface FakeOpItem {
   id: string
   title: string
   category: string
   sections: Array<{ id: string; label: string }>
-  fields: Array<{
-    id: string
-    type: string
-    label: string
-    value: string
-    section?: { id: string; label?: string }
-  }>
+  fields: Array<FakeOpField>
+  /** Every other top-level property (files, urls, tags, …), kept through edits. */
+  extra?: Record<string, unknown>
 }
 
 export interface FakeGitHubEnvironment {
@@ -34,6 +42,12 @@ export interface FakeGitHubEnvironment {
   branchPolicies: Array<{ id: number; name: string; type: string }>
   /** Secret values by name (GitHub itself only ever returns the names). */
   secrets: Map<string, string>
+  reviewers?: Array<{ type: 'User' | 'Team'; id: number }>
+  preventSelfReview?: boolean
+  waitTimer?: number
+  canAdminsBypass?: boolean
+  /** A custom deployment protection rule (an app's), which no update can send back. */
+  customRule?: boolean
 }
 
 /**
@@ -91,12 +105,19 @@ export interface FakeWorld {
     readonly items: Array<{ vault: string; item: FakeOpItem }>
     /** When set, creating or editing an item is refused, as for a read-only service account. */
     readOnly: boolean
+    /** When set, a refused write's stderr echoes what it was given (values included). */
+    echoInput: boolean
+    /** When set, writes report success but keep nothing. */
+    dropWrites: boolean
   }
   readonly github: {
     readonly environments: Map<string, FakeGitHubEnvironment>
     readonly rulesets: Array<{ id: number; body: unknown }>
     /** When set, every ruleset call is refused (403), as on a plan without rulesets. */
     refuseRulesets: boolean
+    defaultBranch: string
+    /** When set, `gh secret set` fails, echoing the value it read on stderr. */
+    failSecrets: boolean
   }
 }
 
@@ -116,8 +137,20 @@ export const makeWorld = (): FakeWorld => ({
   resend: { keys: [], created: [] },
   upstash: { teams: [] },
   reports: { tokens: [] },
-  onepassword: { vaults: new Set(['acme-dev', 'acme-prod']), items: [], readOnly: false },
-  github: { environments: new Map(), rulesets: [], refuseRulesets: false }
+  onepassword: {
+    vaults: new Set(['acme-dev', 'acme-prod']),
+    items: [],
+    readOnly: false,
+    echoInput: false,
+    dropWrites: false
+  },
+  github: {
+    environments: new Map(),
+    rulesets: [],
+    refuseRulesets: false,
+    defaultBranch: 'main',
+    failSecrets: false
+  }
 })
 
 let counter = 0
@@ -365,6 +398,16 @@ const flag = (args: ReadonlyArray<string>, name: string) => {
 
 const records = (value: unknown): ReadonlyArray<unknown> => (Array.isArray(value) ? value : [])
 
+/** The properties of `value` other than `known`, as `op` keeps them. */
+const extraOf = (value: unknown, known: ReadonlyArray<string>) =>
+  Predicate.isObject(value)
+    ? Object.fromEntries(Object.entries(value).filter(([key]) => !known.includes(key)))
+    : {}
+
+const fieldKeys = ['id', 'type', 'label', 'value', 'purpose', 'section']
+
+const itemKeys = ['id', 'title', 'category', 'sections', 'fields', 'vault']
+
 /** Reads an `op` item template (the shape `op item create` and `op item edit` accept). */
 const parseOpItem = (input: string, id: string, fallbackTitle: string): FakeOpItem => {
   const body: unknown = JSON.parse(input)
@@ -378,22 +421,37 @@ const parseOpItem = (input: string, id: string, fallbackTitle: string): FakeOpIt
     title: text(body, 'title') || fallbackTitle,
     category: text(body, 'category'),
     sections,
+    extra: extraOf(body, itemKeys),
     fields: records(field(body, 'fields')).map(entry => {
       const sectionId = text(field(entry, 'section'), 'id')
       const label = sections.find(section => section.id === sectionId)?.label
+      const purpose = text(entry, 'purpose')
 
       return {
         id: text(entry, 'id'),
         type: text(entry, 'type'),
         label: text(entry, 'label'),
         value: text(entry, 'value'),
+        ...(purpose === '' ? {} : { purpose }),
         ...(sectionId === ''
           ? {}
-          : { section: { id: sectionId, ...(label === undefined ? {} : { label }) } })
+          : { section: { id: sectionId, ...(label === undefined ? {} : { label }) } }),
+        extra: extraOf(entry, fieldKeys)
       }
     })
   }
 }
+
+/** The item as `op item get --format json` prints it. */
+const showOpItem = (item: FakeOpItem, vault: string) => ({
+  ...item.extra,
+  id: item.id,
+  title: item.title,
+  category: item.category,
+  vault: { id: `vault-${vault}`, name: vault },
+  sections: item.sections,
+  fields: item.fields.map(({ extra, ...entry }) => ({ ...extra, ...entry }))
+})
 
 const onePassword = (world: FakeWorld, invocation: Invocation): ScriptResult => {
   const [noun, verb, target] = invocation.args
@@ -416,27 +474,31 @@ const onePassword = (world: FakeWorld, invocation: Invocation): ScriptResult => 
       ? opError(
           `"${target}" isn't an item in the "${vault}" vault. Specify the item with its UUID, name, or domain.`
         )
-      : ok({ ...found.item, vault: { id: `vault-${vault}`, name: vault } })
+      : ok(showOpItem(found.item, vault))
   }
 
   if (world.onepassword.readOnly) {
-    return opError("You don't have permission to perform this action. (403) Forbidden (Item Write)")
+    return opError(
+      `You don't have permission to perform this action. (403) Forbidden (Item Write)${world.onepassword.echoInput ? ` ${invocation.input ?? ''}` : ''}`
+    )
   }
 
   if (verb === 'create' && target === '--vault') {
     const item = parseOpItem(invocation.input ?? '{}', nextId('opitem'), '')
     world.mutations.push(`op item create ${vault}/${item.title}`)
-    world.onepassword.items.push({ vault, item })
 
-    return ok(item)
+    if (!world.onepassword.dropWrites) world.onepassword.items.push({ vault, item })
+
+    return ok(showOpItem(item, vault))
   }
 
   if (verb === 'edit' && found !== undefined) {
     const item = parseOpItem(invocation.input ?? '{}', found.item.id, found.item.title)
     world.mutations.push(`op item edit ${vault}/${item.title}`)
-    found.item = item
 
-    return ok(item)
+    if (!world.onepassword.dropWrites) found.item = item
+
+    return ok(showOpItem(item, vault))
   }
 
   return opError(`unexpected op ${invocation.args.join(' ')}`)
@@ -466,7 +528,7 @@ export const addOpItem = (
       category: 'SERVER',
       sections: [{ id: 'hand', label: 'Hand made' }],
       fields: [
-        { id: 'password', type: 'CONCEALED', label: 'password', value: '' },
+        { id: 'password', type: 'CONCEALED', purpose: 'PASSWORD', label: 'password', value: '' },
         ...Object.entries(values).map(([label, value]) => ({
           id: `hand-${label}`,
           type: 'CONCEALED',
@@ -498,6 +560,10 @@ const gitHub = (world: FakeWorld, invocation: Invocation): ScriptResult => {
 
     if (environment === undefined) return { exitCode: 1, stderr: 'HTTP 404: Not Found' }
 
+    if (world.github.failSecrets) {
+      return { exitCode: 1, stderr: `failed to set secret ${name} to ${invocation.input ?? ''}` }
+    }
+
     world.mutations.push(`gh secret set ${name}`)
     environment.secrets.set(name, invocation.input ?? '')
 
@@ -512,6 +578,8 @@ const gitHub = (world: FakeWorld, invocation: Invocation): ScriptResult => {
   const path = url.pathname.replace(/^\/repos\/[^/]+\/[^/]+/, '')
 
   if (method !== 'GET') world.mutations.push(`gh ${method} ${path}`)
+
+  if (path === '' && method === 'GET') return ok({ default_branch: world.github.defaultBranch })
 
   const environmentMatch = /^\/environments\/([^/]+)(.*)$/.exec(path)
 
@@ -534,6 +602,23 @@ const gitHub = (world: FakeWorld, invocation: Invocation): ScriptResult => {
               protected_branches: field(policy, 'protected_branches') === true,
               custom_branch_policies: field(policy, 'custom_branch_policies') === true
             }
+      // Worst case, unverified: a PUT resets every protection setting it leaves out, so the
+      // tests prove provision sends back what it keeps.
+      const reviewers = records(field(body, 'reviewers')).flatMap(
+        (reviewer): Array<{ type: 'User' | 'Team'; id: number }> => {
+          const type = text(reviewer, 'type')
+          const id = field(reviewer, 'id')
+
+          if (typeof id !== 'number') return []
+
+          return type === 'User' ? [{ type, id }] : type === 'Team' ? [{ type, id }] : []
+        }
+      )
+      const waitTimer = field(body, 'wait_timer')
+      updated.reviewers = reviewers
+      updated.preventSelfReview = field(body, 'prevent_self_review') === true
+      updated.waitTimer = typeof waitTimer === 'number' ? waitTimer : 0
+      updated.canAdminsBypass = field(body, 'can_admins_bypass') !== false
       world.github.environments.set(name, updated)
 
       return ok({ name, deployment_branch_policy: updated.policy })
@@ -541,7 +626,35 @@ const gitHub = (world: FakeWorld, invocation: Invocation): ScriptResult => {
 
     if (environment === undefined) return ghStatus(404, 'Not Found')
 
-    if (rest === '') return ok({ name, deployment_branch_policy: environment.policy })
+    if (rest === '') {
+      return ok({
+        name,
+        can_admins_bypass: environment.canAdminsBypass ?? true,
+        protection_rules: [
+          ...((environment.reviewers ?? []).length > 0 || environment.preventSelfReview === true
+            ? [
+                {
+                  id: 1,
+                  type: 'required_reviewers',
+                  prevent_self_review: environment.preventSelfReview ?? false,
+                  reviewers: (environment.reviewers ?? []).map(reviewer => ({
+                    type: reviewer.type,
+                    reviewer: { id: reviewer.id, login: `reviewer-${reviewer.id}` }
+                  }))
+                }
+              ]
+            : []),
+          ...((environment.waitTimer ?? 0) > 0
+            ? [{ id: 2, type: 'wait_timer', wait_timer: environment.waitTimer }]
+            : []),
+          ...(environment.policy === null ? [] : [{ id: 3, type: 'branch_policy' }]),
+          ...(environment.customRule === true
+            ? [{ id: 4, type: 'custom', app: { id: 9, slug: 'acme-gate' } }]
+            : [])
+        ],
+        deployment_branch_policy: environment.policy
+      })
+    }
 
     if (rest === '/deployment-branch-policies' && method === 'GET') {
       return ok({
@@ -773,8 +886,16 @@ const neon = (world: FakeWorld, method: string, url: URL, body: unknown) => {
 
   if (rest === '/connection_uri') {
     const pooled = url.searchParams.get('pooled') === 'true'
+    const target = project.branches.find(
+      candidate => candidate.id === url.searchParams.get('branch_id')
+    )
 
-    return json({ uri: `postgres://${project.name}${pooled ? '-pooler' : ''}/neondb` })
+    if (target === undefined) return notFound()
+
+    // A non-default branch's URL names it, so tests can tell which branch a URL came from.
+    return json({
+      uri: `postgres://${project.name}${pooled ? '-pooler' : ''}/neondb${target.default ? '' : `?branch=${target.name}`}`
+    })
   }
 
   return notFound()

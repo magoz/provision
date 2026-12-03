@@ -10,8 +10,13 @@ import { opEnvironment, type OpAuthSource } from './op-credential.ts'
  * The 1Password items a Cloudflare app's values go to (`<dev_vault>/<repo>-dev` and
  * `<prod_vault>/<repo>-prod`): one Server item per project and stage whose field titles are the
  * variable names, read by `provision env` (`provision.env`) and by Alchemy at deploy. Written with
- * `op` and the factory's own 1Password credential; item JSON (values included) goes through stdin,
- * never argv. Fields and items are never deleted.
+ * `op` and the factory's own 1Password credential. Fields and items are never deleted.
+ *
+ * Item JSON (values included) goes through stdin, never argv, as `op` documents: `op item edit
+ * <item>` reads an edited `op item get --format json` result piped to it ("You can also edit an
+ * item using piped input: cat updatedLogin.json | op item edit oldLogin"), and `op item create -`
+ * reads an item template from stdin ("op item template get Login | op item create --vault
+ * personal -"). No temporary file is needed.
  */
 
 export interface ItemLocation {
@@ -35,9 +40,18 @@ export interface ItemWriter {
   readonly lock: Semaphore.Semaphore
 }
 
-/** The variables an item holds (non-empty fields titled as a variable); values are not kept. */
+/** The field types `provision env` reads as values: text and concealed. */
+const usableTypes = new Set(['STRING', 'CONCEALED'])
+
+/** What an item holds, by variable name; values are not kept. */
 export interface DeliveryItem {
+  /** Non-empty text or concealed fields titled as a variable. */
   readonly variables: ReadonlySet<string>
+  /**
+   * Variables whose field no step may write: one of a type `provision env` does not read, or
+   * several fields with that name. Each says why (names and types only).
+   */
+  readonly blocked: ReadonlyMap<string, string>
 }
 
 /** One value to write: `text` for plain values, `concealed` for secrets. */
@@ -49,7 +63,10 @@ export interface ItemValue {
 
 const rest = [Schema.Record(Schema.String, Schema.Unknown)] as const
 
-/** `op` item JSON, decoded only as far as edits need; every other property is kept as is. */
+/**
+ * `op` item JSON, decoded only as far as edits need; every other property (files, URLs, tags,
+ * built-in fields and their `purpose`, anything newer) is kept as is.
+ */
 const OpSection = Schema.StructWithRest(
   Schema.Struct({
     id: Schema.optionalKey(Schema.String),
@@ -62,6 +79,7 @@ const OpField = Schema.StructWithRest(
   Schema.Struct({
     id: Schema.optionalKey(Schema.String),
     type: Schema.optionalKey(Schema.String),
+    purpose: Schema.optionalKey(Schema.String),
     label: Schema.optionalKey(Schema.String),
     value: Schema.optionalKey(Schema.String),
     section: Schema.optionalKey(OpSection)
@@ -111,24 +129,54 @@ const accessHint = (writer: ItemWriter, vault: string, write: boolean) => {
   }
 }
 
-const opFailure = (
+/** `op`'s reason with every value just written removed (it should never echo one; never trust it). */
+const scrubbed = (stderr: string, written: ReadonlyArray<ItemValue>) => {
+  const reason = opErrorMessage(stderr)
+
+  if (reason === undefined) return undefined
+
+  return written
+    .map(value => Redacted.value(value.value))
+    .filter(value => value !== '')
+    .reduce((text, value) => text.replaceAll(value, '[value]'), reason)
+}
+
+/** A failed read; `op`'s reason is kept (scrubbed of `written`: a read right after a write). */
+const readFailure = (
   writer: ItemWriter,
-  action: string,
   location: ItemLocation,
-  write: boolean,
-  result: { readonly exitCode: number; readonly stderr: string }
+  result: { readonly exitCode: number; readonly stderr: string },
+  written: ReadonlyArray<ItemValue>
 ) => {
-  const reason = opErrorMessage(result.stderr)
+  const reason = scrubbed(result.stderr, written)
 
   return factoryError(
-    `cannot ${action} ${describeItem(location)} (op exit ${result.exitCode}${reason === undefined ? '' : `: ${reason}`}); ${accessHint(writer, location.vault, write)}`
+    `cannot read ${describeItem(location)} (op exit ${result.exitCode}${reason === undefined ? '' : `: ${reason}`}); ${accessHint(writer, location.vault, false)}`
   )
 }
+
+/**
+ * A failed create or edit: stdin held the values, so `op`'s own output is never repeated; only the
+ * operation, the exit status, and what to check.
+ */
+const writeFailure = (
+  writer: ItemWriter,
+  action: 'create' | 'write',
+  location: ItemLocation,
+  exitCode: number
+) =>
+  factoryError(
+    `cannot ${action} ${describeItem(location)} (op exit ${exitCode}; op's output is not shown because it may echo values); ${accessHint(writer, location.vault, true)}`
+  )
 
 const notStarted = () => factoryError('1Password CLI (op) could not be started')
 
 /** The item's JSON (values revealed; never printed), or `None` when the vault has no such item. */
-const readItemJson = (writer: ItemWriter, location: ItemLocation) =>
+const readItemJson = (
+  writer: ItemWriter,
+  location: ItemLocation,
+  written: ReadonlyArray<ItemValue> = []
+) =>
   Effect.gen(function* () {
     const result = yield* capture(
       'op',
@@ -151,7 +199,7 @@ const readItemJson = (writer: ItemWriter, location: ItemLocation) =>
       return Option.none<string>()
     }
 
-    return yield* opFailure(writer, 'read', location, false, result)
+    return yield* readFailure(writer, location, result, written)
   })
 
 const parseItem = (location: ItemLocation, json: string) =>
@@ -162,29 +210,49 @@ const parseItem = (location: ItemLocation, json: string) =>
   )
 
 /**
- * The item's variable fields by name. Two fields with one name fail, as in `provision env`: there
- * is no right one to write.
+ * The item's variable fields by name, each with every field of that title. Built-in fields (those
+ * with a `purpose`: username, password, notes) are not variables.
  */
-const variableFields = (location: ItemLocation, item: OpItem) =>
-  Effect.gen(function* () {
-    const byName = new Map<string, OpField>()
+const variableFields = (item: OpItem) => {
+  const byName = new Map<string, Array<OpField>>()
 
-    for (const field of item.fields ?? []) {
-      const label = field.label ?? ''
+  for (const field of item.fields ?? []) {
+    const label = field.label ?? ''
 
-      if (!envKeyPattern.test(label)) continue
+    if (field.purpose !== undefined || !envKeyPattern.test(label)) continue
 
-      if (byName.has(label)) {
-        return yield* factoryError(
-          `${describeItem(location)} has more than one ${label} field; keep one and rerun`
-        )
-      }
+    byName.set(label, [...(byName.get(label) ?? []), field])
+  }
 
-      byName.set(label, field)
-    }
+  return byName
+}
 
-    return byName
-  })
+/** Why no step may write `name`'s field, if so (names and types only, never values). */
+const blockReason = (name: string, fields: ReadonlyArray<OpField>) => {
+  const [field, ...others] = fields
+
+  if (others.length > 0) return `has ${fields.length} fields named ${name}; keep one by hand`
+
+  const type = field?.type ?? 'unknown'
+
+  return usableTypes.has(type)
+    ? undefined
+    : `field ${name} has type ${type}, which provision env does not read; change it to text or concealed by hand (provision never retypes a field)`
+}
+
+const describeVariables = (item: OpItem): DeliveryItem => {
+  const variables = new Set<string>()
+  const blocked = new Map<string, string>()
+
+  for (const [name, fields] of variableFields(item)) {
+    const reason = blockReason(name, fields)
+
+    if (reason !== undefined) blocked.set(name, reason)
+    else if ((fields[0]?.value ?? '') !== '') variables.add(name)
+  }
+
+  return { variables, blocked }
+}
 
 /** Reads an item's variables; `None` when it does not exist yet. */
 export const readDeliveryItem = (writer: ItemWriter, location: ItemLocation) =>
@@ -193,26 +261,36 @@ export const readDeliveryItem = (writer: ItemWriter, location: ItemLocation) =>
 
     if (Option.isNone(json)) return Option.none<DeliveryItem>()
 
-    const fields = yield* variableFields(location, yield* parseItem(location, json.value))
-    const variables = new Set(
-      [...fields].filter(([, field]) => (field.value ?? '') !== '').map(([name]) => name)
-    )
-
-    return Option.some<DeliveryItem>({ variables })
+    return Option.some(describeVariables(yield* parseItem(location, json.value)))
   })
+
+const fieldType = (value: ItemValue) => (value.concealed ? 'CONCEALED' : 'STRING')
 
 const newField = (value: ItemValue, sectionId: string): OpField => ({
   id: fieldId(),
-  type: value.concealed ? 'CONCEALED' : 'STRING',
+  type: fieldType(value),
   label: value.key,
   value: Redacted.value(value.value),
   section: { id: sectionId }
 })
 
-/** The item with `values` set: existing fields keep their id and section, new ones are added. */
+/**
+ * The item with `values` set: existing fields keep their id, section, and everything else, new ones
+ * are added, every other property of the item is kept. A value whose field is blocked (another
+ * type, or several fields of that name) is refused, never retyped.
+ */
 const mergeItem = (location: ItemLocation, item: OpItem, values: ReadonlyArray<ItemValue>) =>
   Effect.gen(function* () {
-    const existing = yield* variableFields(location, item)
+    const existing = variableFields(item)
+
+    for (const value of values) {
+      const reason = blockReason(value.key, existing.get(value.key) ?? [])
+
+      if (existing.has(value.key) && reason !== undefined) {
+        return yield* factoryError(`${describeItem(location)} ${reason}`)
+      }
+    }
+
     const sections = item.sections ?? []
     const section =
       sections.find(candidate => candidate.label === sectionLabel) ??
@@ -222,15 +300,9 @@ const mergeItem = (location: ItemLocation, item: OpItem, values: ReadonlyArray<I
     const sectionId = section.id ?? 'environment'
     const added = values.filter(value => !existing.has(value.key))
     const fields = (item.fields ?? []).map(field => {
-      const value = values.find(candidate => existing.get(candidate.key) === field)
+      const value = values.find(candidate => existing.get(candidate.key)?.[0] === field)
 
-      return value === undefined
-        ? field
-        : {
-            ...field,
-            type: value.concealed ? 'CONCEALED' : 'STRING',
-            value: Redacted.value(value.value)
-          }
+      return value === undefined ? field : { ...field, value: Redacted.value(value.value) }
     })
 
     return {
@@ -241,8 +313,42 @@ const mergeItem = (location: ItemLocation, item: OpItem, values: ReadonlyArray<I
   })
 
 /**
- * Sets `values` in the item, creating it (a Server item) when it does not exist. Under the run's
- * lock it reads the item again first, so concurrent steps never overwrite each other's fields.
+ * Reads the item back and checks every written field holds its value (compared in memory, never
+ * printed), so a write `op` reported but did not keep fails before anything depends on it (a
+ * rotation deletes the previous key only after this).
+ */
+const verifyWritten = (
+  writer: ItemWriter,
+  location: ItemLocation,
+  values: ReadonlyArray<ItemValue>
+) =>
+  Effect.gen(function* () {
+    const json = yield* readItemJson(writer, location, values)
+    const fields = Option.isNone(json)
+      ? new Map<string, Array<OpField>>()
+      : variableFields(yield* parseItem(location, json.value))
+    const lost = values.filter(value => {
+      const [field, ...others] = fields.get(value.key) ?? []
+
+      return (
+        field === undefined ||
+        others.length > 0 ||
+        field.value !== Redacted.value(value.value) ||
+        !usableTypes.has(field.type ?? '')
+      )
+    })
+
+    if (lost.length > 0) {
+      return yield* factoryError(
+        `${describeItem(location)} does not hold what was just written to ${lost.map(value => value.key).join(', ')}; check the item in 1Password, then rerun`
+      )
+    }
+  })
+
+/**
+ * Sets `values` in the item, creating it (a Server item) when it does not exist, then verifies
+ * them. Under the run's lock it reads the item again first, so concurrent steps never overwrite
+ * each other's fields.
  */
 export const writeDeliveryItem = (
   writer: ItemWriter,
@@ -268,22 +374,24 @@ export const writeDeliveryItem = (
         ).pipe(Effect.mapError(notStarted))
 
         if (created.exitCode !== 0) {
-          return yield* opFailure(writer, 'create', location, true, created)
+          return yield* writeFailure(writer, 'create', location, created.exitCode)
         }
 
         yield* Console.log(`  created ${describeItem(location)}`)
+      } else {
+        const item = yield* parseItem(location, json.value)
+        const merged = yield* mergeItem(location, item, values)
+        const edited = yield* capture(
+          'op',
+          opArgs(writer, ['item', 'edit', item.id, '--vault', location.vault]),
+          opOptions(writer, JSON.stringify(merged))
+        ).pipe(Effect.mapError(notStarted))
 
-        return
+        if (edited.exitCode !== 0) {
+          return yield* writeFailure(writer, 'write', location, edited.exitCode)
+        }
       }
 
-      const item = yield* parseItem(location, json.value)
-      const merged = yield* mergeItem(location, item, values)
-      const edited = yield* capture(
-        'op',
-        opArgs(writer, ['item', 'edit', item.id, '--vault', location.vault]),
-        opOptions(writer, JSON.stringify(merged))
-      ).pipe(Effect.mapError(notStarted))
-
-      if (edited.exitCode !== 0) return yield* opFailure(writer, 'write', location, true, edited)
+      yield* verifyWritten(writer, location, values)
     })
   )

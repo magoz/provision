@@ -2,6 +2,7 @@ import { format } from 'node:util'
 import { Console, Effect, Option, Ref, Result, Semaphore } from 'effect'
 import { Command, Flag } from 'effect/cli'
 import { resolveAppDirectory } from '../env/paths.ts'
+import { withCheckoutLock } from '../shared/checkout-lock.ts'
 import { resolveWorkspace } from '../shared/git.ts'
 import { factorySteps, readRepoConfig, type FactoryStep } from '../shared/repo-config.ts'
 import { sandboxProfileKeys } from '../shared/sandbox-profile.ts'
@@ -24,6 +25,7 @@ import { decodeCredentials, readItemFields, type FactoryCredentials } from './on
 import { resolveOpAuth, type OpAuthSource } from './op-credential.ts'
 import { resolveFactoryPlatform, selectSteps } from './platform.ts'
 import { readRegistry, type FactoryEntry, type Registry } from './registry.ts'
+import { refuseOverlaps } from './outputs.ts'
 import { importFromVercel, importSources, type ImportSource } from './vercel-import.ts'
 import { aiGatewayStep } from './steps/ai-gateway.ts'
 import { domainStep } from './steps/domain.ts'
@@ -242,7 +244,7 @@ const devValuesFollowUp = (context: FactoryContext) => {
     declared.item === location.item
     ? Option.none<string>()
     : Option.some(
-        `manual: set package.json "provision.env" to "${expected}"${declared === undefined ? '' : ` (now ${declared.reference})`} so provision env pulls the development item`
+        `manual: set package.json "provision.env" to "${expected}"${declared === undefined ? '' : ` (now ${declared.reference}; vaults and items are compared by name)`} so provision env pulls the development item`
       )
 }
 
@@ -259,7 +261,8 @@ export const runFactory = (options: FactoryOptions) =>
 
     const repoConfig = yield* readRepoConfig(workspace.root)
     const app = yield* resolveAppDirectory(workspace.root, repoConfig.appDir)
-    const detected = yield* resolveFactoryPlatform(workspace.root, repoConfig, app.directory)
+    const resolved = yield* resolveFactoryPlatform(workspace.root, repoConfig, app.directory)
+    const detected = resolved.platform
     const selected = yield* selectSteps(detected.kind, repoConfig.factory.steps, options.only)
 
     if (Option.isSome(options.importFrom) && detected.kind !== 'cloudflare') {
@@ -287,83 +290,103 @@ export const runFactory = (options: FactoryOptions) =>
 
     const secrets = yield* parseSecretSpecs(options.secret)
 
-    const factory = yield* selectFactory(yield* readRegistry, options.factory, owner)
+    // Everything from here reads and writes provider state: a run that changes it holds the
+    // checkout lock (as env and retire do), so two factory runs never interleave their writes.
+    const apply = Effect.gen(function* () {
+      const factory = yield* selectFactory(yield* readRegistry, options.factory, owner)
 
-    if (factory.credentials.githubOwner !== owner) {
-      return yield* factoryError(
-        `factory ${factory.name} serves GitHub owner ${factory.credentials.githubOwner}, not ${owner}`
+      if (factory.credentials.githubOwner !== owner) {
+        return yield* factoryError(
+          `factory ${factory.name} serves GitHub owner ${factory.credentials.githubOwner}, not ${owner}`
+        )
+      }
+
+      const overlap = refuseOverlaps({
+        platform: detected.kind,
+        steps: selected,
+        secrets,
+        senderKnown:
+          emailFrom !== undefined || factory.credentials.resend?.sendingDomain !== undefined
+      })
+
+      if (overlap !== undefined) return yield* overlap
+
+      const names = { project: name, development: `${name}-dev`, production: `${name}-prod` }
+      const platform =
+        detected.kind === 'cloudflare'
+          ? yield* cloudflarePlatform(factory, detected.evidence, names)
+          : detected
+
+      const base: FactoryContext = {
+        factory: factory.name,
+        credentials: factory.credentials,
+        platform,
+        checkout: { root: workspace.root, owner, name, repository: workspace.repository },
+        repoConfig,
+        appDirectory: app.directory,
+        domain,
+        senderName: Option.getOrElse(options.senderName, () => name),
+        emailFrom,
+        neonParentBranch: Option.getOrUndefined(options.neonParentBranch),
+        secrets,
+        dryRun: options.dryRun,
+        onExisting: options.onExisting,
+        localEnvKeys: yield* Ref.make<ReadonlySet<string>>(new Set()),
+        names
+      }
+
+      yield* Console.log(
+        `provision factory: ${workspace.repository} with factory ${factory.name}` +
+          `${options.dryRun ? ' (dry run: nothing is changed)' : ''}\n` +
+          Option.match(resolved.notice, {
+            onNone: () => '',
+            onSome: notice => `  notice: ${notice}\n`
+          }) +
+          (platform.kind === 'cloudflare'
+            ? `  platform: cloudflare (${platform.evidence}); values go to ${describeItem(platform.items.development.location)} and ${describeItem(platform.items.production.location)}\n`
+            : '') +
+          `  steps: ${selected.join(', ')}`
       )
-    }
 
-    const names = { project: name, development: `${name}-dev`, production: `${name}-prod` }
-    const platform =
-      detected.kind === 'cloudflare'
-        ? yield* cloudflarePlatform(factory, detected.evidence, names)
-        : detected
+      // An import runs before the steps, so they find (and keep) what it brought over.
+      const context: FactoryContext =
+        platform.kind === 'cloudflare' && Option.isSome(options.importFrom)
+          ? {
+              ...base,
+              platform: yield* Console.log('\n[import from vercel]').pipe(
+                Effect.andThen(importFromVercel(base, platform))
+              )
+            }
+          : base
 
-    const base: FactoryContext = {
-      factory: factory.name,
-      credentials: factory.credentials,
-      platform,
-      checkout: { root: workspace.root, owner, name, repository: workspace.repository },
-      repoConfig,
-      appDirectory: app.directory,
-      domain,
-      senderName: Option.getOrElse(options.senderName, () => name),
-      emailFrom,
-      neonParentBranch: Option.getOrUndefined(options.neonParentBranch),
-      secrets,
-      dryRun: options.dryRun,
-      onExisting: options.onExisting,
-      localEnvKeys: yield* Ref.make<ReadonlySet<string>>(new Set()),
-      names
-    }
+      // Every other step needs the Vercel project, so `vercel` runs alone first.
+      if (selected.includes('vercel')) yield* runStep('vercel', context)
 
-    yield* Console.log(
-      `provision factory: ${workspace.repository} with factory ${factory.name}` +
-        `${options.dryRun ? ' (dry run: nothing is changed)' : ''}\n` +
-        (platform.kind === 'cloudflare'
-          ? `  platform: cloudflare (${platform.evidence}); values go to ${describeItem(platform.items.development.location)} and ${describeItem(platform.items.production.location)}\n`
-          : '') +
-        `  steps: ${selected.join(', ')}`
-    )
-
-    // An import runs before the steps, so they find (and keep) what it brought over.
-    const context: FactoryContext =
-      platform.kind === 'cloudflare' && Option.isSome(options.importFrom)
-        ? {
-            ...base,
-            platform: yield* Console.log('\n[import from vercel]').pipe(
-              Effect.andThen(importFromVercel(base, platform))
-            )
-          }
-        : base
-
-    // Every other step needs the Vercel project, so `vercel` runs alone first.
-    if (selected.includes('vercel')) yield* runStep('vercel', context)
-
-    const results = yield* Effect.forEach(
-      selected.filter(step => step !== 'vercel'),
-      step => runStep(step, context).pipe(Effect.result),
-      { concurrency: 'unbounded' }
-    )
-    const failed = results.flatMap(result => (Result.isFailure(result) ? [result.failure] : []))
-
-    if (failed.length === 1 && failed[0] !== undefined) return yield* failed[0]
-    if (failed.length > 1) {
-      return yield* factoryError(
-        `${failed.length} steps failed: ${failed.map(error => error.message).join('; ')}`
+      const results = yield* Effect.forEach(
+        selected.filter(step => step !== 'vercel'),
+        step => runStep(step, context).pipe(Effect.result),
+        { concurrency: 'unbounded' }
       )
-    }
+      const failed = results.flatMap(result => (Result.isFailure(result) ? [result.failure] : []))
 
-    const next = localFollowUp(workspace.root, yield* Ref.get(context.localEnvKeys))
-    const devValues = devValuesFollowUp(context)
+      if (failed.length === 1 && failed[0] !== undefined) return yield* failed[0]
+      if (failed.length > 1) {
+        return yield* factoryError(
+          `${failed.length} steps failed: ${failed.map(error => error.message).join('; ')}`
+        )
+      }
 
-    yield* Console.log(
-      `\nprovision factory: ${options.dryRun ? 'dry run complete' : 'done'}` +
-        (Option.isSome(devValues) ? `\n  ${devValues.value}` : '') +
-        (Option.isSome(next) ? `\n  next: ${next.value}` : '')
-    )
+      const next = localFollowUp(workspace.root, yield* Ref.get(context.localEnvKeys))
+      const devValues = devValuesFollowUp(context)
+
+      yield* Console.log(
+        `\nprovision factory: ${options.dryRun ? 'dry run complete' : 'done'}` +
+          (Option.isSome(devValues) ? `\n  ${devValues.value}` : '') +
+          (Option.isSome(next) ? `\n  next: ${next.value}` : '')
+      )
+    })
+
+    return yield* options.dryRun ? apply : withCheckoutLock(workspace.root, 'factory', apply)
   })
 
 export const factoryCommand = Command.make(

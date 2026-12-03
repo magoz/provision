@@ -11,6 +11,7 @@ import { describeItem } from './delivery-items.ts'
 import { itemDestination } from './destination.ts'
 import {
   getProject,
+  linkedRepository,
   listEnvRecords,
   readEnvValue,
   recordTargets,
@@ -22,9 +23,12 @@ export const importSources = ['vercel'] as const
 
 export type ImportSource = (typeof importSources)[number]
 
-/** Database variables the `neon` step writes for a Cloudflare app itself (direct URLs). */
+/**
+ * Database variables: the `neon` step writes a Cloudflare app's own (`DATABASE_URL`,
+ * `BASELINE_DATABASE_URL`, direct URLs); Vercel's are pooled or Vercel-only.
+ */
 const databaseVariable =
-  /^(DATABASE_URL(_UNPOOLED)?|PG[A-Z_]*|POSTGRES_[A-Z_]*|SANDBOX_DB_[A-Z_]*)$/
+  /^((BASELINE_)?DATABASE_URL(_UNPOOLED)?|PG[A-Z_]*|POSTGRES_[A-Z_]*|SANDBOX_DB_[A-Z_]*)$/
 
 /**
  * Why a Production or Development variable is not imported, or `undefined` when it is. Everything
@@ -35,7 +39,7 @@ export const skipReason = (key: string) =>
   key.startsWith('VERCEL_')
     ? 'Vercel system variables'
     : databaseVariable.test(key)
-      ? "database variables: the neon step writes the Cloudflare app's own direct URLs"
+      ? "database variables, owned by the neon step: it writes the Cloudflare app's own direct URLs"
       : key === 'ALLOW_E2E_DATABASE_RESET'
         ? 'the end-to-end reset consent, never a deployed or local value'
         : undefined
@@ -85,6 +89,13 @@ const importStage = (
 
       if (reason !== undefined) {
         skipped.set(reason, new Set([...(skipped.get(reason) ?? []), key]))
+        continue
+      }
+
+      const blocked = destination.blocked([key])
+
+      if (blocked.length > 0) {
+        yield* Console.log(blocked.map(why => `  manual: ${item}: ${why}`).join('\n'))
         continue
       }
 
@@ -149,7 +160,11 @@ const afterImport = (target: DeliveryTarget, result: StageImport): DeliveryTarge
     variables: new Set([
       ...Option.match(target.item, { onNone: () => [], onSome: item => [...item.variables] }),
       ...result.held
-    ])
+    ]),
+    blocked: Option.match(target.item, {
+      onNone: () => new Map<string, string>(),
+      onSome: item => item.blocked
+    })
   }),
   imported: result.held,
   unreadable: result.unreadable
@@ -172,6 +187,21 @@ export const importFromVercel = (context: FactoryContext, platform: CloudflarePl
     if (Option.isNone(project)) {
       return yield* factoryError(
         `--import-from vercel: the factory's Vercel team has no project ${context.names.project}`
+      )
+    }
+
+    // The same guard as the vercel step: only this repository's project, verified by its Git link.
+    const linked = linkedRepository(project.value)
+
+    if (linked === undefined) {
+      return yield* factoryError(
+        `--import-from vercel: Vercel project ${context.names.project} has no GitHub link, so it cannot be verified as ${context.checkout.repository}'s; nothing was imported`
+      )
+    }
+
+    if (linked.toLowerCase() !== context.checkout.repository.toLowerCase()) {
+      return yield* factoryError(
+        `--import-from vercel: Vercel project ${context.names.project} is linked to ${linked}, not ${context.checkout.repository}; nothing was imported`
       )
     }
 

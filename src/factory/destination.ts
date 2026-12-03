@@ -46,6 +46,11 @@ export interface Destination {
    * replaced in this run; copied by hand.
    */
   readonly unreadable: (keys: ReadonlyArray<string>) => ReadonlyArray<string>
+  /**
+   * Of `keys`, why each one whose field no step may write is blocked (a field of another type, or
+   * several fields of that name): reported, never written.
+   */
+  readonly blocked: (keys: ReadonlyArray<string>) => ReadonlyArray<string>
   /** Writes `entries` (`None` in a dry run, which only describes the write). */
   readonly write: (
     entries: ReadonlyArray<EnvEntry>
@@ -65,6 +70,7 @@ export const vercelDestination = (
   state: keys => groupKeyState(records, group, keys),
   imported: () => [],
   unreadable: () => [],
+  blocked: () => [],
   write: entries => writeGroup(context, handle, group, entries)
 })
 
@@ -88,10 +94,17 @@ export const itemDestination = (
     guardsUnkeyed: true,
     imported: keys => keys.filter(key => target.imported.has(key)),
     unreadable: keys => keys.filter(key => target.unreadable.has(key)),
+    blocked: keys =>
+      Option.match(target.item, {
+        onNone: () => [],
+        onSome: item =>
+          keys.flatMap(key => Option.toArray(Option.fromUndefinedOr(item.blocked.get(key))))
+      }),
+    // A blocked field counts as present: nothing writes over it.
     state: keys => {
       const present = Option.match(target.item, {
         onNone: () => [],
-        onSome: item => keys.filter(key => item.variables.has(key))
+        onSome: item => keys.filter(key => item.variables.has(key) || item.blocked.has(key))
       })
 
       return present.length === 0 ? 'none' : present.length === keys.length ? 'complete' : 'partial'
@@ -182,71 +195,87 @@ export const stepDestinations = (context: FactoryContext) =>
     })
   })
 
-/** What `ensureScopedKey` needs to know about where a key's values go. */
-export const delivery = (destination: Destination, keys: ReadonlyArray<string>) => {
+/**
+ * Why a step leaves `keys` alone in this destination this run, as the lines to print; `None` when it
+ * may go ahead:
+ * - a blocked field (another type, or several of that name) is never written;
+ * - a value an import from Vercel could not read (Sensitive) is never generated or replaced;
+ * - imported values are kept, whatever `--on-existing` says; when only some of a set came over
+ *   (half a VAPID pair, a report URL without its token), the rest is a manual follow-up, since
+ *   generating it would replace what was imported.
+ */
+export const holdReason = (
+  destination: Destination,
+  description: string,
+  keys: ReadonlyArray<string>
+) => {
+  const blocked = destination.blocked(keys)
+
+  if (blocked.length > 0) {
+    return Option.some(
+      blocked.map(reason => `  manual: ${destination.label}: ${reason}`).join('\n')
+    )
+  }
+
+  const unreadable = destination.unreadable(keys)
+
+  if (unreadable.length > 0) {
+    return Option.some(
+      `  skipped ${description} in ${destination.label}: Vercel could not return ${unreadable.join(', ')}, and an import run never generates or replaces it (see the manual: lines above)`
+    )
+  }
+
+  const imported = destination.imported(keys)
+
+  if (imported.length === 0) return Option.none<string>()
+
+  const missing = keys.filter(key => destination.state([key]) === 'none')
+
+  return Option.some(
+    missing.length === 0
+      ? `  kept ${description} in ${destination.label}: decided by the import from Vercel`
+      : `  manual: ${destination.label} got ${imported.join(', ')} from Vercel but not ${missing.join(', ')}; add ${missing.length === 1 ? 'it' : 'them'} by hand (generating would replace the imported values)`
+  )
+}
+
+/** Prints {@link holdReason} when there is one; `true` when the step must leave `keys` alone. */
+export const held = (destination: Destination, description: string, keys: ReadonlyArray<string>) =>
+  Option.match(holdReason(destination, description, keys), {
+    onNone: () => Effect.succeed(false),
+    onSome: line => Console.log(line).pipe(Effect.as(true))
+  })
+
+/** What `ensureScopedKey` (for the key `description`) needs to know about where its values go. */
+export const delivery = (
+  destination: Destination,
+  description: string,
+  keys: ReadonlyArray<string>
+) => {
   const state = destination.state(keys)
 
   return {
     store: destination.store,
     complete: state === 'complete',
-    unreadable: destination.unreadable(keys),
-    imported: destination.imported(keys),
+    held: holdReason(destination, description, keys),
     ...(destination.guardsUnkeyed ? { unkeyed: state } : {})
   }
 }
 
 /**
- * Whether a step leaves `keys` alone in this destination because an import from Vercel decided
- * them: imported values are kept, and unreadable (Sensitive) ones are never replaced by a
- * generated value. Prints why.
- */
-export const heldByImport = (
-  destination: Destination,
-  description: string,
-  keys: ReadonlyArray<string>
-) =>
-  Effect.gen(function* () {
-    const unreadable = destination.unreadable(keys)
-
-    if (unreadable.length > 0) {
-      yield* Console.log(
-        `  skipped ${description} (${destination.label}): Vercel could not return ${unreadable.join(', ')}; never generated in an import run (see the manual: lines above)`
-      )
-
-      return true
-    }
-
-    const imported = destination.imported(keys)
-
-    if (imported.length > 0) {
-      const missing = keys.filter(key => destination.state([key]) === 'none')
-
-      yield* Console.log(
-        missing.length === 0
-          ? `  kept ${description} (${destination.label}) imported from Vercel`
-          : `  manual: ${destination.label} got ${imported.join(', ')} from Vercel but not ${missing.join(', ')}; add ${missing.length === 1 ? 'it' : 'them'} by hand (generating would replace the imported values)`
-      )
-
-      return true
-    }
-
-    return false
-  })
-
-/**
  * Writes `entries` unless the destination already has any of `keys`: whole or partial, an
- * existing value is only replaced when `--on-existing` says so (never silently).
+ * existing value is only replaced when `--on-existing` says so (never silently). `entries` runs
+ * only when the values will be written (it may generate or validate them).
  */
-export const ensureValues = (
+export const ensureValues = <E, R>(
   context: FactoryContext,
   destination: Destination,
   kind: 'secret' | 'setting',
   description: string,
   keys: ReadonlyArray<string>,
-  entries: () => ReadonlyArray<EnvEntry>
+  entries: Effect.Effect<ReadonlyArray<EnvEntry>, E, R>
 ) =>
   Effect.gen(function* () {
-    if (yield* heldByImport(destination, description, keys)) return
+    if (yield* held(destination, description, keys)) return
 
     const state = destination.state(keys)
 
@@ -261,5 +290,5 @@ export const ensureValues = (
       if (decision === 'reuse') return
     }
 
-    yield* destination.write(entries())
+    yield* destination.write(yield* entries)
   })

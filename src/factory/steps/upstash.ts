@@ -1,6 +1,6 @@
 import { Console, Effect, Option, Redacted } from 'effect'
 import { decide, factoryError, mutate, withTerminal, type FactoryContext } from '../context.ts'
-import { stepDestinations } from '../destination.ts'
+import { held, stepDestinations, type Destination } from '../destination.ts'
 import { SecretInput } from '../secret-input.ts'
 import { createTeam, findTeam } from '../providers/upstash.ts'
 
@@ -60,7 +60,11 @@ export const upstashStep = (context: FactoryContext) =>
     ] as const
 
     for (const target of targets) {
-      if (target.destination.state(qstashVariableKeys) === 'complete') continue
+      const { destination } = target
+
+      if (destinations.value.kind === 'vercel') {
+        if (destination.state(qstashVariableKeys) === 'complete') continue
+      } else if (!(yield* proceedInItem(context, target.team, destination))) continue
 
       const values = context.dryRun
         ? Option.none()
@@ -82,6 +86,45 @@ export const upstashStep = (context: FactoryContext) =>
         { key: 'QSTASH_NEXT_SIGNING_KEY', value: next, type: target.type }
       ])
     }
+  })
+
+/**
+ * Whether to ask for a team's QStash values for a Cloudflare app's item. The four belong together
+ * (one team's `.env` block), so the item gets all four or none from a paste:
+ * - held (imported, unreadable, or a blocked field): left alone;
+ * - all present: kept on reuse, replaced on overwrite;
+ * - some present: on reuse the item is left untouched and the missing fields are a manual
+ *   follow-up (a fresh paste could disagree with the values kept); on overwrite all four are
+ *   replaced;
+ * - none: asked for.
+ */
+const proceedInItem = (context: FactoryContext, team: string, destination: Destination) =>
+  Effect.gen(function* () {
+    const description = `${team}'s QStash ${qstashVariableKeys.join(', ')}`
+
+    if (yield* held(destination, description, qstashVariableKeys)) return false
+
+    const state = destination.state(qstashVariableKeys)
+
+    if (state === 'none') return true
+
+    const decision = yield* decide(
+      context,
+      'key',
+      `${description} (${destination.label}${state === 'partial' ? ', set only in part of it' : ''})`
+    )
+
+    if (decision === 'overwrite') return true
+
+    if (state === 'partial') {
+      const missing = qstashVariableKeys.filter(key => destination.state([key]) === 'none')
+
+      yield* Console.log(
+        `  manual: ${destination.label} has only some of ${team}'s QStash values; copy ${missing.join(', ')} from the same team's QStash .env block by hand, or rerun with --on-existing overwrite to replace all four`
+      )
+    }
+
+    return false
   })
 
 interface QStashValues {

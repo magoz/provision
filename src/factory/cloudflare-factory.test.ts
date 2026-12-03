@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { readFile, writeFile } from 'node:fs/promises'
+import { access, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from '@effect/vitest'
 import { Console, Effect, Layer, Option, Redacted } from 'effect'
@@ -10,6 +10,7 @@ import {
   fakeProvidersLayer,
   makeWorld,
   opItemFields,
+  type FakeGitHubEnvironment,
   type FakeWorld
 } from '../testing/fake-factory.ts'
 import { scriptedProcessLayer, type Invocation } from '../testing/scripted-process.ts'
@@ -19,7 +20,8 @@ import { ManualStep } from './manual-step.ts'
 import { storeServiceAccountToken } from './op-credential.ts'
 import { RegistryLocation } from './registry.ts'
 import { parseEnvBlock, SecretInput } from './secret-input.ts'
-import { rulesetBody } from './steps/github.ts'
+import { holdReason, type Destination } from './destination.ts'
+import { refPatternMatches, rulesetBody } from './steps/github.ts'
 
 const deployToken = `ops_${'d'.repeat(40)}`
 
@@ -403,7 +405,7 @@ describe('provision factory for a Cloudflare app', () => {
       expect(rulesetBody(['static'])).toMatchObject({
         enforcement: 'active',
         bypass_actors: [],
-        conditions: { ref_name: { include: ['~DEFAULT_BRANCH'] } },
+        conditions: { ref_name: { include: ['refs/heads/main'], exclude: [] } },
         rules: [
           { type: 'deletion' },
           { type: 'non_fast_forward' },
@@ -475,10 +477,10 @@ describe('provision factory for a Cloudflare app', () => {
         'exists: report token acme-app-dev',
         'exists: BETTER_AUTH_SECRET (1Password item acme-prod/acme-app-prod)',
         'exists: AUTH_EMAIL_FROM (1Password item acme-prod/acme-app-prod)',
-        'exists: GitHub environment production (deployable from main)',
+        'exists: GitHub environment production (deployable only from main)',
         'exists: GitHub secret OP_SERVICE_ACCOUNT_TOKEN (environment production)',
         'exists: GitHub secret CLOUDFLARE_ACCOUNT_ID (environment production)',
-        'exists: GitHub ruleset main on the default branch'
+        'exists: GitHub ruleset main on main'
       ]) {
         expect(printed).toContain(line)
       }
@@ -500,7 +502,7 @@ describe('provision factory for a Cloudflare app', () => {
         'would write BETTER_AUTH_SECRET to 1Password item acme-dev/acme-app-dev (new item)',
         'would create GitHub environment production, deployable only from main',
         'would set GitHub secret CLOUDFLARE_API_TOKEN (environment production)',
-        'would create GitHub ruleset main on the default branch'
+        'would create GitHub ruleset main on main'
       ]) {
         expect(printed).toContain(line)
       }
@@ -603,7 +605,7 @@ describe('provision factory for a Cloudflare app', () => {
 
       expect(process.exitCode).toBe(2)
       expect(printed).toContain(
-        "cannot create 1Password item acme-dev/acme-app-dev (op exit 1: You don't have permission to perform this action. (403) Forbidden (Item Write)); the factory's service account needs read and write access to vault acme-dev"
+        "cannot create 1Password item acme-dev/acme-app-dev (op exit 1; op's output is not shown because it may echo values); the factory's service account needs read and write access to vault acme-dev"
       )
       expect(printed).toContain('provision config op-token set --factory acme')
       // Every op call, delivery writes included, uses the factory's own token.
@@ -628,21 +630,118 @@ describe('provision factory for a Cloudflare app', () => {
     })
   )
 
-  it.live('refuses an item with two fields of one name', () =>
+  it.live('never writes over a field of another type or one of several of a name', () =>
     Effect.gen(function* () {
       const { world, output } = yield* setup()
       addOpItem(world, 'acme-prod', 'acme-app-prod', { DATABASE_URL: 'a' })
-      world.onepassword.items[0]?.item.fields.push({
-        id: 'again',
-        type: 'STRING',
-        label: 'DATABASE_URL',
-        value: 'b'
-      })
+      addOpItem(world, 'acme-dev', 'acme-app-dev', { BASELINE_DATABASE_URL: 'postgres://hand' })
+      const [prodItem, devItem] = world.onepassword.items
+      prodItem?.item.fields.push({ id: 'again', type: 'STRING', label: 'DATABASE_URL', value: 'b' })
+      const baseline = devItem?.item.fields.find(entry => entry.label === 'BASELINE_DATABASE_URL')
 
-      const printed = yield* output('--only', 'neon', '--on-existing', 'reuse')
+      if (baseline !== undefined) baseline.type = 'URL'
+
+      const printed = yield* output('--only', 'neon', '--on-existing', 'overwrite')
+
+      expect(process.exitCode).toBeUndefined()
+      expect(printed).toContain(
+        'manual: 1Password item acme-prod/acme-app-prod: has 2 fields named DATABASE_URL; keep one by hand'
+      )
+      expect(printed).toContain(
+        'manual: 1Password item acme-dev/acme-app-dev: field BASELINE_DATABASE_URL has type URL, which provision env does not read; change it to text or concealed by hand (provision never retypes a field)'
+      )
+      expect(world.mutations.filter(mutation => mutation.startsWith('op '))).toEqual([])
+      expect(baseline?.type).toBe('URL')
+    })
+  )
+
+  it.live('ignores built-in fields when checking names, and keeps every other item property', () =>
+    Effect.gen(function* () {
+      const { world, output } = yield* setup()
+      addOpItem(world, 'acme-prod', 'acme-app-prod', { KEPT: 'kept' })
+      const item = world.onepassword.items[0]?.item
+
+      if (item !== undefined) {
+        item.extra = {
+          tags: ['acme'],
+          urls: [{ href: 'https://acme.test' }],
+          files: [{ id: 'f1' }]
+        }
+        item.fields.push(
+          { id: 'username', type: 'STRING', purpose: 'USERNAME', label: 'username', value: 'u' },
+          { id: 'custom-username', type: 'STRING', label: 'username', value: 'v' },
+          {
+            id: 'notesPlain',
+            type: 'STRING',
+            purpose: 'NOTES',
+            label: 'notesPlain',
+            value: 'notes',
+            extra: { reference: 'op://acme-prod/acme-app-prod/notesPlain' }
+          }
+        )
+      }
+
+      yield* output('--only', 'secrets', '--secret', 'BETTER_AUTH_SECRET', '--on-existing', 'abort')
+
+      expect(process.exitCode).toBeUndefined()
+      const after = world.onepassword.items.find(entry => entry.vault === 'acme-prod')?.item
+      expect(after?.extra).toEqual({
+        tags: ['acme'],
+        urls: [{ href: 'https://acme.test' }],
+        files: [{ id: 'f1' }]
+      })
+      expect(after?.fields.find(entry => entry.id === 'notesPlain')).toMatchObject({
+        purpose: 'NOTES',
+        value: 'notes',
+        extra: { reference: 'op://acme-prod/acme-app-prod/notesPlain' }
+      })
+      expect(prod(world)['KEPT']?.value).toBe('kept')
+      expect(prod(world)['BETTER_AUTH_SECRET']?.type).toBe('CONCEALED')
+    })
+  )
+
+  it.live('fails, before deleting the previous key, when the item does not keep a write', () =>
+    Effect.gen(function* () {
+      const { world, output } = yield* setup()
+      world.resend.keys.push({ id: 're-old', name: 'acme-app-prod' })
+      addOpItem(world, 'acme-prod', 'acme-app-prod', { RESEND_API_KEY: 're_old' })
+      world.onepassword.dropWrites = true
+
+      const printed = yield* output('--only', 'resend', '--on-existing', 'overwrite')
 
       expect(process.exitCode).toBe(2)
-      expect(printed).toContain('has more than one DATABASE_URL field')
+      expect(printed).toContain(
+        '1Password item acme-prod/acme-app-prod does not hold what was just written to RESEND_API_KEY'
+      )
+      // The old key stays; the new one is removed again.
+      expect(world.resend.keys.map(key => key.id)).toEqual(['re-old'])
+      expect(prod(world)['RESEND_API_KEY']?.value).toBe('re_old')
+    })
+  )
+
+  it.live('never repeats op or gh output after a write that carried values', () =>
+    Effect.gen(function* () {
+      const { world, output } = yield* setup()
+      world.onepassword.readOnly = true
+      world.onepassword.echoInput = true
+      world.github.failSecrets = true
+
+      const printed = yield* output(
+        '--on-existing',
+        'abort',
+        '--only',
+        'secrets,github',
+        ...secretFlags
+      )
+
+      expect(process.exitCode).toBe(2)
+      expect(printed).toContain('op exit 1; op')
+      expect(printed).toContain(
+        "setting GitHub secret OP_SERVICE_ACCOUNT_TOKEN failed (gh exit 1; gh's output is not shown because it may echo the value)"
+      )
+      for (const value of [deployToken, 'acme-app <hi@acme.test>', '"value"']) {
+        expect(printed).not.toContain(value)
+      }
     })
   )
 
@@ -719,7 +818,7 @@ describe('provision factory for a Cloudflare app', () => {
       const printed = yield* output('--dry-run', '--only', 'neon')
 
       expect(printed).toContain(
-        'manual: set package.json "provision.env" to "op://acme-dev/acme-app-dev" (now op://old/acme-app-dev) so provision env pulls the development item'
+        'manual: set package.json "provision.env" to "op://acme-dev/acme-app-dev" (now op://old/acme-app-dev; vaults and items are compared by name) so provision env pulls the development item'
       )
     })
   )
@@ -784,11 +883,11 @@ describe('provision factory for a Cloudflare app', () => {
         for (const line of [
           'manual: copy VAPID_PRIVATE_KEY into 1Password item acme-prod/acme-app-prod by hand; Vercel cannot return sensitive values',
           'not imported (Vercel system variables): VERCEL_URL',
-          "not imported (database variables: the neon step writes the Cloudflare app's own direct URLs): DATABASE_URL_UNPOOLED, POSTGRES_URL",
+          "not imported (database variables, owned by the neon step: it writes the Cloudflare app's own direct URLs): DATABASE_URL_UNPOOLED, POSTGRES_URL",
           'not imported (Preview or custom environments only; Cloudflare apps have no previews): PREVIEW_ONLY',
-          'kept BETTER_AUTH_SECRET (1Password item acme-prod/acme-app-prod) imported from Vercel',
-          'kept AUTH_EMAIL_FROM (1Password item acme-prod/acme-app-prod) imported from Vercel',
-          'skipped VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY (1Password item acme-prod/acme-app-prod): Vercel could not return VAPID_PRIVATE_KEY'
+          'kept BETTER_AUTH_SECRET in 1Password item acme-prod/acme-app-prod: decided by the import from Vercel',
+          'kept AUTH_EMAIL_FROM in 1Password item acme-prod/acme-app-prod: decided by the import from Vercel',
+          'skipped VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY in 1Password item acme-prod/acme-app-prod: Vercel could not return VAPID_PRIVATE_KEY'
         ]) {
           expect(printed).toContain(line)
         }
@@ -829,7 +928,9 @@ describe('provision factory for a Cloudflare app', () => {
         const reused = yield* output(...flags, '--on-existing', 'reuse')
         expect(process.exitCode).toBeUndefined()
         expect(prod(world)['BETTER_AUTH_SECRET']?.value).toBe('item-secret')
-        expect(reused).toContain('kept BETTER_AUTH_SECRET (1Password item acme-prod/acme-app-prod)')
+        expect(reused).toContain(
+          'kept BETTER_AUTH_SECRET in 1Password item acme-prod/acme-app-prod: decided by the import'
+        )
 
         yield* output(...flags, '--on-existing', 'overwrite')
         expect(process.exitCode).toBeUndefined()
@@ -855,7 +956,7 @@ describe('provision factory for a Cloudflare app', () => {
         )
         // The secrets step plans around the import instead of generating over it.
         expect(printed).toContain(
-          'kept BETTER_AUTH_SECRET (1Password item acme-prod/acme-app-prod) imported from Vercel'
+          'kept BETTER_AUTH_SECRET in 1Password item acme-prod/acme-app-prod: decided by the import from Vercel'
         )
         expect(invocations.some(invocation => /\/env\/env_/.test(invocation.args[1] ?? ''))).toBe(
           false
@@ -888,7 +989,7 @@ describe('provision factory for a Cloudflare app', () => {
         expect(process.exitCode).toBeUndefined()
         expect(world.resend.keys).toEqual([])
         expect(printed).toContain(
-          'skipped Resend key acme-app-prod: Vercel could not return RESEND_API_KEY'
+          'skipped Resend key acme-app-prod in 1Password item acme-prod/acme-app-prod: Vercel could not return RESEND_API_KEY'
         )
         expect(printed).toContain(
           "kept REPORT_RECEIVER_TOKEN (1Password item acme-prod/acme-app-prod): Sensitive in Vercel, so not readable; the item's value stays"
@@ -917,7 +1018,7 @@ describe('provision factory for a Cloudflare app', () => {
 
         expect(process.exitCode).toBeUndefined()
         expect(printed).toContain(
-          'kept Resend key acme-app-prod: its values were imported from Vercel'
+          'kept Resend key acme-app-prod in 1Password item acme-prod/acme-app-prod: decided by the import from Vercel'
         )
         expect(world.resend.keys.map(key => key.id)).toEqual(['re-prod'])
         expect(prod(world)['RESEND_API_KEY']?.value).toBe('re_live_key')
@@ -939,5 +1040,606 @@ describe('provision factory for a Cloudflare app', () => {
         expect(missing).toContain("the factory's Vercel team has no project acme-app")
       })
     )
+  })
+})
+
+const qstashBlock = (token: string) =>
+  [
+    'QSTASH_URL="https://qstash.example.test"',
+    `QSTASH_TOKEN="${token}"`,
+    `QSTASH_CURRENT_SIGNING_KEY="sig_${token}_current"`,
+    `QSTASH_NEXT_SIGNING_KEY="sig_${token}_next"`
+  ].join('\n')
+
+/** The `production` environment as an owner might have set it up by hand. */
+const environment = (
+  world: FakeWorld,
+  settings: Partial<FakeGitHubEnvironment> = {}
+): FakeGitHubEnvironment => {
+  const created: FakeGitHubEnvironment = {
+    policy: { protected_branches: false, custom_branch_policies: true },
+    branchPolicies: [{ id: 1, name: 'main', type: 'branch' }],
+    secrets: new Map(),
+    ...settings
+  }
+  world.github.environments.set('production', created)
+
+  return created
+}
+
+describe('provision factory for a Cloudflare app: what it never does', () => {
+  it.live('keeps an existing AUTH_EMAIL_FROM without checking the sender domain', () =>
+    Effect.gen(function* () {
+      const fields = { ...factoryFields, 'resend.sending_domain': 'pending.test' }
+      const { world, output } = yield* setup({ fields })
+      addOpItem(world, 'acme-prod', 'acme-app-prod', { AUTH_EMAIL_FROM: 'Acme <hi@acme.test>' })
+
+      const kept = yield* output('--only', 'secrets', '--on-existing', 'reuse')
+      expect(process.exitCode).toBeUndefined()
+      expect(kept).not.toContain('Resend domain')
+
+      const planned = yield* output('--only', 'secrets', '--on-existing', 'reuse', '--dry-run')
+      expect(planned).toContain(
+        'exists: AUTH_EMAIL_FROM (1Password item acme-prod/acme-app-prod) (on-existing=reuse)'
+      )
+
+      // Only a value that will be written is checked, and the failure names the domain checked.
+      const replaced = yield* output('--only', 'secrets', '--on-existing', 'overwrite')
+      expect(process.exitCode).toBe(2)
+      expect(replaced).toContain(
+        'Resend domain pending.test (from resend.sending_domain) must be verified'
+      )
+      expect(prod(world)['AUTH_EMAIL_FROM']?.value).toBe('Acme <hi@acme.test>')
+    })
+  )
+
+  it.live('refuses a sending domain that is a whole sender, naming the field', () =>
+    Effect.gen(function* () {
+      const fields = { ...factoryFields, 'resend.sending_domain': 'M <noreply@acme.test>' }
+      const { world, output } = yield* setup({ fields })
+
+      const printed = yield* output('--only', 'secrets', '--dry-run')
+
+      expect(process.exitCode).toBe(2)
+      expect(printed).toContain('resend.sending_domain must be a bare domain')
+      expect(world.mutations).toEqual([])
+    })
+  )
+
+  it.live('refuses two producers of one variable before changing anything', () =>
+    Effect.gen(function* () {
+      const { world, invocations, output } = yield* setup()
+
+      for (const [flags, clash] of [
+        [
+          ['--secret', 'RESEND_API_KEY'],
+          'RESEND_API_KEY (production) from resend and --secret RESEND_API_KEY'
+        ],
+        [
+          ['--secret', 'DATABASE_URL'],
+          'DATABASE_URL (production) from neon and --secret DATABASE_URL'
+        ],
+        [
+          ['--secret', 'AUTH_EMAIL_FROM'],
+          'AUTH_EMAIL_FROM (production) from --secret AUTH_EMAIL_FROM and the sender (AUTH_EMAIL_FROM)'
+        ]
+      ] as const) {
+        process.exitCode = undefined
+        const printed = yield* output(...flags)
+        expect(process.exitCode).toBe(2)
+        expect(printed).toContain(clash)
+      }
+
+      expect(world.mutations).toEqual([])
+      expect(invocations.filter(invocation => invocation.command === 'gh')).toEqual([])
+    })
+  )
+
+  it.live('holds the checkout lock while it changes anything, but not for a dry run', () =>
+    Effect.gen(function* () {
+      const { repo, world, output } = yield* setup()
+      const lock = execFileSync('git', [
+        '-C',
+        repo,
+        'rev-parse',
+        '--git-path',
+        'provision-env.lock'
+      ])
+        .toString()
+        .trim()
+      yield* Effect.promise(() => mkdir(join(repo, lock)))
+
+      const refused = yield* output('--only', 'secrets', '--secret', 'BETTER_AUTH_SECRET')
+      expect(process.exitCode).toBe(2)
+      expect(refused).toContain('a provision run is starting on')
+      expect(world.mutations).toEqual([])
+
+      process.exitCode = undefined
+      yield* output('--only', 'secrets', '--secret', 'BETTER_AUTH_SECRET', '--dry-run')
+      expect(process.exitCode).toBeUndefined()
+
+      yield* Effect.promise(() => rm(join(repo, lock), { recursive: true }))
+      yield* output('--only', 'secrets', '--secret', 'BETTER_AUTH_SECRET', '--on-existing', 'abort')
+      expect(process.exitCode).toBeUndefined()
+      // Released afterwards.
+      expect(
+        yield* Effect.promise(() =>
+          access(join(repo, lock)).then(
+            () => true,
+            () => false
+          )
+        )
+      ).toBe(false)
+    })
+  )
+
+  it.live('prints the mixed-evidence notice provision env prints', () =>
+    Effect.gen(function* () {
+      const { output } = yield* setup({ provision: { appDir: '.' } })
+
+      const printed = yield* output('--dry-run', '--only', 'neon')
+
+      expect(printed).toContain(
+        'notice: both Vercel (provision.appDir/factory) and Cloudflare (alchemy.run.ts) evidence'
+      )
+    })
+  )
+})
+
+describe('provision factory for a Cloudflare app: neon branches by name', () => {
+  it.live('takes the URL of the branch named production, not the default branch', () =>
+    Effect.gen(function* () {
+      const { world, output } = yield* setup()
+      world.neon.projects.push(
+        {
+          id: 'neon-dev',
+          name: 'acme-app-dev',
+          branches: [
+            { id: 'br-dev-main', name: 'main', default: true, protected: false },
+            { id: 'br-baseline', name: 'baseline', default: false, protected: true }
+          ]
+        },
+        {
+          id: 'neon-prod',
+          name: 'acme-app-prod',
+          branches: [
+            { id: 'br-main', name: 'main', default: true, protected: false },
+            { id: 'br-production', name: 'production', default: false, protected: true }
+          ]
+        }
+      )
+
+      yield* output('--only', 'neon', '--on-existing', 'reuse')
+
+      expect(process.exitCode).toBeUndefined()
+      expect(prod(world)['DATABASE_URL']?.value).toBe(
+        'postgres://acme-app-prod/neondb?branch=production'
+      )
+      expect(dev(world)['BASELINE_DATABASE_URL']?.value).toBe(
+        'postgres://acme-app-dev/neondb?branch=baseline'
+      )
+      // The default branches were neither renamed nor protected.
+      expect(
+        world.neon.projects.flatMap(project => project.branches.map(branch => branch.name))
+      ).toEqual(['main', 'baseline', 'main', 'production'])
+    })
+  )
+
+  it.live('fails before writing when the branch is missing or ambiguous', () =>
+    Effect.gen(function* () {
+      const { world, output } = yield* setup()
+      world.neon.projects.push(
+        {
+          id: 'neon-dev',
+          name: 'acme-app-dev',
+          branches: [
+            { id: 'br-a', name: 'baseline', default: true, protected: true },
+            { id: 'br-b', name: 'baseline', default: false, protected: true }
+          ]
+        },
+        {
+          id: 'neon-prod',
+          name: 'acme-app-prod',
+          branches: [{ id: 'br-main', name: 'main', default: true, protected: true }]
+        }
+      )
+
+      const printed = yield* output('--only', 'neon', '--on-existing', 'reuse')
+
+      expect(process.exitCode).toBe(2)
+      expect(printed).toContain('Neon project acme-app-dev has 2 branches named baseline')
+
+      world.neon.projects[0]?.branches.pop()
+      process.exitCode = undefined
+      const missing = yield* output('--only', 'neon', '--on-existing', 'reuse')
+
+      expect(process.exitCode).toBe(2)
+      expect(missing).toContain('Neon project acme-app-prod has no branch named production')
+      expect(prod(world)['DATABASE_URL']).toBeUndefined()
+    })
+  )
+})
+
+describe('provision factory for a Cloudflare app: the deploy environment', () => {
+  it.live('withholds the secrets from an environment that is not main-only on reuse', () =>
+    Effect.gen(function* () {
+      const { world, output } = yield* setup()
+      environment(world, { policy: { protected_branches: true, custom_branch_policies: false } })
+
+      const printed = yield* output('--only', 'github', '--on-existing', 'reuse')
+
+      expect(process.exitCode).toBeUndefined()
+      expect(printed).toContain(
+        'manual: GitHub environment production deploys from protected branches, so its deploy secrets are withheld'
+      )
+      expect(world.github.environments.get('production')?.secrets.size).toBe(0)
+      expect(world.mutations.some(mutation => mutation.includes('/environments/'))).toBe(false)
+    })
+  )
+
+  it.live(
+    'never removes other deployment branches, and withholds the secrets even on overwrite',
+    () =>
+      Effect.gen(function* () {
+        const { world, output } = yield* setup()
+        const existing = environment(world, {
+          branchPolicies: [
+            { id: 1, name: 'main', type: 'branch' },
+            { id: 2, name: 'release/*', type: 'branch' },
+            { id: 3, name: 'v*', type: 'tag' }
+          ]
+        })
+
+        const printed = yield* output('--only', 'github', '--on-existing', 'overwrite')
+
+        expect(process.exitCode).toBeUndefined()
+        expect(printed).toContain(
+          'also deploys from release/*, tag v*, so its deploy secrets are withheld; remove release/*, tag v* by hand'
+        )
+        expect(existing.branchPolicies).toHaveLength(3)
+        expect(existing.secrets.size).toBe(0)
+      })
+  )
+
+  it.live(
+    'makes an environment main-only on overwrite, keeping its protection, then delivers',
+    () =>
+      Effect.gen(function* () {
+        const { world, output } = yield* setup()
+        environment(world, {
+          policy: null,
+          branchPolicies: [],
+          reviewers: [
+            { type: 'User', id: 11 },
+            { type: 'Team', id: 22 }
+          ],
+          preventSelfReview: true,
+          waitTimer: 5,
+          canAdminsBypass: false
+        })
+
+        const printed = yield* output('--only', 'github', '--on-existing', 'overwrite')
+
+        expect(process.exitCode).toBeUndefined()
+        expect(world.github.environments.get('production')).toMatchObject({
+          policy: { protected_branches: false, custom_branch_policies: true },
+          branchPolicies: [{ name: 'main', type: 'branch' }],
+          reviewers: [
+            { type: 'User', id: 11 },
+            { type: 'Team', id: 22 }
+          ],
+          preventSelfReview: true,
+          waitTimer: 5,
+          canAdminsBypass: false
+        })
+        expect(printed).toContain('GitHub environment production deploys from: main')
+        expect(world.github.environments.get('production')?.secrets.size).toBe(3)
+      })
+  )
+
+  it.live('refuses to update an environment with a rule it cannot send back', () =>
+    Effect.gen(function* () {
+      const { world, output } = yield* setup()
+      environment(world, { policy: null, branchPolicies: [], customRule: true })
+
+      const printed = yield* output('--only', 'github', '--on-existing', 'overwrite')
+
+      expect(process.exitCode).toBeUndefined()
+      expect(printed).toContain('it has a protection rule provision cannot send back unchanged')
+      expect(world.github.environments.get('production')?.policy).toBeNull()
+      expect(world.github.environments.get('production')?.secrets.size).toBe(0)
+    })
+  )
+})
+
+describe('provision factory for a Cloudflare app: the main ruleset', () => {
+  it.live('rebuilds a weaker ruleset from itself on overwrite, keeping stronger settings', () =>
+    Effect.gen(function* () {
+      const { world, output } = yield* setup()
+      environment(world)
+      world.github.rulesets.push({
+        id: 5,
+        body: {
+          name: 'main',
+          target: 'branch',
+          enforcement: 'evaluate',
+          bypass_actors: [{ actor_id: 1, actor_type: 'RepositoryRole', bypass_mode: 'always' }],
+          conditions: { ref_name: { include: ['~DEFAULT_BRANCH'], exclude: ['refs/heads/ma*'] } },
+          rules: [
+            { type: 'required_signatures' },
+            {
+              type: 'pull_request',
+              parameters: { required_approving_review_count: 2, require_code_owner_review: true }
+            },
+            {
+              type: 'required_status_checks',
+              parameters: {
+                strict_required_status_checks_policy: false,
+                required_status_checks: [{ context: 'lint', integration_id: 15368 }]
+              }
+            }
+          ]
+        }
+      })
+
+      const kept = yield* output('--only', 'github', '--on-existing', 'reuse')
+      expect(kept).toContain(
+        'manual: GitHub ruleset main on main enforcement evaluate; excludes main (refs/heads/ma*); has bypass actors; allows force pushes; allows deletion; does not require static, test, e2e'
+      )
+      expect(world.mutations.some(mutation => mutation.includes('/rulesets'))).toBe(false)
+
+      yield* output('--only', 'github', '--on-existing', 'overwrite')
+
+      expect(world.github.rulesets[0]?.body).toEqual({
+        name: 'main',
+        target: 'branch',
+        enforcement: 'active',
+        bypass_actors: [],
+        conditions: {
+          ref_name: { include: ['~DEFAULT_BRANCH', 'refs/heads/main'], exclude: [] }
+        },
+        rules: [
+          { type: 'required_signatures' },
+          {
+            type: 'pull_request',
+            parameters: {
+              required_approving_review_count: 2,
+              dismiss_stale_reviews_on_push: false,
+              require_code_owner_review: true,
+              require_last_push_approval: false,
+              required_review_thread_resolution: false
+            }
+          },
+          {
+            type: 'required_status_checks',
+            parameters: {
+              strict_required_status_checks_policy: true,
+              required_status_checks: [
+                { context: 'lint', integration_id: 15368 },
+                { context: 'static' },
+                { context: 'test' },
+                { context: 'e2e' }
+              ]
+            }
+          },
+          { type: 'deletion' },
+          { type: 'non_fast_forward' }
+        ]
+      })
+    })
+  )
+
+  it.live('reads an exclusion of the default branch as not protecting main', () =>
+    Effect.gen(function* () {
+      const { world, output } = yield* setup()
+      environment(world)
+      const body = rulesetBody(['static', 'test', 'e2e'])
+      world.github.rulesets.push({
+        id: 6,
+        body: {
+          ...body,
+          conditions: { ref_name: { include: ['~ALL'], exclude: ['~DEFAULT_BRANCH'] } }
+        }
+      })
+
+      const printed = yield* output('--only', 'github', '--on-existing', 'reuse', '--dry-run')
+      expect(printed).toContain('excludes main (~DEFAULT_BRANCH)')
+
+      // Not the default branch: excluding it says nothing about main.
+      world.github.defaultBranch = 'trunk'
+      const other = yield* output('--only', 'github', '--on-existing', 'reuse', '--dry-run')
+      expect(other).toContain('exists: GitHub ruleset main on main')
+    })
+  )
+
+  it('matches ref patterns as GitHub does', () => {
+    expect(refPatternMatches('refs/heads/main', 'refs/heads/main')).toBe(true)
+    expect(refPatternMatches('refs/heads/*', 'refs/heads/main')).toBe(true)
+    expect(refPatternMatches('refs/*', 'refs/heads/main')).toBe(false)
+    expect(refPatternMatches('refs/**', 'refs/heads/main')).toBe(true)
+    expect(refPatternMatches('refs/heads/ma?n', 'refs/heads/main')).toBe(true)
+    expect(refPatternMatches('refs/heads/main.x', 'refs/heads/mainax')).toBe(false)
+  })
+})
+
+describe('provision factory for a Cloudflare app: QStash in items', () => {
+  it.live('leaves a partly filled item untouched on reuse and replaces all four on overwrite', () =>
+    Effect.gen(function* () {
+      const { world, output, answers } = yield* setup()
+      addOpItem(world, 'acme-dev', 'acme-app-dev', {
+        QSTASH_URL: 'https://qstash.example.test',
+        QSTASH_TOKEN: 'dev-kept'
+      })
+
+      answers.push(qstashBlock('dev-new'))
+      const printed = yield* output('--only', 'upstash', '--on-existing', 'reuse')
+      expect(process.exitCode).toBeUndefined()
+      expect(printed).toContain(
+        "manual: 1Password item acme-dev/acme-app-dev has only some of acme-app-dev's QStash values; copy QSTASH_CURRENT_SIGNING_KEY, QSTASH_NEXT_SIGNING_KEY"
+      )
+      expect(dev(world)['QSTASH_TOKEN']?.value).toBe('dev-kept')
+      expect(dev(world)['QSTASH_NEXT_SIGNING_KEY']).toBeUndefined()
+
+      answers.length = 0
+      answers.push(qstashBlock('dev-new'), qstashBlock('prod-new'))
+      yield* output('--only', 'upstash', '--on-existing', 'overwrite')
+      expect(dev(world)['QSTASH_TOKEN']?.value).toBe('dev-new')
+      expect(dev(world)['QSTASH_NEXT_SIGNING_KEY']?.value).toBe('sig_dev-new_next')
+    })
+  )
+
+  it.live('never rewrites QStash values held by the import', () =>
+    Effect.gen(function* () {
+      const { world, output, answers } = yield* setup()
+      vercelProject(world)
+      world.vercel.envs
+        .get('prj_live')
+        ?.push(
+          vercelRecord('QSTASH_URL', 'https://qstash.example.test', 'encrypted', ['production'])
+        )
+      answers.push(qstashBlock('dev-new'), qstashBlock('prod-new'))
+
+      const printed = yield* output(
+        '--import-from',
+        'vercel',
+        '--only',
+        'upstash',
+        '--on-existing',
+        'overwrite'
+      )
+
+      expect(process.exitCode).toBeUndefined()
+      expect(printed).toContain(
+        'manual: 1Password item acme-prod/acme-app-prod got QSTASH_URL from Vercel but not QSTASH_TOKEN, QSTASH_CURRENT_SIGNING_KEY, QSTASH_NEXT_SIGNING_KEY'
+      )
+      expect(prod(world)['QSTASH_TOKEN']).toBeUndefined()
+      expect(prod(world)['QSTASH_URL']?.value).toBe('https://qstash.example.test')
+    })
+  )
+})
+
+describe('provision factory --import-from vercel: guards', () => {
+  it.live('fails before any write when the Vercel project is not linked to this repository', () =>
+    Effect.gen(function* () {
+      const { world, output } = yield* setup()
+      vercelProject(world)
+      const project = world.vercel.projects.get('prj_live')
+
+      if (project !== undefined) project.repo = 'someone/else'
+
+      const printed = yield* output('--import-from', 'vercel', '--only', 'secrets')
+      expect(process.exitCode).toBe(2)
+      expect(printed).toContain(
+        'Vercel project acme-app is linked to someone/else, not acme/acme-app'
+      )
+      expect(world.mutations).toEqual([])
+    })
+  )
+
+  it.live('never imports the database URLs the neon step owns', () =>
+    Effect.gen(function* () {
+      const { world, output } = yield* setup()
+      vercelProject(world)
+      world.vercel.envs
+        .get('prj_live')
+        ?.push(
+          vercelRecord('BASELINE_DATABASE_URL', 'postgres://vercel-baseline', 'encrypted', [
+            'development'
+          ]),
+          vercelRecord('DATABASE_URL', 'postgres://vercel-pooled', 'encrypted', ['production'])
+        )
+
+      const printed = yield* output(
+        '--import-from',
+        'vercel',
+        '--only',
+        'neon',
+        '--on-existing',
+        'reuse'
+      )
+
+      expect(process.exitCode).toBeUndefined()
+      expect(printed).toContain(
+        "not imported (database variables, owned by the neon step: it writes the Cloudflare app's own direct URLs): BASELINE_DATABASE_URL, DATABASE_URL"
+      )
+      expect(dev(world)['BASELINE_DATABASE_URL']?.value).toBe('postgres://acme-app-dev/neondb')
+      expect(prod(world)['DATABASE_URL']?.value).toBe('postgres://acme-app-prod/neondb')
+    })
+  )
+
+  it.live('reports a report URL imported without its token instead of claiming it kept them', () =>
+    Effect.gen(function* () {
+      const { world, output } = yield* setup()
+      vercelProject(world)
+      world.vercel.envs
+        .get('prj_live')
+        ?.push(
+          vercelRecord('REPORT_RECEIVER_URL', 'https://receiver.example.test', 'encrypted', [
+            'production'
+          ])
+        )
+
+      const printed = yield* output(
+        '--import-from',
+        'vercel',
+        '--only',
+        'reports',
+        '--on-existing',
+        'reuse'
+      )
+
+      expect(process.exitCode).toBeUndefined()
+      expect(printed).toContain(
+        'manual: 1Password item acme-prod/acme-app-prod got REPORT_RECEIVER_URL from Vercel but not REPORT_RECEIVER_TOKEN; add it by hand'
+      )
+      expect(printed).not.toContain('kept report token acme-app-prod')
+      expect(world.reports.tokens.map(token => token.name)).toEqual(['acme-app-dev'])
+    })
+  )
+})
+
+/** A destination holding `present`, with what an import decided. */
+const fakeDestination = (
+  held: {
+    readonly imported?: ReadonlyArray<string>
+    readonly unreadable?: ReadonlyArray<string>
+  },
+  present: ReadonlyArray<string>
+): Destination => ({
+  label: 'item',
+  place: 'item',
+  store: 'item',
+  guardsUnkeyed: true,
+  state: keys =>
+    keys.every(key => present.includes(key))
+      ? 'complete'
+      : keys.some(key => present.includes(key))
+        ? 'partial'
+        : 'none',
+  imported: keys => keys.filter(key => held.imported?.includes(key) === true),
+  unreadable: keys => keys.filter(key => held.unreadable?.includes(key) === true),
+  blocked: () => [],
+  write: () => Effect.succeed(Option.none())
+})
+
+describe('holdReason', () => {
+  it('holds what an import decided or could not read, so neon never writes over it', () => {
+    expect(
+      holdReason(
+        fakeDestination({ imported: ['DATABASE_URL'] }, ['DATABASE_URL']),
+        'DATABASE_URL',
+        ['DATABASE_URL']
+      )
+    ).toEqual(Option.some('  kept DATABASE_URL in item: decided by the import from Vercel'))
+    expect(
+      Option.isSome(
+        holdReason(fakeDestination({ unreadable: ['DATABASE_URL'] }, []), 'DATABASE_URL', [
+          'DATABASE_URL'
+        ])
+      )
+    ).toBe(true)
+    expect(
+      holdReason(fakeDestination({}, ['DATABASE_URL']), 'DATABASE_URL', ['DATABASE_URL'])
+    ).toEqual(Option.none())
   })
 })

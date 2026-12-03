@@ -9,8 +9,15 @@ const headers = (apiKey: Redacted.Redacted<string>) => ({
 
 const Domain = Schema.Struct({ id: Schema.String, name: Schema.String, status: Schema.String })
 
-/** The sender domain must be registered and verified in this Resend account. */
-export const requireVerifiedDomain = (apiKey: Redacted.Redacted<string>, name: string) =>
+/**
+ * The sender domain must be registered and verified in this Resend account. `source` says where the
+ * domain came from (`--email-from`, `resend.sending_domain`), so a failure names what to fix.
+ */
+export const requireVerifiedDomain = (
+  apiKey: Redacted.Redacted<string>,
+  name: string,
+  source: string
+) =>
   Effect.gen(function* () {
     const response = yield* requestJsonRequired(
       'Resend domain listing',
@@ -22,7 +29,7 @@ export const requireVerifiedDomain = (apiKey: Redacted.Redacted<string>, name: s
 
     if (domain === undefined || domain.status !== 'verified') {
       return yield* new ProviderError({
-        message: `Resend domain ${name} must be verified in the factory's Resend account (${domain === undefined ? 'not registered' : `status ${domain.status}`})`
+        message: `Resend domain ${name} (from ${source}) must be verified in the factory's Resend account (${domain === undefined ? 'not registered' : `status ${domain.status}`})`
       })
     }
   })
