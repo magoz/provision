@@ -23,19 +23,22 @@ const VolumeLine = Schema.fromJsonString(Schema.Tuple([Schema.NonEmptyString, Sc
 
 type DockerCall =
   | { readonly kind: 'answered'; readonly result: CapturedProcess }
-  | { readonly kind: 'unavailable'; readonly reason: string }
+  | { readonly kind: 'missing' }
+  | { readonly kind: 'unrunnable' }
+  | { readonly kind: 'timeout' }
 
-/** Runs `docker`, never failing: a missing binary or a timeout is `Unavailable`. */
+/** Runs `docker`, never failing: a missing or unrunnable binary, or a timeout, is data. */
 const docker = (args: ReadonlyArray<string>, timeout: Duration.Duration) =>
   capture('docker', args).pipe(
     Effect.map((result): DockerCall => ({ kind: 'answered', result })),
-    Effect.catchTag('ProcessError', () =>
-      Effect.succeed<DockerCall>({ kind: 'unavailable', reason: 'docker could not be started' })
+    Effect.catchTag('ProcessError', error =>
+      Effect.succeed<DockerCall>(
+        error.failure.kind === 'not-found' ? { kind: 'missing' } : { kind: 'unrunnable' }
+      )
     ),
     Effect.timeoutOrElse({
       duration: timeout,
-      orElse: () =>
-        Effect.succeed<DockerCall>({ kind: 'unavailable', reason: 'docker did not answer in time' })
+      orElse: () => Effect.succeed<DockerCall>({ kind: 'timeout' })
     })
   )
 
@@ -45,6 +48,13 @@ const failed = (
   volumes: ReadonlyArray<string>
 ): DockerReport => ({ status: 'failed', reason, containers, volumes })
 
+const unchecked = (reason: string): DockerReport => ({
+  status: 'unchecked',
+  reason,
+  containers: [],
+  volumes: []
+})
+
 const parseLines = <A>(stdout: string, decode: (line: string) => Option.Option<A>) => {
   const lines = stdout.split('\n').filter(line => line.trim() !== '')
   const decoded = lines.map(decode)
@@ -52,46 +62,54 @@ const parseLines = <A>(stdout: string, decode: (line: string) => Option.Option<A
   return decoded.every(Option.isSome) ? Option.some(decoded.map(line => line.value)) : Option.none()
 }
 
+const succeeded = (call: DockerCall) => call.kind === 'answered' && call.result.exitCode === 0
+
+/** Whether a listing answered usably; anything else, once the daemon answered, is a failure. */
+const listed = (call: DockerCall) =>
+  call.kind === 'answered' && call.result.exitCode === 0
+    ? Option.some(call.result.stdout)
+    : Option.none<string>()
+
 /**
  * Removes the containers (with their anonymous volumes) and then the named volumes labelled
  * `dev.checkout=<checkout>`, matching the label value exactly: a checkout's labels never match its
- * parent, sibling, or child paths. Docker being unavailable is `unchecked`, not a failure; once
- * Docker answers, anything it cannot list or remove fails.
+ * parent, sibling, or child paths.
+ *
+ * Docker is `unchecked` (not a failure) only when it is unavailable: not installed, not runnable,
+ * or its daemon does not answer `docker version` (not running, socket permissions, timeout). Once
+ * the daemon answers, a failed or unreadable listing, or any removal that fails, is `failed`.
+ * Each container and volume is removed on its own, so the report lists exactly what went, and the
+ * reason names what did not.
  */
 export const removeCheckoutDocker = (checkout: string) =>
   Effect.gen(function* () {
+    const probe = yield* docker(['version', '--format', '{{json .Server.Version}}'], listTimeout)
+
+    switch (probe.kind) {
+      case 'missing':
+        return unchecked('docker is not installed')
+      case 'unrunnable':
+        return unchecked('docker could not be run')
+      case 'timeout':
+        return unchecked('the Docker daemon did not answer in time')
+      case 'answered':
+        // The CLI exits non-zero when it cannot reach the daemon (not running, socket permissions).
+        if (probe.result.exitCode !== 0) return unchecked('the Docker daemon did not answer')
+    }
+
     const filter = ['--filter', `label=${checkoutLabel}`]
 
-    const listedContainers = yield* docker(
-      ['ps', '--all', '--no-trunc', ...filter, '--format', containerFormat],
-      listTimeout
+    const containerOutput = listed(
+      yield* docker(
+        ['ps', '--all', '--no-trunc', ...filter, '--format', containerFormat],
+        listTimeout
+      )
     )
 
-    if (listedContainers.kind === 'unavailable') {
-      const report: DockerReport = {
-        status: 'unchecked',
-        reason: listedContainers.reason,
-        containers: [],
-        volumes: []
-      }
-
-      return report
-    }
-
-    // The CLI exits non-zero when it cannot reach the daemon (not running, socket permissions).
-    if (listedContainers.result.exitCode !== 0) {
-      const report: DockerReport = {
-        status: 'unchecked',
-        reason: 'the Docker daemon did not answer',
-        containers: [],
-        volumes: []
-      }
-
-      return report
-    }
+    if (Option.isNone(containerOutput)) return failed('docker could not list containers', [], [])
 
     const containerLines = parseLines(
-      listedContainers.result.stdout,
+      containerOutput.value,
       Schema.decodeUnknownOption(ContainerLine)
     )
 
@@ -99,54 +117,52 @@ export const removeCheckoutDocker = (checkout: string) =>
       return failed('docker answered an unreadable container list', [], [])
     }
 
-    const listedVolumes = yield* docker(
-      ['volume', 'ls', ...filter, '--format', volumeFormat],
-      listTimeout
+    const volumeOutput = listed(
+      yield* docker(['volume', 'ls', ...filter, '--format', volumeFormat], listTimeout)
     )
 
-    if (listedVolumes.kind === 'unavailable' || listedVolumes.result.exitCode !== 0) {
-      return failed('docker could not list volumes', [], [])
-    }
+    if (Option.isNone(volumeOutput)) return failed('docker could not list volumes', [], [])
 
-    const volumeLines = parseLines(
-      listedVolumes.result.stdout,
-      Schema.decodeUnknownOption(VolumeLine)
-    )
+    const volumeLines = parseLines(volumeOutput.value, Schema.decodeUnknownOption(VolumeLine))
 
     if (Option.isNone(volumeLines)) {
       return failed('docker answered an unreadable volume list', [], [])
     }
 
-    const containers = containerLines.value
+    const labelledContainers = containerLines.value
       .filter(([, , label]) => label === checkout)
       .map(([id, name]): RemovedContainer => ({ id, name }))
 
-    const volumes = volumeLines.value
+    const labelledVolumes = volumeLines.value
       .filter(([, label]) => label === checkout)
       .map(([name]) => name)
 
-    if (containers.length > 0) {
-      const removed = yield* docker(
-        ['rm', '--force', '--volumes', ...containers.map(container => container.id)],
-        removeTimeout
-      )
+    const containers: Array<RemovedContainer> = []
+    const keptContainers: Array<string> = []
 
-      if (removed.kind === 'unavailable' || removed.result.exitCode !== 0) {
-        return failed(
-          `docker rm failed for ${containers.map(container => container.name).join(', ')}`,
-          [],
-          []
-        )
-      }
+    for (const container of labelledContainers) {
+      const removed = yield* docker(['rm', '--force', '--volumes', container.id], removeTimeout)
+
+      if (succeeded(removed)) containers.push(container)
+      else keptContainers.push(container.name)
     }
 
-    if (volumes.length > 0) {
-      const removed = yield* docker(['volume', 'rm', ...volumes], removeTimeout)
+    const volumes: Array<string> = []
+    const keptVolumes: Array<string> = []
 
-      if (removed.kind === 'unavailable' || removed.result.exitCode !== 0) {
-        return failed(`docker volume rm failed for ${volumes.join(', ')}`, containers, [])
-      }
+    for (const volume of labelledVolumes) {
+      const removed = yield* docker(['volume', 'rm', volume], removeTimeout)
+
+      if (succeeded(removed)) volumes.push(volume)
+      else keptVolumes.push(volume)
     }
+
+    const problems = [
+      keptContainers.length > 0 ? `docker rm failed for ${keptContainers.join(', ')}` : undefined,
+      keptVolumes.length > 0 ? `docker volume rm failed for ${keptVolumes.join(', ')}` : undefined
+    ].filter(problem => problem !== undefined)
+
+    if (problems.length > 0) return failed(problems.join('; '), containers, volumes)
 
     const report: DockerReport = { status: 'checked', containers, volumes }
 

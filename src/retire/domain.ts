@@ -15,6 +15,8 @@ export const retireRefusals = [
   'primary',
   'invalid-config',
   'locked',
+  'lock-failed',
+  'lease-records',
   'lease-config'
 ] as const
 

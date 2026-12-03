@@ -1,14 +1,21 @@
 import { execFileSync } from 'node:child_process'
-import { mkdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
-import { join, resolve } from 'node:path'
+import { chmod, mkdir, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { dirname, join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from '@effect/vitest'
 import { Effect, Layer, Option, Predicate } from 'effect'
 import { Command } from 'effect/cli'
+import type { HttpClient } from 'effect/http'
 import { dbCommand } from '../db/commands.ts'
+import type { DbEnvironment } from '../db/environment.ts'
 import { readLease } from '../db/lease.ts'
-import { captureOutput } from '../testing/console.ts'
+import { createLease } from '../db/operations.ts'
+import { captureOutput, type CapturedOutput } from '../testing/console.ts'
 import { fakeNeon } from '../testing/fake-neon.ts'
-import { scriptedProcessLayer, type Invocation } from '../testing/scripted-process.ts'
+import {
+  scriptedProcessLayer,
+  type Invocation,
+  type ScriptResult
+} from '../testing/scripted-process.ts'
 import { dbEnvironmentLayer, temporaryDirectory } from '../testing/temporary.ts'
 import { retireCommand } from './commands.ts'
 
@@ -43,9 +50,10 @@ interface FakeVolume {
 }
 
 interface DockerOptions {
-  /** `docker ps` exits 1, as the CLI does when the daemon is down. */
-  readonly unreachable?: boolean
-  readonly failRemoval?: 'containers' | 'volumes'
+  /** `down`: `docker version` exits 1 (daemon not running); `missing`: no docker executable. */
+  readonly daemon?: 'up' | 'down' | 'missing'
+  /** The daemon answers `version` but the container listing fails. */
+  readonly failListing?: boolean
 }
 
 /** What a step saw when it ran, to prove the order of teardown, Docker, and leases. */
@@ -58,19 +66,30 @@ interface Observation {
 const labelled = <A extends { readonly label: string | undefined }>(items: ReadonlyArray<A>) =>
   items.filter(item => item.label !== undefined)
 
-/** An in-memory Docker that answers like the CLI, label filter by key only (as we query it). */
+/**
+ * An in-memory Docker that answers like the CLI, label filter by key only (as we query it).
+ * Removing a container ID or volume name in `failing` exits 1.
+ */
 const fakeDocker = (
   options: DockerOptions,
   observe: (step: string) => void,
   containers: Array<FakeContainer>,
-  volumes: Array<FakeVolume>
+  volumes: Array<FakeVolume>,
+  failing: ReadonlySet<string>
 ) => {
-  return (invocation: Invocation) => {
+  return (invocation: Invocation): ScriptResult | undefined => {
     const [verb, action, ...rest] = invocation.args
 
+    if (options.daemon === 'missing') return { fails: 'not-found' }
+
+    if (verb === 'version') {
+      observe('docker version')
+
+      return options.daemon === 'down' ? { exitCode: 1 } : { stdout: '"29.0.0"' }
+    }
+
     if (verb === 'ps') {
-      observe('docker ps')
-      if (options.unreachable === true) return { exitCode: 1 }
+      if (options.failListing === true) return { exitCode: 1 }
 
       return {
         stdout: labelled(containers)
@@ -88,30 +107,36 @@ const fakeDocker = (
     }
 
     if (verb === 'rm') {
-      if (options.failRemoval === 'containers') return { exitCode: 1 }
       const ids = [action, ...rest].filter(arg => arg !== undefined && !arg.startsWith('--'))
-
-      for (const id of ids) {
-        const index = containers.findIndex(container => container.id === id)
-        if (index >= 0) containers.splice(index, 1)
-      }
+      if (ids.length !== 1) return { exitCode: 2 }
+      const [id] = ids
+      if (id === undefined || failing.has(id)) return { exitCode: 1 }
+      const index = containers.findIndex(container => container.id === id)
+      if (index >= 0) containers.splice(index, 1)
 
       return undefined
     }
 
     if (verb === 'volume' && action === 'rm') {
-      if (options.failRemoval === 'volumes') return { exitCode: 1 }
-
-      for (const name of rest) {
-        const index = volumes.findIndex(volume => volume.name === name)
-        if (index >= 0) volumes.splice(index, 1)
-      }
+      if (rest.length !== 1) return { exitCode: 2 }
+      const [name] = rest
+      if (name === undefined || failing.has(name)) return { exitCode: 1 }
+      const index = volumes.findIndex(volume => volume.name === name)
+      if (index >= 0) volumes.splice(index, 1)
 
       return undefined
     }
 
     return { exitCode: 1 }
   }
+}
+
+interface TeardownContext {
+  readonly worktree: string
+  /** `provision db create` on the worktree, as a concurrent caller would run it. */
+  readonly createStandalone: (lease: string) => Effect.Effect<CapturedOutput>
+  /** Creates a lease without the checkout lock (as `env` does internally, under its own lock). */
+  readonly createUnlocked: (lease: string) => Effect.Effect<void>
 }
 
 interface Fixture {
@@ -123,6 +148,8 @@ interface Fixture {
   readonly leases?: ReadonlyArray<string>
   /** Teardown deletes the worktree's `.env.local` (and with it the Neon profile). */
   readonly teardownRemovesEnv?: boolean
+  /** Runs during each teardown command, after the built-in behaviours. */
+  readonly onTeardown?: (context: TeardownContext) => Effect.Effect<void>
 }
 
 const fixture = (options: Fixture = {}) =>
@@ -159,7 +186,8 @@ const fixture = (options: Fixture = {}) =>
       { id: 'c2', name: 'feature-other-pg', label: `${worktree}-other` },
       { id: 'c3', name: 'feature-child-pg', label: join(worktree, 'apps') },
       { id: 'c4', name: 'primary-pg', label: primary },
-      { id: 'c5', name: 'unlabelled', label: undefined }
+      { id: 'c5', name: 'unlabelled', label: undefined },
+      { id: 'c6', name: 'feature-cache', label: worktree }
     ]
 
     const volumes: Array<FakeVolume> = [
@@ -172,8 +200,27 @@ const fixture = (options: Fixture = {}) =>
       observations.push({ step, containers: containers.length, branches: neon.branches.size })
     }
 
-    const docker = fakeDocker(options.docker ?? {}, observe, containers, volumes)
+    const failing = new Set<string>()
+    const docker = fakeDocker(options.docker ?? {}, observe, containers, volumes, failing)
     const invocations: Array<Invocation> = []
+
+    const context: TeardownContext = {
+      worktree,
+      createStandalone: lease =>
+        db('create', '--worktree', worktree, '--lease', lease, '--no-wait').pipe(Effect.orDie),
+      createUnlocked: lease =>
+        createLease({
+          worktree: Option.some(worktree),
+          ttl: '1d',
+          label: Option.none(),
+          envFile: '.env.local',
+          configEnvFile: Option.none(),
+          leaseName: lease,
+          keys: 'DATABASE_URL,DATABASE_URL_UNPOOLED',
+          forceNew: false,
+          noWait: true
+        }).pipe(Effect.provide(layer), Effect.asVoid, Effect.orDie)
+    }
 
     const script = (invocation: Invocation) => {
       if (invocation.command === 'docker') return docker(invocation)
@@ -184,15 +231,23 @@ const fixture = (options: Fixture = {}) =>
 
         if (options.failingTeardown?.includes(command) === true) return { exitCode: 1 }
 
-        return options.teardownRemovesEnv === true
-          ? Effect.promise(() => rm(join(worktree, '.env.local'))).pipe(Effect.as(undefined))
-          : undefined
+        return Effect.gen(function* () {
+          if (options.teardownRemovesEnv === true) {
+            yield* Effect.promise(() => rm(join(worktree, '.env.local'), { force: true }))
+          }
+
+          if (options.onTeardown !== undefined) yield* options.onTeardown(context)
+
+          return undefined
+        })
       }
 
       return { exitCode: 127 }
     }
 
-    const layer = Layer.mergeAll(
+    const layer: Layer.Layer<
+      Layer.Success<ReturnType<typeof scriptedProcessLayer>> | DbEnvironment | HttpClient.HttpClient
+    > = Layer.mergeAll(
       scriptedProcessLayer(script, invocations),
       dbEnvironmentLayer({ configHome, stateHome }),
       neon.layer
@@ -220,16 +275,28 @@ const fixture = (options: Fixture = {}) =>
 
     invocations.length = 0
 
+    const gitPath = (name: string) =>
+      resolve(
+        worktree,
+        execFileSync('git', ['-C', worktree, 'rev-parse', '--git-path', name], {
+          encoding: 'utf8'
+        }).trim()
+      )
+
     return {
       primary,
       worktree,
       neon,
       containers,
       volumes,
+      failing,
       observations,
       invocations,
       retire,
-      lease
+      lease,
+      db,
+      gitPath,
+      stateHome
     }
   })
 
@@ -258,7 +325,10 @@ describe('provision retire', () => {
         teardown: { status: 'ran', commands: 2 },
         docker: {
           status: 'checked',
-          containers: [{ id: 'c1', name: 'feature-pg' }],
+          containers: [
+            { id: 'c1', name: 'feature-pg' },
+            { id: 'c6', name: 'feature-cache' }
+          ],
           volumes: ['feature-data']
         },
         leases: {
@@ -288,9 +358,9 @@ describe('provision retire', () => {
 
       // Order: teardown while containers and branches exist, then Docker, then leases.
       expect(env.observations).toEqual([
-        { step: 'teardown pnpm env:local down', containers: 5, branches: 5 },
-        { step: 'teardown pnpm dev:stop', containers: 5, branches: 5 },
-        { step: 'docker ps', containers: 5, branches: 5 }
+        { step: 'teardown pnpm env:local down', containers: 6, branches: 5 },
+        { step: 'teardown pnpm dev:stop', containers: 6, branches: 5 },
+        { step: 'docker version', containers: 6, branches: 5 }
       ])
 
       const teardown = env.invocations.filter(invocation => invocation.args[0] === '-lc')
@@ -299,8 +369,11 @@ describe('provision retire', () => {
         true
       )
 
-      const removal = env.invocations.find(invocation => invocation.args[0] === 'rm')
-      expect(removal?.args).toEqual(['rm', '--force', '--volumes', 'c1'])
+      const removals = env.invocations.filter(invocation => invocation.args[0] === 'rm')
+      expect(removals.map(invocation => invocation.args)).toEqual([
+        ['rm', '--force', '--volumes', 'c1'],
+        ['rm', '--force', '--volumes', 'c6']
+      ])
       expect(env.containers.map(container => container.id)).toEqual(['c2', 'c3', 'c4', 'c5'])
       expect(env.volumes.map(volume => volume.name)).toEqual(['feature-other-data', 'primary-data'])
 
@@ -335,7 +408,7 @@ describe('provision retire', () => {
 
   it.live('reports Docker as unchecked when the daemon is unreachable, and still succeeds', () =>
     Effect.gen(function* () {
-      const env = yield* fixture({ docker: { unreachable: true }, leases: ['default'] })
+      const env = yield* fixture({ docker: { daemon: 'down' }, leases: ['default'] })
 
       const output = yield* env.retire('--repo', env.worktree, '--json')
 
@@ -345,32 +418,259 @@ describe('provision retire', () => {
         docker: { status: 'unchecked', reason: 'the Docker daemon did not answer' },
         leases: { status: 'checked', released: [{ lease: 'default', status: 'released' }] }
       })
-      expect(env.invocations.map(invocation => invocation.args[0])).toEqual(['ps'])
+      expect(env.invocations.map(invocation => invocation.args[0])).toEqual(['version'])
     })
   )
 
-  for (const failRemoval of ['containers', 'volumes'] as const) {
-    it.live(`fails, keeping the leases, when Docker cannot remove ${failRemoval}`, () =>
-      Effect.gen(function* () {
-        const env = yield* fixture({ docker: { failRemoval }, leases: ['default'] })
+  it.live('reports Docker as unchecked when docker is not installed', () =>
+    Effect.gen(function* () {
+      const env = yield* fixture({ docker: { daemon: 'missing' } })
 
-        const output = yield* env.retire('--repo', env.worktree, '--json')
+      const output = yield* env.retire('--repo', env.worktree, '--json')
 
-        expect(process.exitCode).toBe(2)
-        expect(parse(output.stdout)).toMatchObject({
-          status: 'failed',
-          reason: 'docker-failed',
-          docker: {
-            status: 'failed',
-            containers: failRemoval === 'volumes' ? [{ id: 'c1', name: 'feature-pg' }] : []
-          },
-          leases: { status: 'not-run', released: [] }
-        })
-        expect(output.stderr.at(-1)).toMatch(/^provision retire: docker: docker .*rm failed/)
-        expect(Option.isSome(yield* env.lease(env.worktree, 'default'))).toBe(true)
+      expect(process.exitCode).toBeUndefined()
+      expect(parse(output.stdout)).toMatchObject({
+        status: 'retired',
+        docker: { status: 'unchecked', reason: 'docker is not installed' }
       })
-    )
-  }
+    })
+  )
+
+  it.live('fails when a reachable daemon cannot list containers', () =>
+    Effect.gen(function* () {
+      const env = yield* fixture({ docker: { failListing: true }, leases: ['default'] })
+
+      const output = yield* env.retire('--repo', env.worktree, '--json')
+
+      expect(process.exitCode).toBe(2)
+      expect(parse(output.stdout)).toMatchObject({
+        status: 'failed',
+        reason: 'docker-failed',
+        docker: { status: 'failed', reason: 'docker could not list containers' },
+        leases: { status: 'not-run' }
+      })
+      expect(Option.isSome(yield* env.lease(env.worktree, 'default'))).toBe(true)
+    })
+  )
+
+  it.live('removes each resource on its own and reports exactly what went', () =>
+    Effect.gen(function* () {
+      const env = yield* fixture({ leases: ['default'] })
+      env.failing.add('c1')
+
+      const output = yield* env.retire('--repo', env.worktree, '--json')
+
+      expect(process.exitCode).toBe(2)
+      expect(parse(output.stdout)).toMatchObject({
+        status: 'failed',
+        reason: 'docker-failed',
+        docker: {
+          status: 'failed',
+          reason: 'docker rm failed for feature-pg',
+          containers: [{ id: 'c6', name: 'feature-cache' }],
+          volumes: ['feature-data']
+        },
+        leases: { status: 'not-run', released: [] }
+      })
+      expect(Option.isSome(yield* env.lease(env.worktree, 'default'))).toBe(true)
+    })
+  )
+
+  it.live('names a volume Docker cannot remove', () =>
+    Effect.gen(function* () {
+      const env = yield* fixture()
+      env.failing.add('feature-data')
+
+      const output = yield* env.retire('--repo', env.worktree, '--json')
+
+      expect(process.exitCode).toBe(2)
+      expect(parse(output.stdout)).toMatchObject({
+        docker: {
+          status: 'failed',
+          reason: 'docker volume rm failed for feature-data',
+          containers: [
+            { id: 'c1', name: 'feature-pg' },
+            { id: 'c6', name: 'feature-cache' }
+          ],
+          volumes: []
+        }
+      })
+    })
+  )
+
+  it.live('resumes after teardown removed .env.local and a later step failed', () =>
+    Effect.gen(function* () {
+      const env = yield* fixture({
+        packageJson: { provision: { teardown: ['pnpm env:local down'] } },
+        teardownRemovesEnv: true,
+        leases: ['default', 'test']
+      })
+      env.failing.add('c1')
+
+      const first = yield* env.retire('--repo', env.worktree, '--json')
+
+      expect(process.exitCode).toBe(2)
+      expect(parse(first.stdout)).toMatchObject({ status: 'failed', reason: 'docker-failed' })
+      // The profiles that release the leases survived teardown, privately, in the Git directory.
+      const saved = env.gitPath('provision-retire.json')
+      expect((yield* Effect.promise(() => stat(saved))).mode & 0o777).toBe(0o600)
+      expect(yield* Effect.promise(() => readFile(saved, 'utf8'))).toContain('"default"')
+      process.exitCode = undefined
+      env.failing.clear()
+
+      const second = yield* env.retire('--repo', env.worktree, '--json', '--skip-teardown')
+
+      expect(process.exitCode).toBeUndefined()
+      expect(parse(second.stdout)).toMatchObject({
+        status: 'retired',
+        teardown: { status: 'skipped' },
+        leases: {
+          status: 'checked',
+          released: [
+            { lease: 'default', status: 'released' },
+            { lease: 'test', status: 'released' }
+          ]
+        }
+      })
+      expect([...env.neon.branches.keys()]).toEqual(['parent', 'br-3'])
+      expect(
+        yield* Effect.promise(() =>
+          stat(saved).then(
+            () => true,
+            () => false
+          )
+        )
+      ).toBe(false)
+    })
+  )
+
+  it.live('resumes after an interrupted run, rerunning teardown too', () =>
+    Effect.gen(function* () {
+      const env = yield* fixture({
+        packageJson: { provision: { teardown: ['pnpm env:local down'] } },
+        teardownRemovesEnv: true,
+        leases: ['default']
+      })
+      env.failing.add('feature-data')
+
+      yield* env.retire('--repo', env.worktree)
+      expect(process.exitCode).toBe(2)
+      process.exitCode = undefined
+      env.failing.clear()
+
+      const output = yield* env.retire('--repo', env.worktree, '--json')
+
+      expect(process.exitCode).toBeUndefined()
+      expect(parse(output.stdout)).toMatchObject({
+        status: 'retired',
+        teardown: { status: 'ran' },
+        leases: { released: [{ lease: 'default', status: 'released' }] }
+      })
+    })
+  )
+
+  it.live('refuses before teardown when a lease record cannot be read', () =>
+    Effect.gen(function* () {
+      const env = yield* fixture({
+        packageJson: { provision: { teardown: ['pnpm env:local down'] } },
+        leases: ['default']
+      })
+      const leases = join(env.stateHome, 'pi', 'sandbox-db', 'leases')
+      yield* Effect.promise(() => writeFile(join(leases, 'corrupt.json'), '{"version": 2'))
+
+      const output = yield* env.retire('--repo', env.worktree, '--json')
+
+      expect(process.exitCode).toBe(2)
+      expect(parse(output.stdout)).toMatchObject({
+        status: 'failed',
+        reason: 'lease-records',
+        teardown: { status: 'not-run' },
+        error: expect.stringContaining('corrupt.json')
+      })
+      expect(env.invocations).toEqual([])
+    })
+  )
+
+  it.live('refuses a standalone db create while it retires the checkout', () =>
+    Effect.gen(function* () {
+      const created: Array<CapturedOutput> = []
+      const exitCodes: Array<typeof process.exitCode> = []
+      const env = yield* fixture({
+        packageJson: { provision: { teardown: ['pnpm env:local down'] } },
+        onTeardown: context =>
+          context.createStandalone('late').pipe(
+            Effect.map(output => {
+              created.push(output)
+              exitCodes.push(process.exitCode)
+              process.exitCode = undefined
+            })
+          )
+      })
+
+      const output = yield* env.retire('--repo', env.worktree, '--json')
+
+      expect(process.exitCode).toBeUndefined()
+      expect(parse(output.stdout)).toMatchObject({ status: 'retired' })
+      expect(exitCodes).toEqual([2])
+      expect(created[0]?.stderr.join('\n')).toContain('already using')
+      expect(Option.isNone(yield* env.lease(env.worktree, 'late'))).toBe(true)
+    })
+  )
+
+  it.live('releases a lease created behind the lock during teardown (re-listed after it)', () =>
+    Effect.gen(function* () {
+      const env = yield* fixture({
+        packageJson: { provision: { teardown: ['pnpm env:local down'] } },
+        onTeardown: context => context.createUnlocked('late')
+      })
+
+      const output = yield* env.retire('--repo', env.worktree, '--json')
+
+      // Released after the first listing, then found by the final scan.
+      expect(process.exitCode).toBeUndefined()
+      expect(parse(output.stdout)).toMatchObject({
+        status: 'retired',
+        leases: { released: [{ lease: 'late', status: 'released' }] }
+      })
+    })
+  )
+
+  it.live('reports a lock it cannot create as lock-failed, not locked', () =>
+    Effect.gen(function* () {
+      const env = yield* fixture()
+      const gitDirectory = dirname(env.gitPath('provision-env.lock'))
+      yield* Effect.acquireRelease(
+        Effect.promise(() => chmod(gitDirectory, 0o500)),
+        () => Effect.promise(() => chmod(gitDirectory, 0o755))
+      )
+
+      const output = yield* env.retire('--repo', env.worktree, '--json')
+
+      expect(process.exitCode).toBe(2)
+      expect(parse(output.stdout)).toMatchObject({ status: 'failed', reason: 'lock-failed' })
+      expect(env.invocations).toEqual([])
+    })
+  )
+
+  it.live('refuses a standalone db create while env or retire holds the checkout lock', () =>
+    Effect.gen(function* () {
+      const env = yield* fixture()
+      yield* Effect.promise(() => mkdir(env.gitPath('provision-env.lock')))
+
+      const output = yield* env.db(
+        'create',
+        '--worktree',
+        env.worktree,
+        '--lease',
+        'x',
+        '--no-wait'
+      )
+
+      expect(process.exitCode).toBe(2)
+      expect(output.stderr.join('\n')).toContain('already using')
+      expect(Option.isNone(yield* env.lease(env.worktree, 'x'))).toBe(true)
+    })
+  )
 
   it.live('releases leases with profiles resolved before a teardown that deletes .env.local', () =>
     Effect.gen(function* () {
@@ -437,7 +737,13 @@ describe('provision retire', () => {
       expect(parse(output.stdout)).toMatchObject({
         status: 'retired',
         teardown: { status: 'skipped', commands: 1 },
-        docker: { status: 'checked', containers: [{ id: 'c1', name: 'feature-pg' }] },
+        docker: {
+          status: 'checked',
+          containers: [
+            { id: 'c1', name: 'feature-pg' },
+            { id: 'c6', name: 'feature-cache' }
+          ]
+        },
         leases: { status: 'checked', released: [{ lease: 'default', status: 'released' }] }
       })
       expect(env.invocations.some(invocation => invocation.args[0] === '-lc')).toBe(false)
@@ -464,7 +770,7 @@ describe('provision retire', () => {
       expect(
         env.invocations.filter(invocation => invocation.args[0] === '-lc').map(i => i.args[1])
       ).toEqual(['pnpm env:local down', 'pnpm env:local down'])
-      expect(env.containers).toHaveLength(5)
+      expect(env.containers).toHaveLength(6)
       expect(Option.isSome(yield* env.lease(env.worktree, 'default'))).toBe(true)
       expect(output.stdout.join('\n')).toContain('teardown: failed')
       expect(output.stderr.at(-1)).toContain('teardown command failed')
@@ -491,7 +797,7 @@ describe('provision retire', () => {
         error: expect.stringContaining('refusing the primary checkout')
       })
       expect(env.invocations).toEqual([])
-      expect(env.containers).toHaveLength(5)
+      expect(env.containers).toHaveLength(6)
     })
   )
 

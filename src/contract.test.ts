@@ -22,6 +22,8 @@ describe('contract', () => {
           'primary',
           'invalid-config',
           'locked',
+          'lock-failed',
+          'lease-records',
           'lease-config'
         ],
         failures: ['teardown-failed', 'docker-failed', 'leases-failed', 'unlock-failed']

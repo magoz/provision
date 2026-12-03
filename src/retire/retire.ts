@@ -1,8 +1,15 @@
-import { Console, Effect, FileSystem, Option, Result } from 'effect'
-import { allLeases } from '../db/lease.ts'
+import { Console, Effect, Exit, Option, Result } from 'effect'
 import type { SandboxConfig } from '../db/config.ts'
+import type { Lease } from '../db/domain.ts'
+import { allLeasesStrict } from '../db/lease.ts'
 import { releaseLease, resolveReleaseConfig } from '../db/operations.ts'
-import { acquireCheckoutLock, checkoutLockPath } from '../env/paths.ts'
+import { ensureLeaseProfile } from '../db/policy.ts'
+import {
+  acquireCheckoutLock,
+  checkoutLockPath,
+  releaseCheckoutLock,
+  type CheckoutLockError
+} from '../shared/checkout-lock.ts'
 import { inherit } from '../shared/process.ts'
 import { readRepoConfig } from '../shared/repo-config.ts'
 import { resolveRetiredCheckout } from './checkout.ts'
@@ -18,6 +25,7 @@ import {
   type RetireResult,
   type TeardownReport
 } from './domain.ts'
+import { readSavedProfiles, removeSavedProfiles, saveProfiles } from './release-profiles.ts'
 
 /** Progress lines: stdout normally, stderr with `--json` so stdout holds only the result. */
 const progress = (json: boolean, line: string) =>
@@ -68,42 +76,64 @@ const runTeardown = (checkout: string, commands: ReadonlyArray<string>, options:
     return { report: ran, error: Option.none<string>() }
   })
 
-/** The `provision db` leases recorded for exactly this checkout path, in name order. */
-const checkoutLeases = (checkout: string) =>
-  allLeases.pipe(Effect.map(leases => leases.filter(lease => lease.worktree === checkout)))
-
 /**
- * Resolves the Neon profile that releases each of the checkout's leases before anything changes,
- * because teardown may remove the checkout's `.env.local` that holds it. Refuses when any cannot
- * be resolved, so a lease is never stranded by a teardown that already ran.
+ * The `provision db` leases recorded for exactly this checkout path, in name order, from a strict
+ * read of every record: one that cannot be read could belong to this checkout.
  */
-const resolveLeaseConfigs = (checkout: string) =>
-  Effect.gen(function* () {
-    const configs = new Map<string, SandboxConfig>()
-
-    for (const lease of yield* checkoutLeases(checkout)) {
-      const config = yield* resolveReleaseConfig(lease).pipe(
-        Effect.mapError(error =>
-          refuse(
-            'lease-config',
-            `cannot resolve the Neon profile that releases lease ${lease.leaseName}: ${error.message}`
-          )
-        )
-      )
-
-      configs.set(lease.leaseName, config)
-    }
-
-    return configs
-  }).pipe(
-    Effect.catchTag('LeaseError', error =>
-      Effect.fail(refuse('lease-config', `cannot read lease records: ${error.message}`))
+const checkoutLeases = (checkout: string) =>
+  allLeasesStrict.pipe(
+    Effect.map(leases =>
+      leases
+        .filter(lease => lease.worktree === checkout)
+        .toSorted((a, b) => a.leaseName.localeCompare(b.leaseName))
     )
   )
 
 /**
- * Releases every `provision db` lease recorded for exactly this checkout path, in name order, with
- * the profiles resolved before teardown (a lease recorded since then resolves its own).
+ * The Neon profile that releases `lease`: its config env file's (or global auth), else the one a
+ * previous run saved before its teardown removed `.env.local`. Either must match the lease.
+ */
+const releaseConfig = (lease: Lease, saved: ReadonlyMap<string, SandboxConfig>) =>
+  resolveReleaseConfig(lease).pipe(
+    Effect.catch(error => {
+      const fallback = saved.get(lease.leaseName)
+
+      return fallback === undefined
+        ? Effect.fail(error)
+        : ensureLeaseProfile(fallback, lease).pipe(Effect.as(fallback))
+    }),
+    Effect.mapError(error =>
+      refuse(
+        'lease-config',
+        `cannot resolve the Neon profile that releases lease ${lease.leaseName}: ${error.message}`
+      )
+    )
+  )
+
+/**
+ * Before anything changes: the checkout's leases (strictly) and the profile releasing each one,
+ * saved (0600, in the checkout's Git directory) so a rerun can release them after teardown removed
+ * `.env.local`. Refuses when ownership or a profile cannot be established.
+ */
+const prepareLeases = (checkout: string) =>
+  Effect.gen(function* () {
+    const leases = yield* checkoutLeases(checkout).pipe(
+      Effect.mapError(error => refuse('lease-records', error.message))
+    )
+    const saved = yield* readSavedProfiles(checkout)
+    const configs = new Map<string, SandboxConfig>()
+
+    for (const lease of leases) configs.set(lease.leaseName, yield* releaseConfig(lease, saved))
+
+    if (configs.size > 0) yield* saveProfiles(checkout, configs)
+
+    return configs
+  })
+
+/**
+ * Releases every lease recorded for the checkout now (with the prepared profiles; one recorded
+ * since resolves its own), then verifies with a final strict scan that none is left, and deletes
+ * the saved profiles.
  */
 const releaseCheckoutLeases = (checkout: string, configs: ReadonlyMap<string, SandboxConfig>) =>
   Effect.gen(function* () {
@@ -147,6 +177,22 @@ const releaseCheckoutLeases = (checkout: string, configs: ReadonlyMap<string, Sa
       }
     }
 
+    const remaining = yield* Effect.result(checkoutLeases(checkout))
+
+    if (Result.isFailure(remaining)) {
+      return failed(`cannot verify that no lease remains: ${remaining.failure.message}`)
+    }
+
+    if (remaining.success.length > 0) {
+      return failed(
+        `lease ${remaining.success.map(lease => lease.leaseName).join(', ')} appeared while retiring; rerun`
+      )
+    }
+
+    const cleaned = yield* Effect.result(removeSavedProfiles(checkout))
+
+    if (Result.isFailure(cleaned)) return failed(cleaned.failure.message)
+
     const checked: LeasesReport = { status: 'checked', released }
 
     return checked
@@ -174,25 +220,78 @@ const failure = (
   error
 })
 
+/** Every step under the lock; never fails, a failure is a `failed` result. */
+const retireSteps = (
+  checkout: string,
+  teardownCommands: ReadonlyArray<string>,
+  options: RetireOptions
+) =>
+  Effect.gen(function* () {
+    const declared = teardownCommands.length
+    const leaseConfigs = yield* Effect.result(prepareLeases(checkout))
+
+    if (Result.isFailure(leaseConfigs)) {
+      return failure(checkout, leaseConfigs.failure.reason, leaseConfigs.failure.message, {
+        teardown: notRun.teardown(declared)
+      })
+    }
+
+    const teardown = yield* runTeardown(checkout, teardownCommands, options)
+
+    if (Option.isSome(teardown.error)) {
+      return failure(checkout, 'teardown-failed', teardown.error.value, {
+        teardown: teardown.report
+      })
+    }
+
+    const docker: DockerReport = yield* removeCheckoutDocker(checkout)
+
+    if (docker.status === 'failed') {
+      return failure(checkout, 'docker-failed', `docker: ${docker.reason}`, {
+        teardown: teardown.report,
+        docker
+      })
+    }
+
+    const leases = yield* releaseCheckoutLeases(checkout, leaseConfigs.success)
+
+    if (leases.status === 'failed') {
+      return failure(checkout, 'leases-failed', `leases: ${leases.reason}`, {
+        teardown: teardown.report,
+        docker,
+        leases
+      })
+    }
+
+    const retired: RetireResult = {
+      status: 'retired',
+      checkout,
+      teardown: teardown.report,
+      docker,
+      leases
+    }
+
+    return retired
+  })
+
 /**
  * The reverse of `provision env`, run before a linked worktree is deleted. Under the same
- * per-checkout lock as `env`, in this order:
+ * per-checkout lock as `env` (acquired with its release registered atomically), in this order:
+ * 0. the checkout's leases, read strictly, and the Neon profile releasing each, saved for reruns;
  * 1. `provision.teardown`, while everything still exists, so the repository can stop its own
  *    processes and dependants cleanly (for example `docker compose down` or a dev server);
  * 2. Docker containers and named volumes labelled `dev.checkout=<checkout>`, which catches what
  *    teardown left (or repositories without one);
  * 3. every `provision db` lease recorded for the checkout, last: remote, and bounded by its TTL if
- *    an earlier step stops the run.
+ *    an earlier step stops the run; then a final scan that none is left.
  *
- * Fails closed: the checkout must be a canonical linked worktree, configuration and the Neon
- * profile releasing every lease are resolved before any change, and the first failed step stops
- * the run. Every step is idempotent, so a
- * rerun resumes. Never deletes the checkout or its branch.
+ * Fails closed: the checkout must be a canonical linked worktree, configuration, lease ownership,
+ * and the profile releasing every lease are established before any change, and the first failed
+ * step stops the run. Every step is idempotent and the profiles survive teardown, so a rerun
+ * (with or without `--skip-teardown`) resumes. Never deletes the checkout or its branch.
  */
 export const retireCheckout = (options: RetireOptions) =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem
-
     const prepared = yield* Effect.result(
       Effect.gen(function* () {
         const checkout = yield* resolveRetiredCheckout(options.repo)
@@ -216,85 +315,41 @@ export const retireCheckout = (options: RetireOptions) =>
     }
 
     const { checkout, config, lockDirectory } = prepared.success
-    const declared = config.teardown.length
-    const locked = yield* Effect.result(acquireCheckoutLock(checkout, lockDirectory))
+    let unlocked: Exit.Exit<void, CheckoutLockError> = Exit.void
 
-    if (Result.isFailure(locked)) {
-      return failure(checkout, 'locked', locked.failure.message, {
-        teardown: notRun.teardown(declared)
-      })
-    }
-
-    let lockReleased = true
-
-    const steps = Effect.gen(function* () {
-      const leaseConfigs = yield* Effect.result(resolveLeaseConfigs(checkout))
-
-      if (Result.isFailure(leaseConfigs)) {
-        return failure(checkout, leaseConfigs.failure.reason, leaseConfigs.failure.message, {
-          teardown: notRun.teardown(declared)
-        })
-      }
-
-      const teardown = yield* runTeardown(checkout, config.teardown, options)
-
-      if (Option.isSome(teardown.error)) {
-        return failure(checkout, 'teardown-failed', teardown.error.value, {
-          teardown: teardown.report
-        })
-      }
-
-      const docker: DockerReport = yield* removeCheckoutDocker(checkout)
-
-      if (docker.status === 'failed') {
-        return failure(checkout, 'docker-failed', `docker: ${docker.reason}`, {
-          teardown: teardown.report,
-          docker
-        })
-      }
-
-      const leases = yield* releaseCheckoutLeases(checkout, leaseConfigs.success)
-
-      if (leases.status === 'failed') {
-        return failure(checkout, 'leases-failed', `leases: ${leases.reason}`, {
-          teardown: teardown.report,
-          docker,
-          leases
-        })
-      }
-
-      const retired: RetireResult = {
-        status: 'retired',
-        checkout,
-        teardown: teardown.report,
-        docker,
-        leases
-      }
-
-      return retired
-    })
-
-    const result = yield* steps.pipe(
-      Effect.ensuring(
-        fs.remove(locked.success, { recursive: true }).pipe(
-          Effect.catch(() =>
-            Effect.sync(() => {
-              lockReleased = false
+    const locked = yield* Effect.result(
+      Effect.acquireUseRelease(
+        acquireCheckoutLock(checkout, lockDirectory),
+        () => retireSteps(checkout, config.teardown, options),
+        lock =>
+          Effect.exit(releaseCheckoutLock(lock)).pipe(
+            Effect.map(exit => {
+              unlocked = exit
             })
           )
-        )
       )
     )
 
-    if (!lockReleased && result.status === 'retired') {
-      const unlocked: RetireResult = {
+    if (Result.isFailure(locked)) {
+      return failure(
+        checkout,
+        locked.failure.reason === 'held' ? 'locked' : 'lock-failed',
+        locked.failure.message,
+        { teardown: notRun.teardown(config.teardown.length) }
+      )
+    }
+
+    const result = locked.success
+
+    if (Exit.isFailure(unlocked) && result.status === 'retired') {
+      const failedUnlock: RetireResult = {
         ...result,
         status: 'failed',
         reason: 'unlock-failed',
-        error: `cannot release provision lock ${locked.success}`
+        error: `cannot release provision lock ${lockDirectory}`
       }
 
-      return unlocked
+      return failedUnlock
     }
 
     return result

@@ -227,6 +227,49 @@ export const allLeases = Effect.gen(function* () {
 })
 
 /**
+ * Every lease record, failing instead of skipping: an unreadable directory, an unreadable file, or
+ * a record that does not decode means ownership cannot be established (for `provision retire`,
+ * which must not miss a lease of the checkout it cleans up). `allLeases` stays lenient for
+ * listing.
+ */
+export const allLeasesStrict = Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem
+  const path = yield* Path.Path
+  const directory = yield* leaseDirectory
+
+  const entries = yield* fs
+    .readDirectory(directory)
+    .pipe(
+      Effect.mapError(
+        () => new LeaseError({ message: `cannot list lease records in ${directory}` })
+      )
+    )
+
+  const leases: Array<Lease> = []
+
+  for (const entry of entries.toSorted()) {
+    if (!entry.endsWith('.json')) continue
+
+    const file = path.join(directory, entry)
+    const content = yield* fs
+      .readFileString(file)
+      .pipe(Effect.mapError(() => new LeaseError({ message: `cannot read lease record ${file}` })))
+
+    const decoded = decodeLease(content)
+
+    if (Option.isNone(decoded)) {
+      return yield* new LeaseError({
+        message: `unreadable lease record ${file}; inspect or remove it, then rerun`
+      })
+    }
+
+    leases.push(decoded.value)
+  }
+
+  return leases
+})
+
+/**
  * Whether a record's expiry passed more than `graceMs` ago. Every branch is created with a Neon
  * `expires_at`, so Neon has already deleted such a branch and the record can be pruned without
  * credentials.

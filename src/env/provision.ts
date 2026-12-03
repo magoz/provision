@@ -3,6 +3,7 @@ import { Prompt } from 'effect/cli'
 import type { Lease } from '../db/domain.ts'
 import { readLease, writeLease } from '../db/lease.ts'
 import { createLease, releaseLease } from '../db/operations.ts'
+import { acquireCheckoutLock, checkoutLockPath } from '../shared/checkout-lock.ts'
 import { gitOutput } from '../shared/git.ts'
 import { readPrivately, writePrivately } from '../shared/private-file.ts'
 import { inherit } from '../shared/process.ts'
@@ -11,8 +12,6 @@ import { defaultDatabaseUrlKeys } from '../shared/sandbox-profile.ts'
 import { fail, type EnvConflictPolicy, type EnvError, type EnvOptions } from './domain.ts'
 import { installDependencies } from './install.ts'
 import {
-  acquireCheckoutLock,
-  checkoutLockPath,
   ensureLocalDirectory,
   ensurePrivateMode,
   ensureProvisionPaths,
@@ -353,8 +352,12 @@ export const provisionEnvironment = (options: EnvOptions) =>
     const localEnvFile = path.join(directory, '.env.local')
     const testEnvFile = path.join(directory, '.env.test')
     const vercelDirectory = path.join(directory, '.vercel')
-    const lockDirectory = yield* checkoutLockPath(repo)
-    const acquireLock = acquireCheckoutLock(repo, lockDirectory)
+    const lockDirectory = yield* checkoutLockPath(repo).pipe(
+      Effect.mapError(error => fail(error.message))
+    )
+    const acquireLock = acquireCheckoutLock(repo, lockDirectory).pipe(
+      Effect.mapError(error => fail(error.message))
+    )
 
     const state: RollbackState = {
       createdLocalEnv: false,

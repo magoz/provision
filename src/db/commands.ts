@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { Console, Effect, Option, Path, Predicate, Redacted, Result } from 'effect'
 import { Command, Flag, Prompt } from 'effect/cli'
+import { withCheckoutLock } from '../shared/checkout-lock.ts'
 import { resolveWorkspace } from '../shared/git.ts'
 import { report } from '../shared/output.ts'
 import { defaultDatabaseUrlKeys } from '../shared/sandbox-profile.ts'
@@ -291,7 +292,17 @@ const create = Command.make(
     )
   },
   ({ json, ...options }) =>
-    handled(Effect.flatMap(createLease(options), result => report(json, result.report)))
+    handled(
+      Effect.gen(function* () {
+        // Standalone creation holds the checkout lock, so it never overlaps `provision retire`
+        // (which would miss the new lease) or `provision env`. `env` creates its leases with
+        // `createLease` directly, under the lock it already holds.
+        const workspace = yield* resolveWorkspace(options.worktree)
+        const result = yield* withCheckoutLock(workspace.root, createLease(options))
+
+        return yield* report(json, result.report)
+      })
+    )
 ).pipe(Command.withDescription('Create or reuse a disposable database branch for a worktree.'))
 
 // ---------------------------------------------------------------------------
