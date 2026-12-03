@@ -68,7 +68,7 @@ env files keep whatever database Vercel provides; prefer `--database` for anythi
   `provision.setup`. No Vercel link or pull, no Neon leases: `--database` is ignored
   (informational line, exit 0) because deployed secrets come from the deploy tooling and
   `provision.setup` creates the local databases. Don't run `vercel env` commands for it.
-- **Development values** (`package.json` `"provision": { "env": "op://dev/<item>" }`, not for
+- **Development values** (`package.json` `"provision": { "env": "op://dev-provisioning/<item>" }`, not for
   Vercel apps): every text or concealed field of that 1Password item whose title is a variable
   name is written into `.env.local` before setup; other keys and comments in the file stay.
   `warning: development values … not pulled` means no 1Password credentials (or 1Password could
@@ -117,7 +117,7 @@ it, since labelled containers may remain.
 ## Add or change an environment variable
 
 For an app with `provision.env` (not on Vercel), the 1Password item is the source of truth: the
-human adds or changes the field (title = variable name, concealed for secrets) in the `dev` vault,
+human adds or changes the field (title = variable name, concealed for secrets) in the `dev-provisioning` vault,
 then you rerun `provision env --repo <checkout> --skip-install --skip-setup`. Keys the repository
 writes into `.env.local` itself are left alone.
 

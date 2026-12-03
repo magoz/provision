@@ -83,7 +83,7 @@ Repositories declare their needs in the root `package.json`. Everything is optio
   "provision": {
     "appDir": "apps/web", // monorepo app directory; default "."
     "platform": "cloudflare", // "vercel" or "cloudflare"; default: detected (see `provision env`)
-    "env": "op://dev/acme-app", // development values from 1Password (not for Vercel apps)
+    "env": "op://dev-provisioning/acme-app", // development values from 1Password (not for Vercel apps)
     "setup": ["pnpm db:migrate"], // run by `provision env` after provisioning
     "teardown": ["pnpm env:local down"], // run by `provision retire` before it cleans up
     "factory": {
@@ -600,26 +600,26 @@ third-party API keys for local development, from one 1Password item per project.
 read-only service account reads them for every project, so adding a project never needs a new
 service account.
 
-**Layout.** A vault `dev`; in it one item per project (for example a Secure Note `acme-app`, with
+**Layout.** A vault `dev-provisioning`; in it one item per project (for example a Server item `acme-app`, with
 a section "Environment"). Every text or concealed field is a variable: the field's title is the
 variable name (`[A-Za-z_][A-Za-z0-9_]*`). Notes, other field types, other titles, and empty fields
 are ignored with a notice; two fields with the same name fail the run. The repository points at
 its item:
 
 ```jsonc
-"provision": { "env": "op://dev/acme-app" }
+"provision": { "env": "op://dev-provisioning/acme-app" }
 ```
 
 **Owner setup, once:**
 
-1. In 1Password, create the vault `dev`, and in it one item per project (above).
-2. Create a service account `provision-dev` with read access to `dev` only (1Password.com:
+1. In 1Password, create the vault `dev-provisioning`, and in it one item per project (above).
+2. Create a service account `provision-dev` with read access to `dev-provisioning` only (1Password.com:
    Developer → Service accounts → New service account, or
-   `op service-account create provision-dev --vault dev:read_items`). Save its token.
+   `op service-account create provision-dev --vault dev-provisioning:read_items`). Save its token.
 3. On each machine, store the token: `provision config dev-token set` (hidden prompt), or pipe it
    (`op read "op://<vault>/<item>/credential" | provision config dev-token set`); never pass it as
    an argument. `provision config dev-token status` shows what `env` will use.
-4. For each new project: add its item to `dev` and `"env": "op://dev/<item>"` to its
+4. For each new project: add its item to `dev-provisioning` and `"env": "op://dev-provisioning/<item>"` to its
    `package.json`. No new service account.
 
 ```bash
@@ -629,8 +629,8 @@ provision config dev-token remove    # then revoke the token in 1Password
 ```
 
 The development token is **not** protected by the provision passphrase, unlike factory tokens:
-`provision env` must read it unattended (worktree tools, agents), and it can only read the `dev`
-vault, whose values end up in plain `.env.local` files on the same machine anyway. It is stored
+`provision env` must read it unattended (worktree tools, agents), and it can only read the
+`dev-provisioning` vault, whose values end up in plain `.env.local` files on the same machine anyway. It is stored
 under `${XDG_CONFIG_HOME:-~/.config}/provision/` with mode `0600`, encrypted with `systemd-creds
 --user` where that is installed (`dev-service-account.cred`; a failing `systemd-creds` stores
 nothing) and otherwise as a plain file (`dev-service-account.token`, macOS). Under a coding agent,
