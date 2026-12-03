@@ -20,7 +20,8 @@ describe('contract', () => {
           'subdirectory',
           'primary',
           'invalid-config',
-          'locked'
+          'locked',
+          'lease-config'
         ],
         failures: ['teardown-failed', 'docker-failed', 'leases-failed', 'unlock-failed']
       }

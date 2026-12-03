@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { mkdir, readFile, realpath, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from '@effect/vitest'
 import { Effect, Layer, Option, Predicate } from 'effect'
@@ -121,6 +121,8 @@ interface Fixture {
   readonly failingTeardown?: ReadonlyArray<string>
   /** Lease names created for the worktree before retiring it. */
   readonly leases?: ReadonlyArray<string>
+  /** Teardown deletes the worktree's `.env.local` (and with it the Neon profile). */
+  readonly teardownRemovesEnv?: boolean
 }
 
 const fixture = (options: Fixture = {}) =>
@@ -180,7 +182,11 @@ const fixture = (options: Fixture = {}) =>
         const command = invocation.args[1] ?? ''
         observe(`teardown ${command}`)
 
-        return options.failingTeardown?.includes(command) === true ? { exitCode: 1 } : undefined
+        if (options.failingTeardown?.includes(command) === true) return { exitCode: 1 }
+
+        return options.teardownRemovesEnv === true
+          ? Effect.promise(() => rm(join(worktree, '.env.local'))).pipe(Effect.as(undefined))
+          : undefined
       }
 
       return { exitCode: 127 }
@@ -365,6 +371,57 @@ describe('provision retire', () => {
       })
     )
   }
+
+  it.live('releases leases with profiles resolved before a teardown that deletes .env.local', () =>
+    Effect.gen(function* () {
+      const env = yield* fixture({
+        packageJson: { provision: { teardown: ['pnpm env:local down'] } },
+        teardownRemovesEnv: true,
+        leases: ['default', 'test']
+      })
+
+      const output = yield* env.retire('--repo', env.worktree, '--json')
+
+      expect(process.exitCode).toBeUndefined()
+      expect(parse(output.stdout)).toMatchObject({
+        status: 'retired',
+        teardown: { status: 'ran' },
+        leases: {
+          status: 'checked',
+          released: [
+            { lease: 'default', status: 'released' },
+            { lease: 'test', status: 'released' }
+          ]
+        }
+      })
+      expect([...env.neon.branches.keys()]).toEqual(['parent', 'br-3'])
+    })
+  )
+
+  it.live('refuses before teardown when a lease cannot be released', () =>
+    Effect.gen(function* () {
+      const env = yield* fixture({
+        packageJson: { provision: { teardown: ['pnpm env:local down'] } },
+        leases: ['default']
+      })
+      // The profile is gone and there is no global auth: nothing could release the lease.
+      yield* Effect.promise(() => rm(join(env.worktree, '.env.local')))
+
+      const output = yield* env.retire('--repo', env.worktree, '--json')
+
+      expect(process.exitCode).toBe(2)
+      expect(parse(output.stdout)).toMatchObject({
+        status: 'failed',
+        reason: 'lease-config',
+        teardown: { status: 'not-run', commands: 1 },
+        docker: { status: 'not-run' },
+        leases: { status: 'not-run' },
+        error: expect.stringContaining('lease default')
+      })
+      expect(env.invocations).toEqual([])
+      expect(Option.isSome(yield* env.lease(env.worktree, 'default'))).toBe(true)
+    })
+  )
 
   it.live('stops at a failed teardown command before touching Docker or leases', () =>
     Effect.gen(function* () {

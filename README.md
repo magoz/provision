@@ -513,6 +513,10 @@ Under the same per-checkout lock as `env`, in this order:
    deleted, and its URLs are removed from the env file. Leases go last: they are remote, and their
    TTL bounds them if an earlier step stops the run.
 
+Before step 1 it resolves the Neon profile that releases each lease (from the lease's
+`.env.local`, or global auth), so a teardown that deletes `.env.local` cannot strand a lease; when
+one cannot be resolved it refuses (`lease-config`) before teardown runs.
+
 It fails closed. `--repo` is required and must be the absolute, canonical path (no symlinks, `..`,
 or trailing slash) of a linked worktree's root: the repository's primary checkout, a missing or
 non-Git path, and any other spelling are refused before anything changes. Configuration is
@@ -566,6 +570,7 @@ Failure `reason`s (also in `provision contract` as `retireReasons`). Refusals ch
 | `primary`        | the repository's primary checkout; only linked worktrees are retired                        |
 | `invalid-config` | `package.json` `provision` is invalid                                                       |
 | `locked`         | `provision env` or another `retire` holds the checkout (for example setup is still running) |
+| `lease-config`   | a recorded lease's Neon profile (its `.env.local`, or global auth) cannot be resolved       |
 
 Failures stopped part way (the step reports say what already happened; rerun to resume):
 `teardown-failed`, `docker-failed`, `leases-failed`, and `unlock-failed` (every step finished but
@@ -679,7 +684,8 @@ passphrase read from the terminal: an agent that hides its variables still canno
       "subdirectory",
       "primary",
       "invalid-config",
-      "locked"
+      "locked",
+      "lease-config"
     ],
     "failures": ["teardown-failed", "docker-failed", "leases-failed", "unlock-failed"]
   }

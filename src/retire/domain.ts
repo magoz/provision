@@ -14,7 +14,8 @@ export const retireRefusals = [
   'subdirectory',
   'primary',
   'invalid-config',
-  'locked'
+  'locked',
+  'lease-config'
 ] as const
 
 export type RetireRefusal = (typeof retireRefusals)[number]
