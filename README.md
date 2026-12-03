@@ -457,8 +457,9 @@ Under a per-checkout lock, it:
    `provision retire` cannot clean the checkout up while setup creates resources. A setup command
    must not run `provision env` or `provision retire` on its own checkout: the lock refuses it. It
    may run `provision db create`, which joins this `env` run instead of taking the lock (the run is
-   alive on this host and an ancestor of the command); `env` waits for such a `db create` to finish
-   before it releases the lock, so `retire` never overlaps it.
+   alive on this host and an ancestor of the command; when the command's ancestry cannot be read,
+   the refusal says so); `env` waits for such a `db create` to finish (at most 10 minutes, see
+   [Stale lock](#provision-retire)) before it releases the lock, so `retire` never overlaps it.
 
 A failure in steps 1–6 rolls back what the run created (leases, env files, a new Vercel link). A
 failure in steps 7–8 keeps them, since they are valid; fix the cause and rerun to resume. For a Vercel
@@ -526,10 +527,10 @@ Under the same per-checkout lock as `env` (and a standalone `provision db create
 0. reads the checkout's lease records strictly (an unreadable record, or one whose file name does
    not match the worktree and lease it names, could be this checkout's: it refuses with
    `lease-records`; a record whose entry is deleted while it reads is skipped, but a dangling
-   symlink in its place is not) and resolves the Neon profile that
-   releases each lease: from its `.env.local`; else the profile an earlier run saved from it;
-   else global auth, read only then, so global credentials (such as the macOS keychain) are never
-   touched when a local or saved profile suffices (refuses with `lease-config` otherwise). Profiles read from `.env.local` are
+   symlink in its place is not) and resolves the Neon profile that releases each lease: from its
+   `.env.local`; else the profile an earlier run saved from it; else global auth, read only then,
+   so global credentials (such as the macOS keychain) are never touched when a local or saved
+   profile suffices (refuses with `lease-config` otherwise). Profiles read from `.env.local` are
    saved, mode `0600`, in the checkout's Git directory
    (`git rev-parse --git-path provision-retire.json`, outside the working tree), so a rerun can
    still release the leases after teardown removed `.env.local`; the file is deleted only once
@@ -565,13 +566,33 @@ nothing to do. It never deletes the checkout or its branch: callers delete both 
 `retired`, since a `provision env` run in between would recreate resources that nothing retires.
 
 **Stale lock.** The lock's holder records itself in an `owner.json` inside the lock directory
-(`kind`: `env`, `retire`, `db-create`, or `link-check`; `pid`, `host`, `startedAt`). A
-`provision env`, `retire`, or standalone `db create` killed with SIGKILL (or a crash) leaves the
-lock directory behind, and every later `env`, `retire`, or `db create` on that checkout refuses
-(`locked` for `retire`), naming the holder. When the holder's pid is no longer running on this
-host, the message says so and prints the command that removes the lock; `provision` never removes
-it itself. When no `provision` process is running on the checkout, remove it by hand
-(`rm -r "$(git -C <checkout> rev-parse --git-path provision-env.lock)"`) and rerun.
+(`kind`: `env`, `retire`, `db-create`, or `link-check`; its `pid` with the process's start time,
+`host`, `startedAt`, and a random token naming this acquisition). Every later `env`, `retire`, or
+`db create` on that checkout refuses (`locked` for `retire`) and says which state it found:
+
+- **starting**: no holder is recorded yet (a run between creating the lock and recording itself):
+  wait a moment and retry;
+- **in use**: the holder is running (its pid is alive and started when recorded, so a reused pid
+  does not count);
+- **finishing**: the holder renamed `owner.json` to `releasing.json` while it releases the lock (no
+  `db create` can join any more): wait and retry;
+- **joined**: a `provision db create` started by `env`'s setup is still running (its
+  `nested.<pid>.<start>.<random>` marker is checked for liveness the same way): wait and retry;
+- **stale**: only when the recorded holder is no longer running on this host and no joined
+  `db create` is (for example after a SIGKILL or a crash). The message prints the command that
+  removes the lock, with its absolute path; `provision` never removes it itself.
+
+A run removes the lock only while `owner.json` still records its own acquisition; otherwise its
+release fails (`unlock-failed` for `retire`) and leaves the lock. `env` waits for joined
+`db create` runs at most 10 minutes; past that its release fails, leaves the lock (holder record in
+`releasing.json`), and prints the pids to stop and the command that removes it. A lock that stays
+**starting** (a run killed before it recorded itself, or one left by `provision` 0.8.0 or
+earlier), or one recorded on another host, is never called stale: when no `provision` process runs
+on the checkout, remove it by hand and rerun:
+
+```bash
+rm -r "$(git -C <checkout> rev-parse --path-format=absolute --git-path provision-env.lock)"
+```
 
 **Moving a worktree.** Docker labels and lease records are keyed by the checkout's path, so run
 `provision retire` before `git worktree move`, then `provision env` at the new path; otherwise the
@@ -611,26 +632,27 @@ failure:
 
 Failure `reason`s (also in `provision contract` as `retireReasons`). Refusals changed nothing:
 
-| Refusal          | Meaning                                                                                                                                                                    |
-| ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `missing`        | nothing exists at the path: the checkout is already gone                                                                                                                   |
-| `not-directory`  | the path is a file or cannot be resolved                                                                                                                                   |
-| `invalid-path`   | the path contains control characters                                                                                                                                       |
-| `relative`       | the path is not absolute                                                                                                                                                   |
-| `not-canonical`  | symlinks, `..`, or a trailing slash; `error` names the canonical path                                                                                                      |
-| `not-git`        | not inside a Git checkout                                                                                                                                                  |
-| `subdirectory`   | inside a checkout, but not its root                                                                                                                                        |
-| `primary`        | the repository's primary checkout; only linked worktrees are retired                                                                                                       |
-| `invalid-config` | `package.json` `provision` is invalid                                                                                                                                      |
-| `locked`         | `provision env`, another `retire`, `db create`, or a link check holds the checkout (for example setup is still running), or a stale lock remains; `error` names the holder |
-| `lock-failed`    | the checkout lock could not be created (for example permissions)                                                                                                           |
-| `lease-records`  | a lease record (or the lease directory) cannot be read, or is filed under another name than its worktree and lease, so ownership cannot be established                     |
-| `lease-config`   | a recorded lease's Neon profile (its `.env.local`, a saved profile, or global auth) cannot be resolved                                                                     |
+| Refusal          | Meaning                                                                                                                                                                                                                            |
+| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `missing`        | nothing exists at the path: the checkout is already gone                                                                                                                                                                           |
+| `not-directory`  | the path is a file or cannot be resolved                                                                                                                                                                                           |
+| `invalid-path`   | the path contains control characters                                                                                                                                                                                               |
+| `relative`       | the path is not absolute                                                                                                                                                                                                           |
+| `not-canonical`  | symlinks, `..`, or a trailing slash; `error` names the canonical path                                                                                                                                                              |
+| `not-git`        | not inside a Git checkout                                                                                                                                                                                                          |
+| `subdirectory`   | inside a checkout, but not its root                                                                                                                                                                                                |
+| `primary`        | the repository's primary checkout; only linked worktrees are retired                                                                                                                                                               |
+| `invalid-config` | `package.json` `provision` is invalid                                                                                                                                                                                              |
+| `locked`         | `provision env`, another `retire`, `db create`, or a link check holds the checkout (starting, in use, finishing, or a `db create` joined to setup still running), or a stale lock remains; `error` says which and names the holder |
+| `lock-failed`    | the checkout lock could not be created (for example permissions)                                                                                                                                                                   |
+| `lease-records`  | a lease record (or the lease directory) cannot be read, or is filed under another name than its worktree and lease, so ownership cannot be established                                                                             |
+| `lease-config`   | a recorded lease's Neon profile (its `.env.local`, a saved profile, or global auth) cannot be resolved                                                                                                                             |
 
 Failures stopped part way (the step reports say what already happened; rerun to resume):
 `teardown-failed`, `docker-failed`, `leases-failed`, and `unlock-failed` (every step finished but
-the checkout lock could not be removed). When a step failed and the lock could not be removed
-either, `reason` stays the step's and `error` also names the lock.
+the checkout lock could not be removed, for example because it no longer records this run's
+acquisition; it is left in place, see [Stale lock](#provision-retire)). When a step failed and
+the lock could not be removed either, `reason` stays the step's and `error` also names the lock.
 
 Exit codes: `0` retired (including Docker `unchecked`), `1` usage error (for example no `--repo`),
 `2` refused or failed (one `provision retire: …` line on stderr, plus the result object with

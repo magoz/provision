@@ -43,9 +43,16 @@ skills/provision/   agent skill shipped with the package (`npx skills add magoz/
   (`src/testing/setup.ts` clears agent variables; scripted processes ignore the shell). New
   host-dependent behavior goes through a service.
 - Every mutation of a checkout (`env`, `retire`, standalone `db create`, a link reuse) holds the
-  checkout lock (`src/shared/checkout-lock.ts`), whose `owner.json` records the holder; `env`'s
-  internal lease creation does not re-take it, and a `db create` run by `env`'s setup joins it
-  (a `nested.*` marker `env` waits for before unlocking). Never break a lock automatically.
+  checkout lock (`src/shared/checkout-lock.ts`), whose `owner.json` records the holder (pid with
+  process start time, and a token naming the acquisition; a release removes only its own lock and
+  renames `owner.json` to `releasing.json` first); `env`'s internal lease creation does not
+  re-take it, and a `db create` run by `env`'s setup joins it (a `nested.*` marker `env` waits for,
+  at most `nestedWaitLimit`, before unlocking). Never break a lock automatically, and call a lock
+  stale only when its recorded holder and every joined process are gone.
+- Threat model: `provision` runs on the owner's own machine, and local processes are the owner's
+  or the owner's agents. Fix correctness bugs and races between our own commands; do not defend
+  against an adversary deliberately swapping directories or reusing pids at the exact wrong
+  moment, but fail closed where that is cheap.
 - Never print, log, or pass secrets as process arguments; use `Redacted` for secret values.
 - The repository is public: no operator, company, factory, vault, or private repository names in
   code, tests, or docs. Use `acme` / `example.test` placeholders.
