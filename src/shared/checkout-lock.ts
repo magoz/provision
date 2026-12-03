@@ -769,6 +769,18 @@ export const withCheckoutLock = <A, E, R>(
   })
 
 /**
+ * Runs `use` holding a lock at `lockDirectory` that is not a checkout's (its parent must exist),
+ * with the checkout lock's holder, stale, and refusal rules; refusals call it `label`. The
+ * factory's repository-wide lock uses it.
+ */
+export const withLockAt = <A, E, R>(
+  label: string,
+  lockDirectory: string,
+  kind: LockHolder,
+  use: Effect.Effect<A, E, R>
+) => holding(own(label, lockDirectory, kind), use)
+
+/**
  * `provision db create`: holds the checkout lock, or joins the `provision env` run whose setup it
  * runs in (see the module comment).
  */

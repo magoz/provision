@@ -26,6 +26,7 @@ import { resolveOpAuth, type OpAuthSource } from './op-credential.ts'
 import { resolveFactoryPlatform, selectSteps } from './platform.ts'
 import { readRegistry, type FactoryEntry, type Registry } from './registry.ts'
 import { refuseOverlaps } from './outputs.ts'
+import { withRepositoryLock } from './repository-lock.ts'
 import { importFromVercel, importSources, type ImportSource } from './vercel-import.ts'
 import { aiGatewayStep } from './steps/ai-gateway.ts'
 import { domainStep } from './steps/domain.ts'
@@ -291,7 +292,8 @@ export const runFactory = (options: FactoryOptions) =>
     const secrets = yield* parseSecretSpecs(options.secret)
 
     // Everything from here reads and writes provider state: a run that changes it holds the
-    // checkout lock (as env and retire do), so two factory runs never interleave their writes.
+    // checkout lock (as env and retire do) and the repository's factory lock, so two factory runs
+    // never interleave their writes, even from different clones.
     const apply = Effect.gen(function* () {
       const factory = yield* selectFactory(yield* readRegistry, options.factory, owner)
 
@@ -386,7 +388,11 @@ export const runFactory = (options: FactoryOptions) =>
       )
     })
 
-    return yield* options.dryRun ? apply : withCheckoutLock(workspace.root, 'factory', apply)
+    // The checkout's lock, then the repository's (shared by every checkout and clone of it), both
+    // held from before the first read until the last write (rotations included).
+    return yield* options.dryRun
+      ? apply
+      : withCheckoutLock(workspace.root, 'factory', withRepositoryLock(workspace.repository, apply))
   })
 
 export const factoryCommand = Command.make(
