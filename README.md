@@ -596,7 +596,7 @@ Exit codes: `0` retired (including Docker `unchecked`), `1` usage error (for exa
 ## Development values from 1Password
 
 Apps that are not on Vercel (Cloudflare apps, tools) can get their development values, such as
-third-party API keys for local development, from one 1Password item per project and stage. One box-wide,
+third-party API keys for local development, from one 1Password item per project and stage. One machine-wide,
 read-only service account reads them for every project, so adding a project never needs a new
 service account.
 

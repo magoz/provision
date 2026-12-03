@@ -4,7 +4,7 @@ import { capture } from './process.ts'
 /**
  * 1Password service-account tokens and their storage with `systemd-creds --user` (encrypted with
  * the user's credential key, TPM2-bound where available). Used by the factory's passphrase-sealed
- * tokens and by the box-wide development token.
+ * tokens and by the machine-wide development token.
  */
 
 export const serviceAccountTokenVariable = 'OP_SERVICE_ACCOUNT_TOKEN'

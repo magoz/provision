@@ -396,13 +396,13 @@ const opTokenRemove = Command.make('remove', { factory: factoryFlag }, ({ factor
 )
 
 /**
- * The box-wide development token has no passphrase (`provision env` reads it unattended), so the
+ * The machine-wide development token has no passphrase (`provision env` reads it unattended), so the
  * approval for changing it is who runs the command: an agent must never hold the token, and
  * removing it breaks every checkout's pull. `status` reveals nothing and stays open to agents.
  */
 const devTokenOwner: HumanOnlyReason = {
   reason: agent =>
-    `this command changes the box-wide 1Password development token, which only a human handles; ${agent} cannot run it`,
+    `this command changes the machine-wide 1Password development token, which only a human handles; ${agent} cannot run it`,
   hint: 'ask the human to run the next command in their own terminal; never ask for the token or handle its value'
 }
 
@@ -428,7 +428,7 @@ const devTokenSet = Command.make('set', {}, () =>
   )
 ).pipe(
   Command.withDescription(
-    'Store the box-wide read-only development token (stdin or hidden prompt, never argv), without the provision passphrase.'
+    'Store the machine-wide read-only development token (stdin or hidden prompt, never argv), without the provision passphrase.'
   )
 )
 
@@ -484,7 +484,7 @@ const devTokenRemove = Command.make('remove', {}, () =>
 
 const devToken = Command.make('dev-token').pipe(
   Command.withDescription(
-    'Manage the box-wide read-only 1Password token that provision env uses for provision.env.'
+    'Manage the machine-wide read-only 1Password token that provision env uses for provision.env.'
   ),
   Command.withSubcommands([devTokenSet, devTokenStatus, devTokenRemove])
 )

@@ -9,7 +9,7 @@ import {
 } from './service-account.ts'
 
 /**
- * The box-wide, read-only 1Password service-account token that gives every checkout its
+ * The machine-wide, read-only 1Password service-account token that gives every checkout its
  * development values (`provision.env`). Unlike factory tokens it is not sealed with the provision
  * passphrase: `provision env` must read it unattended (worktree tools, agents). It can only read
  * the development vault, whose values already live in plain `.env.local` files on this host.

@@ -36,7 +36,7 @@ describe('provision config dev-token', () => {
       expect(process.exitCode).toBe(4)
       expect(JSON.parse(set.stderr.join('\n'))).toMatchObject({
         status: 'approval_required',
-        reason: expect.stringContaining('box-wide 1Password development token')
+        reason: expect.stringContaining('machine-wide 1Password development token')
       })
       expect(invocations).toEqual([])
       process.exitCode = undefined
