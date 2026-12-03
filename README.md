@@ -528,7 +528,8 @@ Under the same per-checkout lock as `env` (and a standalone `provision db create
    `lease-records`; a record whose entry is deleted while it reads is skipped, but a dangling
    symlink in its place is not) and resolves the Neon profile that
    releases each lease: from its `.env.local`; else the profile an earlier run saved from it;
-   else global auth (refuses with `lease-config` otherwise). Profiles read from `.env.local` are
+   else global auth, read only then, so global credentials (such as the macOS keychain) are never
+   touched when a local or saved profile suffices (refuses with `lease-config` otherwise). Profiles read from `.env.local` are
    saved, mode `0600`, in the checkout's Git directory
    (`git rev-parse --git-path provision-retire.json`, outside the working tree), so a rerun can
    still release the leases after teardown removed `.env.local`; the file is deleted only once

@@ -18,7 +18,7 @@ import { Effect, Layer, Option, Predicate } from 'effect'
 import { Command } from 'effect/cli'
 import type { HttpClient } from 'effect/http'
 import { dbCommand } from '../db/commands.ts'
-import type { DbEnvironment } from '../db/environment.ts'
+import { DbEnvironment } from '../db/environment.ts'
 import { readLease } from '../db/lease.ts'
 import { createLease } from '../db/operations.ts'
 import { captureOutput, type CapturedOutput } from '../testing/console.ts'
@@ -28,7 +28,7 @@ import {
   type Invocation,
   type ScriptResult
 } from '../testing/scripted-process.ts'
-import { dbEnvironmentLayer, temporaryDirectory } from '../testing/temporary.ts'
+import { temporaryDirectory } from '../testing/temporary.ts'
 import { retireCommand } from './commands.ts'
 
 const git = (cwd: string, ...args: ReadonlyArray<string>) =>
@@ -164,6 +164,14 @@ interface Fixture {
   readonly onTeardown?: (context: TeardownContext) => Effect.Effect<void>
   /** Global auth (`NEON_AGENTS_SANDBOX_*`) for the same project, with its own key. */
   readonly globalAuth?: boolean
+  /** Whether the macOS keychain may hold the global key (`security`, scripted as absent). */
+  readonly keychain?: boolean
+}
+
+const globalAuth: Readonly<Record<string, string>> = {
+  NEON_AGENTS_SANDBOX_API_KEY: 'global-key',
+  NEON_AGENTS_SANDBOX_PROJECT_ID: 'project',
+  NEON_AGENTS_SANDBOX_PARENT_BRANCH: 'parent'
 }
 
 const fixture = (options: Fixture = {}) =>
@@ -215,6 +223,8 @@ const fixture = (options: Fixture = {}) =>
     }
 
     const failing = new Set<string>()
+    /** Every global-auth variable `provision` looked up. */
+    const globalLookups: Array<string> = []
     const docker = fakeDocker(options.docker ?? {}, observe, containers, volumes, failing)
     const invocations: Array<Invocation> = []
 
@@ -263,18 +273,15 @@ const fixture = (options: Fixture = {}) =>
       Layer.Success<ReturnType<typeof scriptedProcessLayer>> | DbEnvironment | HttpClient.HttpClient
     > = Layer.mergeAll(
       scriptedProcessLayer(script, invocations),
-      dbEnvironmentLayer({
-        configHome,
-        stateHome,
-        ...(options.globalAuth === true
-          ? {
-              variables: {
-                NEON_AGENTS_SANDBOX_API_KEY: 'global-key',
-                NEON_AGENTS_SANDBOX_PROJECT_ID: 'project',
-                NEON_AGENTS_SANDBOX_PARENT_BRANCH: 'parent'
-              }
-            }
-          : {})
+      Layer.succeed(DbEnvironment, {
+        configDirectory: join(configHome, 'pi'),
+        stateDirectory: join(stateHome, 'pi', 'sandbox-db'),
+        variable: name => {
+          globalLookups.push(name)
+
+          return options.globalAuth === true ? globalAuth[name] : undefined
+        },
+        keychain: options.keychain === true
       }),
       neon.layer
     )
@@ -322,7 +329,8 @@ const fixture = (options: Fixture = {}) =>
       lease,
       db,
       gitPath,
-      stateHome
+      stateHome,
+      globalLookups
     }
   })
 
@@ -578,39 +586,51 @@ describe('provision retire', () => {
     })
   )
 
-  it.live('prefers the saved profile over global auth once .env.local is gone', () =>
-    Effect.gen(function* () {
-      const env = yield* fixture({
-        packageJson: { provision: { teardown: ['pnpm env:local down'] } },
-        teardownRemovesEnv: true,
-        leases: ['default'],
-        globalAuth: true
+  it.live(
+    'prefers the saved profile over global auth once .env.local is gone, never reading it',
+    () =>
+      Effect.gen(function* () {
+        const env = yield* fixture({
+          packageJson: { provision: { teardown: ['pnpm env:local down'] } },
+          teardownRemovesEnv: true,
+          leases: ['default'],
+          globalAuth: true,
+          keychain: true
+        })
+        env.failing.add('c1')
+
+        yield* env.retire('--repo', env.worktree, '--json')
+        expect(process.exitCode).toBe(2)
+        process.exitCode = undefined
+        env.failing.clear()
+
+        const saved = env.gitPath('provision-retire.json')
+        // An atomic write a SIGKILL interrupted: a private copy of the profiles, key included.
+        const interrupted = `${saved}.4242.0a1b2c3d4e5f.tmp`
+        yield* Effect.promise(() => writeFile(interrupted, '{}', { mode: 0o600 }))
+
+        env.globalLookups.length = 0
+        env.invocations.length = 0
+
+        const second = yield* env.retire('--repo', env.worktree, '--json', '--skip-teardown')
+
+        expect(process.exitCode).toBeUndefined()
+        expect(parse(second.stdout)).toMatchObject({
+          status: 'retired',
+          leases: { released: [{ lease: 'default', status: 'released' }] }
+        })
+        // The lease's own profile released it, not the global key, which was never even read.
+        expect(env.neon.deletedWith).toEqual(['project-key'])
+        expect(env.globalLookups).toEqual([])
+        expect(
+          env.invocations.filter(
+            invocation => invocation.command === 'security' || invocation.args.includes('security')
+          )
+        ).toEqual([])
+        for (const file of [saved, interrupted]) {
+          expect(yield* exists(file)).toBe(false)
+        }
       })
-      env.failing.add('c1')
-
-      yield* env.retire('--repo', env.worktree, '--json')
-      expect(process.exitCode).toBe(2)
-      process.exitCode = undefined
-      env.failing.clear()
-
-      const saved = env.gitPath('provision-retire.json')
-      // An atomic write a SIGKILL interrupted: a private copy of the profiles, key included.
-      const interrupted = `${saved}.4242.0a1b2c3d4e5f.tmp`
-      yield* Effect.promise(() => writeFile(interrupted, '{}', { mode: 0o600 }))
-
-      const second = yield* env.retire('--repo', env.worktree, '--json', '--skip-teardown')
-
-      expect(process.exitCode).toBeUndefined()
-      expect(parse(second.stdout)).toMatchObject({
-        status: 'retired',
-        leases: { released: [{ lease: 'default', status: 'released' }] }
-      })
-      // The lease's own profile released it, not the global key.
-      expect(env.neon.deletedWith).toEqual(['project-key'])
-      for (const file of [saved, interrupted]) {
-        expect(yield* exists(file)).toBe(false)
-      }
-    })
   )
 
   it.live('removes stale saved state when no lease is recorded', () =>

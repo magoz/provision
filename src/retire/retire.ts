@@ -1,8 +1,8 @@
 import { Console, Effect, Option, Result } from 'effect'
-import type { SandboxConfig } from '../db/config.ts'
 import type { Lease } from '../db/domain.ts'
 import { allLeasesStrict } from '../db/lease.ts'
-import { releaseLease, resolveReleaseConfig } from '../db/operations.ts'
+import { loadGlobalConfig, loadWorktreeConfig, type SandboxConfig } from '../db/config.ts'
+import { releaseLease } from '../db/operations.ts'
 import { ensureLeaseProfile } from '../db/policy.ts'
 import {
   acquireCheckoutLock,
@@ -90,17 +90,23 @@ const checkoutLeases = (checkout: string) =>
   )
 
 /**
- * The Neon profile that releases `lease`, each candidate checked against it: the one in its config
- * env file; else the one a previous run saved from that file before its teardown removed it; else
- * global auth. The saved profile goes before global auth because it is the lease's own.
+ * The Neon profile that releases `lease`, resolved lazily and each candidate checked against it:
+ * the one in its config env file; else the one a previous run saved from that file before its
+ * teardown removed it; else, only when the env file declares no profile at all, global auth. The
+ * saved profile goes before global auth because it is the lease's own, and global credentials
+ * (for example the macOS keychain) are never read when it suffices.
  */
 const releaseConfig = (lease: Lease, saved: ReadonlyMap<string, SandboxConfig>) =>
   Effect.gen(function* () {
-    const resolved = yield* Effect.result(resolveReleaseConfig(lease))
+    const local = yield* Effect.result(
+      loadWorktreeConfig(lease.configEnvFile).pipe(
+        Effect.tap(config =>
+          Option.isSome(config) ? ensureLeaseProfile(config.value, lease) : Effect.void
+        )
+      )
+    )
 
-    if (Result.isSuccess(resolved) && resolved.success.backend === 'worktree-env') {
-      return resolved.success
-    }
+    if (Result.isSuccess(local) && Option.isSome(local.success)) return local.success.value
 
     const fallback = saved.get(lease.leaseName)
 
@@ -110,9 +116,12 @@ const releaseConfig = (lease: Lease, saved: ReadonlyMap<string, SandboxConfig>) 
       return fallback
     }
 
-    if (Result.isFailure(resolved)) return yield* Effect.fail(resolved.failure)
+    if (Result.isFailure(local)) return yield* Effect.fail(local.failure)
 
-    return resolved.success
+    const global = yield* loadGlobalConfig
+    yield* ensureLeaseProfile(global, lease)
+
+    return global
   }).pipe(
     Effect.mapError(error =>
       refuse(

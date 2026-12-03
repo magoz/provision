@@ -354,21 +354,12 @@ export interface ReleaseLeaseOptions {
   readonly leaseName: string
   readonly keepEnv: boolean
   /**
-   * The profile resolved earlier with {@link resolveReleaseConfig}, so a release still works after
-   * the lease's config env file is gone (`provision retire` runs teardown in between). It is
-   * re-checked against the lease record under the lease lock.
+   * A profile resolved earlier, so a release still works after the lease's config env file is gone
+   * (`provision retire` resolves it before its teardown runs). It is re-checked against the lease
+   * record under the lease lock.
    */
   readonly config?: SandboxConfig
 }
-
-/** The Neon profile that can release `lease`: its config env file's, or global auth. */
-export const resolveReleaseConfig = (lease: Lease) =>
-  Effect.gen(function* () {
-    const config = yield* loadConfig(lease.configEnvFile)
-    yield* ensureLeaseProfile(config, lease)
-
-    return config
-  })
 
 /** Deletes a lease's branch (after re-verifying its exact identity), env keys, and record. */
 export const releaseLease = (options: ReleaseLeaseOptions) =>
