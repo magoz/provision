@@ -11,10 +11,14 @@ export interface FakeField {
   readonly value: string
 }
 
-/** A 1Password item for `provision.env`, or `unreachable` (network, auth, or a missing item). */
+/**
+ * A 1Password item for `provision.env`, `unreachable` (network, auth, or a missing item), or
+ * `hangs` (never answers).
+ */
 export type FakeItem =
   | { readonly fields: ReadonlyArray<FakeField>; readonly notes?: string }
   | 'unreachable'
+  | 'hangs'
 
 export interface FakeRead {
   readonly reference: string
@@ -31,6 +35,8 @@ export const fakeOnePassword = (item: FakeItem = { fields: [] }) => {
       read: (reference, auth) =>
         Effect.suspend(() => {
           reads.push({ reference: reference.reference, auth: auth.kind })
+
+          if (item === 'hangs') return Effect.never
 
           return item === 'unreachable'
             ? Effect.fail(

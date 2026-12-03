@@ -1,4 +1,4 @@
-import { Cause, Console, Effect, Exit, FileSystem, Option, Path } from 'effect'
+import { Cause, Console, Duration, Effect, Exit, FileSystem, Option, Path } from 'effect'
 import { Prompt } from 'effect/cli'
 import type { Lease } from '../db/domain.ts'
 import { readLease, writeLease } from '../db/lease.ts'
@@ -632,9 +632,12 @@ export const provisionEnvironment = (options: EnvOptions) =>
         if (devValues !== undefined) {
           devValuesSummary = yield* pullDevValues({
             reference: devValues,
-            envFile: localEnvFile,
+            repo,
+            appDir,
+            directory,
             envConflict: options.envConflict,
-            nonInteractive: options.nonInteractive
+            nonInteractive: options.nonInteractive,
+            timeout: Duration.seconds(60)
           })
         }
 

@@ -1,11 +1,19 @@
-import { Console, Effect, Redacted, Result } from 'effect'
+import * as NodeFs from 'node:fs/promises'
+import { Console, Duration, Effect, Path, Redacted, Result } from 'effect'
 import { Prompt } from 'effect/cli'
 import { resolveDevAuth } from '../shared/dev-token.ts'
-import { conflictingEnvKeys, envKeyPattern, mergeEnvValues } from '../shared/env-file.ts'
-import { OnePasswordItems, type DevItem } from '../shared/onepassword-items.ts'
+import { envKeyPattern } from '../shared/env-file.ts'
+import { conflictingEnvKeys, mergeEnvValues } from '../shared/env-merge.ts'
+import {
+  OnePasswordItems,
+  OnePasswordReadError,
+  type DevItem
+} from '../shared/onepassword-items.ts'
 import { readPrivately, writePrivately } from '../shared/private-file.ts'
 import type { ItemReference } from '../shared/repo-config.ts'
 import { fail, type EnvConflictPolicy } from './domain.ts'
+import { ensureProvisionPaths, ensureSecretPath, resolveAppDirectory } from './paths.ts'
+import { ensureNoLocalResetConsent, resetConsentKey } from './sanitize.ts'
 
 export interface DevValueSelection {
   readonly values: ReadonlyArray<readonly [string, Redacted.Redacted<string>]>
@@ -47,11 +55,49 @@ export const selectDevValues = (item: DevItem) =>
 
 export interface DevValuesRequest {
   readonly reference: ItemReference
-  /** Absolute `.env.local` of the selected app (validated: ignored, untracked, no symlinks). */
-  readonly envFile: string
+  /** Absolute checkout root. */
+  readonly repo: string
+  /** Checkout-relative app directory, and the absolute one it resolved to before install. */
+  readonly appDir: string
+  readonly directory: string
   readonly envConflict: EnvConflictPolicy
   readonly nonInteractive: boolean
+  /** How long the 1Password read may take while the checkout lock is held. */
+  readonly timeout: Duration.Duration
 }
+
+/**
+ * Revalidates, right before writing, what was checked before install (a lifecycle script may have
+ * changed it since): the app directory still resolves to the same canonical path, and
+ * `.env.local` is still reached without symlinks, untracked, and git-ignored. Returns the file.
+ */
+const revalidateEnvFile = (request: DevValuesRequest) =>
+  Effect.gen(function* () {
+    const path = yield* Path.Path
+    const { directory } = yield* resolveAppDirectory(request.repo, request.appDir)
+
+    if (directory !== request.directory) {
+      return yield* fail(
+        `app directory ${request.appDir} changed during install; refusing to write`
+      )
+    }
+
+    yield* ensureProvisionPaths(directory, ['.env.local'])
+    yield* ensureSecretPath(request.repo, path.join(request.appDir, '.env.local'))
+
+    return path.join(directory, '.env.local')
+  })
+
+/** Whether `file` is a regular file with mode `0600` (a missing file needs no repair). */
+const isPrivate = (file: string) =>
+  Effect.tryPromise({
+    try: async () => {
+      const info = await NodeFs.lstat(file).catch(() => undefined)
+
+      return info === undefined || (info.isFile() && (info.mode & 0o777) === 0o600)
+    },
+    catch: () => fail('cannot inspect .env.local')
+  })
 
 const warn = (message: string) => Console.error(`provision env: warning: ${message}`)
 
@@ -101,7 +147,19 @@ export const pullDevValues = (request: DevValuesRequest) =>
       return 'skipped (no 1Password credentials)'
     }
 
-    const read = yield* Effect.result((yield* OnePasswordItems).read(request.reference, auth))
+    const read = yield* Effect.result(
+      (yield* OnePasswordItems).read(request.reference, auth).pipe(
+        Effect.timeoutOrElse({
+          duration: request.timeout,
+          orElse: () =>
+            Effect.fail(
+              new OnePasswordReadError({
+                message: `reading ${reference} did not finish within ${Duration.format(request.timeout)}`
+              })
+            )
+        })
+      )
+    )
 
     if (Result.isFailure(read)) {
       yield* warn(
@@ -117,22 +175,43 @@ export const pullDevValues = (request: DevValuesRequest) =>
       yield* Console.error(`provision env: notice: ${reference}: ignored ${ignored}`)
     }
 
-    const before = yield* readPrivately(request.envFile).pipe(
+    // What `.env.local` may never hold (the destructive E2E reset consent) is dropped, not
+    // written: the rest of the item still applies, and the file stays valid for `env`.
+    const values = selection.values.filter(([key]) => key !== resetConsentKey)
+
+    if (values.length < selection.values.length) {
+      yield* warn(`${resetConsentKey} from ${reference} is never written to .env.local; dropped`)
+    }
+
+    const envFile = yield* revalidateEnvFile(request)
+    const before = yield* readPrivately(envFile).pipe(
       Effect.mapError(() => fail('cannot read .env.local'))
     )
 
-    const mode = yield* resolveConflicts(request, conflictingEnvKeys(before, selection.values))
+    const mode = yield* resolveConflicts(request, conflictingEnvKeys(before, values))
 
-    const merged = mergeEnvValues(before, selection.values, mode)
+    const merged = mergeEnvValues(before, values, mode)
 
     if (merged.unwritable.length > 0) {
       yield* warn(
-        `${merged.unwritable.join(', ')} from ${reference} cannot be written to .env.local unambiguously (quotes, backslashes, or $ in a multi-line value); left unchanged`
+        `${merged.unwritable.join(', ')} from ${reference} cannot be written to .env.local so that every dotenv reader reads the same value (a $, a carriage return, or quotes that no form keeps); left unchanged`
       )
     }
 
-    if (merged.content !== (before ?? '')) {
-      yield* writePrivately(request.envFile, merged.content).pipe(
+    if (merged.content === undefined) {
+      yield* warn(
+        `development values from ${reference} not merged: .env.local has declarations that dotenv readers disagree on; left unchanged`
+      )
+
+      return 'skipped (.env.local could not be merged safely)'
+    }
+
+    yield* ensureNoLocalResetConsent(merged.content)
+
+    // Write when the content changes, and also to make an existing file private again.
+    if (merged.content !== (before ?? '') || !(yield* isPrivate(envFile))) {
+      yield* revalidateEnvFile(request)
+      yield* writePrivately(envFile, merged.content).pipe(
         Effect.mapError(() => fail('cannot write .env.local'))
       )
     }

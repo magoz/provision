@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { realpathSync } from 'node:fs'
-import { mkdir, readFile, stat, symlink, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, readFile, stat, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from '@effect/vitest'
 import { Effect, Layer, Option } from 'effect'
@@ -83,6 +83,8 @@ interface Fixture {
   readonly host?: DevAuthHost
   /** The `provision.env` item (default: one with no fields). */
   readonly onePassword?: FakeItem
+  /** Runs during the dependency install (a lifecycle script). */
+  readonly onInstall?: (worktree: string) => Effect.Effect<void>
   /** Answers each setup command (default: success). */
   readonly onSetup?: (
     context: SetupContext,
@@ -151,6 +153,10 @@ const fixture = (options: Fixture = {}) =>
 
       if (invocation.args[0] === '-lc' && onSetup !== undefined) {
         return onSetup(context, invocation.args[1] ?? '')
+      }
+
+      if (invocation.command === 'pnpm' && options.onInstall !== undefined) {
+        return options.onInstall(worktree).pipe(Effect.as(undefined))
       }
 
       return vercelScript(invocation)
@@ -850,6 +856,63 @@ describe('provision env', () => {
 
         expect(process.exitCode).toBeUndefined()
         expect(env.onePassword.reads).toEqual([])
+      })
+    )
+
+    it.live('never writes ALLOW_E2E_DATABASE_RESET into .env.local', () =>
+      Effect.gen(function* () {
+        const env = yield* cloudflareWithEnv({
+          onePassword: {
+            fields: [
+              { title: 'ALLOW_E2E_DATABASE_RESET', value: '1' },
+              { title: 'API_KEY', value: 'abc' }
+            ]
+          }
+        })
+
+        const output = yield* captureOutput(env.run('--repo', env.worktree, '--non-interactive'))
+
+        expect(process.exitCode).toBeUndefined()
+        expect(yield* env.read('.env.local')).toBe('API_KEY=abc\n')
+        expect(output.stderr.join('\n')).toContain('ALLOW_E2E_DATABASE_RESET')
+        expect(setupCommands(env.invocations)).toEqual(['pnpm env:local'])
+      })
+    )
+
+    it.live('refuses to write when an install script stopped ignoring .env.local', () =>
+      Effect.gen(function* () {
+        const env = yield* cloudflareWithEnv({
+          onInstall: worktree =>
+            Effect.promise(() => writeFile(join(worktree, '.gitignore'), 'node_modules\n'))
+        })
+        yield* Effect.promise(() => writeFile(join(env.worktree, '.env.local'), existing))
+
+        yield* captureOutput(env.run('--repo', env.worktree, '--non-interactive'))
+
+        expect(process.exitCode).toBe(2)
+        expect(yield* env.read('.env.local')).toBe(existing)
+        expect(setupCommands(env.invocations)).toEqual([])
+      })
+    )
+
+    it.live('makes an existing .env.local private even when no value changes', () =>
+      Effect.gen(function* () {
+        const env = yield* cloudflareWithEnv({
+          onePassword: {
+            fields: [{ title: 'PUBLIC_URL', kind: 'text', value: 'https://old.example.test' }]
+          }
+        })
+        const file = join(env.worktree, '.env.local')
+        yield* Effect.promise(async () => {
+          await writeFile(file, existing)
+          await chmod(file, 0o644)
+        })
+
+        yield* captureOutput(env.run('--repo', env.worktree, '--non-interactive'))
+
+        expect(process.exitCode).toBeUndefined()
+        expect(yield* env.read('.env.local')).toBe(existing)
+        expect((yield* Effect.promise(() => stat(file))).mode & 0o777).toBe(0o600)
       })
     )
 
