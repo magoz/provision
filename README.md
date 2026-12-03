@@ -341,6 +341,16 @@ evidence yet, is a **Vercel app** and runs every step but `github`. `--domain` i
 - **R2 uploads** allow the headers a signed upload binds: `content-type` and `if-none-match`.
 - **Order.** `vercel` runs first; the other steps then run concurrently. Each step prints one block
   when it finishes, and a failing step lets the others finish before the run fails.
+- **Locks.** A run that changes anything (not a dry run) holds two locks from before its first read
+  until its last write, rotations included: the checkout's lock (the one `provision env` and
+  `retire` use; see [Stale lock](#provision-retire)) and a lock for the GitHub repository, under
+  `${XDG_CONFIG_HOME:-~/.config}/provision/factory-locks/<owner>/<repo>.lock`, shared by every
+  checkout and clone of it on this machine (its items, provider keys, and GitHub settings are per
+  repository). Either lock held, the run refuses with the same holder and stale-lock rules as
+  `provision env`. Vercel apps take them too.
+- **Overlaps.** Before anything is read, a run where two producers would write the same variable
+  to the same place (for example `--secret RESEND_API_KEY` with the `resend` step, `--secret
+  DATABASE_URL` with `neon`, or `--secret AUTH_EMAIL_FROM` with a sender) is refused.
 
 ### Cloudflare apps
 
@@ -365,20 +375,22 @@ that name counts as existing too. A field of a type `provision env` does not rea
 concealed), or several fields of one name, is never written or retyped: the run prints a `manual:`
 line instead. Built-in fields (username, password, notes) are not variables.
 
+A secret never goes into an existing text field: the field is left as it is, with a `manual:` line
+to make it concealed (`provision` never retypes a field).
+
 Writes use the factory's own 1Password credential, which needs write access to both vaults (see
 [Passphrase and 1Password authentication](#passphrase-and-1password-authentication)). The item JSON
 goes through `op`'s stdin, as `op` documents (`op item edit <item>` with piped input,
 `op item create --vault <vault> -`), never its arguments; one run writes one item at a time, reading
 it fresh first, and reads it back after every write to check each written field holds its value
-(compared in memory, never printed): otherwise the step fails before a rotation deletes the previous
-key. A failed write reports only the exit status and what the credential needs, never `op`'s own
-output, which could echo values.
-
-A run that changes anything holds the checkout's lock (the one `provision env` and `retire` use;
-see [Stale lock](#provision-retire)), so two factory runs, or a factory run and `env`, never
-interleave; a dry run does not take it. Before anything is read, a run where two producers would
-write the same variable to the same place (for example `--secret RESEND_API_KEY` with the `resend`
-step, `--secret DATABASE_URL` with `neon`, or `--secret AUTH_EMAIL_FROM` with a sender) is refused.
+with its type (concealed for secrets; compared in memory, never printed). A write `op` refused
+(non-zero exit) is a failure: a key created for it is revoked. A write `op` reported as done but
+that cannot be read back, or does not show the values, is **uncertain**: the item may hold the new
+values or the old ones, so the step fails, keeps both the new key and the previous one (on a
+rotation), and names both (never their values) in `manual:` lines for you to delete the one the item
+does not hold. Failures never repeat `op`'s output, of a write or of a revealed read, since it could
+echo values: they say the exit status, a fixed diagnosis (a vault the credential cannot see, `op`
+not signed in), and what the credential needs.
 
 | Step         | Creates                                                                                    | Development item (`<repo>-dev`)                  | Production item (`<repo>-prod`)                                         |
 | ------------ | ------------------------------------------------------------------------------------------ | ------------------------------------------------ | ----------------------------------------------------------------------- |
@@ -401,20 +413,26 @@ is left untouched on `reuse`, with a `manual:` line naming the missing ones; `ov
 all four from a fresh paste.
 
 `AUTH_EMAIL_FROM` is composed and its domain checked only when it will be written: a value the item
-keeps needs no Resend domain. `resend.sending_domain` must be a bare domain (`mail.acme.com`), never
-an address or a sender.
+keeps needs no Resend domain. When it will be written, the check runs before the step writes any
+secret, so a failing sender changes nothing. `resend.sending_domain` must be a bare domain
+(`mail.acme.com`), never an address or a sender: another value fails only a run that composes the
+sender (other runs proceed), and `config verify` reports it as a warning (exit 1).
 
 The **`github`** step uses your authenticated `gh` CLI (it needs admin access to the repository)
 and never touches workflow files:
 
 1. the GitHub environment `production`, **verified deployable from `main` only**: custom deployment
-   branch policies that are exactly `main` (not protected branches, not any branch, no other
-   branch or tag pattern). A new environment is created that way. An existing one that is not:
-   on `reuse` it is left alone; on `overwrite` it is switched to selected branches with `main`,
-   keeping its required reviewers (and self-review prevention), wait timer, and admin bypass,
-   then read again and its branches reported. Other branch or tag policies are never removed
-   automatically, and an environment with a protection rule `provision` cannot send back unchanged
-   (a custom deployment protection rule) is never updated;
+   branch policies that are exactly one, `main` of type `branch` (not protected branches, not any
+   branch, no other branch or tag pattern, no policy GitHub returns without a type). A new
+   environment is created that way. An existing one that is not: on `reuse` it is left alone; on
+   `overwrite` it is switched to selected branches with `main` (its policies listed again first; a
+   `main` that already exists counts as done), keeping its required reviewers (and self-review
+   prevention), wait timer, and admin bypass exactly, then read again and its branches reported.
+   Other branch or tag policies are never removed automatically, and an environment whose
+   protection cannot be sent back exactly (a custom deployment protection rule, a reviewer rule
+   that comes back without its reviewers, a missing rule list or admin-bypass setting) is never
+   updated: no protection is ever synthesized. Admin bypass is kept as it is: when it is on,
+   repository admins can still deploy past the main-only policy;
 2. its secrets `OP_SERVICE_ACCOUNT_TOKEN` and `CLOUDFLARE_API_TOKEN` (from the `deploy` section) and
    `CLOUDFLARE_ACCOUNT_ID` (`cloudflare.account_id`), the same for every app, passed to
    `gh secret set` through stdin, **only once the environment is verified main-only**; otherwise
@@ -432,7 +450,12 @@ and never touches workflow files:
    removed, `main` included and no longer excluded. Without `requiredChecks` it requires pull
    requests only and prints a `manual:` line. Where GitHub refuses rulesets (for example a
    private repository on a plan without them, HTTP 403), it prints a `manual:` line with what to
-   set by hand instead of failing.
+   set by hand instead of failing. It fails closed on what it cannot evaluate with certainty: a
+   ruleset `main` that targets tags or pushes is a naming conflict, and one using a ref pattern
+   other than an exact ref, `~ALL`, `~DEFAULT_BRANCH`, or a literal prefix with one trailing `*`
+   or `**` (for example `refs/heads/**/main`) is neither reused nor rebuilt: both are `manual:`
+   lines. Errors from these calls (environments, branch policies, rulesets; no secret in them)
+   include GitHub's message, so a 422 says what it refused.
 
 ```bash
 provision factory --checkout ~/src/acme-edge --sender-name Acme --email-from noreply@acme.com \
@@ -838,21 +861,21 @@ failure:
 
 Failure `reason`s (also in `provision contract` as `retireReasons`). Refusals changed nothing:
 
-| Refusal          | Meaning                                                                                                                                                                                                                                                         |
-| ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `missing`        | nothing exists at the path: the checkout is already gone                                                                                                                                                                                                        |
-| `not-directory`  | the path is a file or cannot be resolved                                                                                                                                                                                                                        |
-| `invalid-path`   | the path contains control characters                                                                                                                                                                                                                            |
-| `relative`       | the path is not absolute                                                                                                                                                                                                                                        |
-| `not-canonical`  | symlinks, `..`, or a trailing slash; `error` names the canonical path                                                                                                                                                                                           |
-| `not-git`        | not inside a Git checkout                                                                                                                                                                                                                                       |
-| `subdirectory`   | inside a checkout, but not its root                                                                                                                                                                                                                             |
-| `primary`        | the repository's primary checkout; only linked worktrees are retired                                                                                                                                                                                            |
-| `invalid-config` | `package.json` `provision` is invalid                                                                                                                                                                                                                           |
-| `locked`         | `provision env`, another `retire`, `db create`, or a link check holds the checkout (starting, in use, finishing, or a `db create` joined to setup still running), or a stale lock or one taken on another host remains; `error` says which and names the holder |
-| `lock-failed`    | the checkout lock could not be created (for example permissions)                                                                                                                                                                                                |
-| `lease-records`  | a lease record (or the lease directory) cannot be read, or is filed under another name than its worktree and lease, so ownership cannot be established                                                                                                          |
-| `lease-config`   | a recorded lease's Neon profile (its `.env.local`, a saved profile, or global auth) cannot be resolved                                                                                                                                                          |
+| Refusal          | Meaning                                                                                                                                                                                                                                                                                    |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `missing`        | nothing exists at the path: the checkout is already gone                                                                                                                                                                                                                                   |
+| `not-directory`  | the path is a file or cannot be resolved                                                                                                                                                                                                                                                   |
+| `invalid-path`   | the path contains control characters                                                                                                                                                                                                                                                       |
+| `relative`       | the path is not absolute                                                                                                                                                                                                                                                                   |
+| `not-canonical`  | symlinks, `..`, or a trailing slash; `error` names the canonical path                                                                                                                                                                                                                      |
+| `not-git`        | not inside a Git checkout                                                                                                                                                                                                                                                                  |
+| `subdirectory`   | inside a checkout, but not its root                                                                                                                                                                                                                                                        |
+| `primary`        | the repository's primary checkout; only linked worktrees are retired                                                                                                                                                                                                                       |
+| `invalid-config` | `package.json` `provision` is invalid                                                                                                                                                                                                                                                      |
+| `locked`         | `provision env`, another `retire`, `db create`, a link check, or a `provision factory` run holds the checkout (starting, in use, finishing, or a `db create` joined to setup still running), or a stale lock or one taken on another host remains; `error` says which and names the holder |
+| `lock-failed`    | the checkout lock could not be created (for example permissions)                                                                                                                                                                                                                           |
+| `lease-records`  | a lease record (or the lease directory) cannot be read, or is filed under another name than its worktree and lease, so ownership cannot be established                                                                                                                                     |
+| `lease-config`   | a recorded lease's Neon profile (its `.env.local`, a saved profile, or global auth) cannot be resolved                                                                                                                                                                                     |
 
 Failures stopped part way (the step reports say what already happened; rerun to resume):
 `teardown-failed`, `docker-failed`, `leases-failed`, and `unlock-failed` (every step finished but

@@ -117,9 +117,9 @@ since labelled containers may remain.
 - **`unlock-failed`**: every step finished, but the checkout lock could not be removed (for
   example it no longer records this run's acquisition); it is left in place. Keep the worktree;
   relay `error` to the human.
-- **`locked`**: `provision env` (or its setup), another `retire`, a `provision db create`, or a
-  link check holds the checkout; `error` says which state it found (from the lock's `owner.json`,
-  or `releasing.json` while a run finishes): **starting** (no holder recorded yet), **in use**,
+- **`locked`**: `provision env` (or its setup), another `retire`, a `provision db create`, a link
+  check, or a `provision factory` run holds the checkout; `error` says which state it found (from
+  the lock's `owner.json`, or `releasing.json` while a run finishes): **starting** (no holder recorded yet), **in use**,
   **finishing** (the holder is releasing the lock), or a `db create` started by `env`'s setup
   still running (its live `nested.*` marker), or the lock **changed hands** while it was checked.
   In each of these, wait and rerun. Only when `error` calls the lock **stale** (its recorded holder
@@ -328,8 +328,12 @@ secrets, QStash, reports) and `<prod_vault>/<repo>-prod` (what Alchemy deploys w
 - `two producers would write the same variable` (for example `--secret RESEND_API_KEY` with the
   `resend` step): drop the `--secret`. `resend.sending_domain must be a bare domain`: the human
   fixes the factory item field (`mail.acme.com`, not an address).
-- A non-dry run holds the checkout lock like `provision env`: don't run `env` on that checkout
-  while a factory run is going.
+- A non-dry run holds the checkout lock like `provision env`, and a lock for the repository shared
+  by every clone: don't run `env` on that checkout, or another factory run for the repository,
+  while it is going.
+- `manual: kept the new … (id …)` and `kept the previous … (id …) too`: a 1Password write could not
+  be verified, so both keys were kept; the human checks which one the item holds and deletes the
+  other. A `manual:` line about a text field: the human makes it concealed.
 - **Moving a live app from Vercel**: add `--import-from vercel` (with the same `--secret` flags).
   It copies the Vercel project's Production and Development variables into the items first, and
   the steps keep them (never regenerating an imported secret). Vercel cannot return Sensitive
