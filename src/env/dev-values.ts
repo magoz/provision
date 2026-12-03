@@ -3,7 +3,7 @@ import { Console, Duration, Effect, Path, Redacted, Result } from 'effect'
 import { Prompt } from 'effect/cli'
 import { resolveDevAuth } from '../shared/dev-token.ts'
 import { envKeyPattern } from '../shared/env-file.ts'
-import { conflictingEnvKeys, mergeEnvValues } from '../shared/env-merge.ts'
+import { conflictingEnvKeys, mergeEnvValues, partitionWritable } from '../shared/env-merge.ts'
 import {
   OnePasswordItems,
   OnePasswordReadError,
@@ -188,15 +188,26 @@ export const pullDevValues = (request: DevValuesRequest) =>
       Effect.mapError(() => fail('cannot read .env.local'))
     )
 
-    const mode = yield* resolveConflicts(request, conflictingEnvKeys(before, values))
-
-    const merged = mergeEnvValues(before, values, mode)
-
-    if (merged.unwritable.length > 0) {
-      yield* warn(
-        `${merged.unwritable.join(', ')} from ${reference} cannot be written to .env.local so that every dotenv reader reads the same value (a $, a carriage return, or quotes that no form keeps); left unchanged`
+    // Private first, whatever the merge decides below (a refusal included).
+    if (before !== undefined && !(yield* isPrivate(envFile))) {
+      yield* writePrivately(envFile, before).pipe(
+        Effect.mapError(() => fail('cannot make .env.local private'))
       )
     }
+
+    // Values no form writes exactly are left out before any conflict decision, so a key that is
+    // skipped anyway never stops the run (`--env-conflict=error`, or `ask` without a terminal).
+    const { writable, unwritable } = partitionWritable(values)
+
+    if (unwritable.length > 0) {
+      yield* warn(
+        `${unwritable.join(', ')} from ${reference} cannot be written to .env.local so that every dotenv reader reads the same value (a $, a carriage return, or quotes that no form keeps); left unchanged`
+      )
+    }
+
+    const mode = yield* resolveConflicts(request, conflictingEnvKeys(before, writable))
+
+    const merged = mergeEnvValues(before, writable, mode)
 
     if (merged.content === undefined) {
       yield* warn(
@@ -208,8 +219,13 @@ export const pullDevValues = (request: DevValuesRequest) =>
 
     yield* ensureNoLocalResetConsent(merged.content)
 
-    // Write when the content changes, and also to make an existing file private again.
-    if (merged.content !== (before ?? '') || !(yield* isPrivate(envFile))) {
+    if (merged.referenced.length > 0) {
+      yield* warn(
+        `${merged.referenced.join(', ')} from ${reference} ${merged.referenced.length === 1 ? 'is' : 'are'} referenced ($KEY or \${KEY}) by other declarations in .env.local; Vite expands those references, so what it reads for them changes too`
+      )
+    }
+
+    if (merged.content !== (before ?? '')) {
       yield* revalidateEnvFile(request)
       yield* writePrivately(envFile, merged.content).pipe(
         Effect.mapError(() => fail('cannot write .env.local'))

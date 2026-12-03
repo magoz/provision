@@ -39,15 +39,27 @@ export const parseDotenv = (content: string): ReadonlyMap<string, string> => {
   return values
 }
 
+/** What Node's reader (`util.parseEnv`, `node --env-file`) makes of `content`. */
+const parseNode = (content: string): ReadonlyMap<string, string> =>
+  new Map(
+    Object.entries(parseEnv(content)).flatMap(([key, value]) =>
+      value === undefined ? [] : [[key, value] as const]
+    )
+  )
+
+/** Every key either reader finds in `content` (the readers `mergeEnvValues` writes for). */
+export const declaredEnvKeys = (content: string): ReadonlySet<string> =>
+  new Set([...parseNode(content).keys(), ...parseDotenv(content).keys()])
+
 /** What both readers make of `content`; a key the two disagree on reads as `undefined`. */
 const readBoth = (content: string) => {
-  const node = parseEnv(content)
+  const node = parseNode(content)
   const dotenv = parseDotenv(content)
-  const keys = new Set([...Object.keys(node), ...dotenv.keys()])
+  const keys = new Set([...node.keys(), ...dotenv.keys()])
   const values = new Map<string, string | undefined>()
 
   for (const key of keys) {
-    const fromNode = Object.hasOwn(node, key) ? node[key] : undefined
+    const fromNode = node.get(key)
     values.set(key, fromNode === dotenv.get(key) ? fromNode : undefined)
   }
 
@@ -61,16 +73,17 @@ const roundTrips = (key: string, rendered: string, value: string) => {
 }
 
 /**
- * The first of bare (plain characters only), single-quoted, or double-quoted (`\n` for line breaks) that reads back as
- * exactly `value` through both readers; `undefined` when none does, or when `value` has `$` or a
- * carriage return.
+ * The first of bare (plain characters only), single-quoted, or double-quoted (`\n` for line
+ * breaks) that reads back as exactly `value` through both readers; `undefined` when none does, or
+ * when `value` has `$` or a carriage return.
  */
 export const renderEnvValue = (key: string, value: string): string | undefined => {
   if (value.includes('$') || value.includes('\r')) return undefined
 
   const candidates = [
-    // Bare only for characters no reader (or shell sourcing the file) treats specially.
-    /^[A-Za-z0-9_./:@+,%=~^-]*$/.test(value) ? value : undefined,
+    // Bare only for characters no reader, and no shell sourcing the file, treats specially (`~`
+    // is quoted: bash expands it after `=` and `:` in assignments).
+    /^[A-Za-z0-9_./:@+,%=^-]*$/.test(value) ? value : undefined,
     `'${value}'`,
     value.includes('\\') || value.includes('"') ? undefined : `"${value.replaceAll('\n', '\\n')}"`
   ]
@@ -169,9 +182,30 @@ export interface EnvMerge {
   readonly kept: ReadonlyArray<string>
   /** Values no form reads back exactly through every reader; the file is unchanged for them. */
   readonly unwritable: ReadonlyArray<string>
+  /**
+   * Added or updated keys another declaration references as `$KEY` or `${KEY}`: Vite
+   * (dotenv-expand) expands references, so what it reads for those declarations changes too.
+   */
+  readonly referenced: ReadonlyArray<string>
 }
 
 type Values = ReadonlyArray<readonly [string, Redacted.Redacted<string>]>
+
+/**
+ * Splits `values` into those some form writes exactly and those none does (`$`, a carriage return,
+ * quotes no form keeps), so callers can leave the latter out before deciding about conflicts.
+ */
+export const partitionWritable = (values: Values) => {
+  const writable: Array<readonly [string, Redacted.Redacted<string>]> = []
+  const unwritable: Array<string> = []
+
+  for (const entry of values) {
+    if (renderEnvValue(entry[0], Redacted.value(entry[1])) === undefined) unwritable.push(entry[0])
+    else writable.push(entry)
+  }
+
+  return { writable, unwritable }
+}
 
 /** Keys whose current (effective, last-wins) value differs from the one in `values`. */
 export const conflictingEnvKeys = (content: string | undefined, values: Values) => {
@@ -182,13 +216,19 @@ export const conflictingEnvKeys = (content: string | undefined, values: Values) 
   )
 }
 
+/** Whether `text` references `key` the way dotenv-expand does (`$KEY`, `${KEY}`, `${KEY:-x}`). */
+const references = (text: string, key: string) =>
+  new RegExp(`\\$\\{${key}(?=[}:-])|\\$${key}(?![A-Za-z0-9_])`).test(text)
+
 /**
  * Adds or updates `values` in env-file `content`. Comparisons use parsed values (both readers),
  * not raw lines. An updated key is rewritten at its effective (last) declaration, keeping an
  * `export` prefix and an inline comment, and its earlier duplicates are removed so every reader
  * agrees; new keys are appended in the file's line-ending style. Every other byte stays. The
- * result is verified: if any other key would read differently, nothing is merged. The only other
- * place redacted values are unwrapped for writing.
+ * result is verified for each reader on its own, for every key: if anything but the written
+ * values would read differently, nothing is merged. (Vite's expansion of `$KEY` references in
+ * other declarations is outside this guarantee; `referenced` names the keys it concerns.) Besides
+ * `writeEnvKeys` (`env-file.ts`), the only place redacted values are unwrapped for writing.
  */
 export const mergeEnvValues = (
   content: string | undefined,
@@ -256,20 +296,31 @@ export const mergeEnvValues = (
   const appended = appendedKeys.map(key => `${key}=${writes.get(key) ?? ''}${eol}`).join('')
   const result = `${body}${appendedKeys.length > 0 ? separator : ''}${appended}`
 
-  // Every reader must see exactly the new values and every other key as before.
-  const after = readBoth(result)
-  const consistent =
-    [...expected].every(([key, value]) => after.get(key) === value) &&
-    [...current].every(
-      ([key, value]) => expected.has(key) || (after.has(key) && after.get(key) === value)
+  // Each reader must see exactly what it saw before, with the new values applied, for every key.
+  const verified = [parseNode, parseDotenv].every(read => {
+    const wanted = new Map(read(before))
+
+    for (const [key, value] of expected) wanted.set(key, value)
+
+    const got = read(result)
+
+    return got.size === wanted.size && [...wanted].every(([key, value]) => got.get(key) === value)
+  })
+
+  const changed = [...added, ...updated]
+  const referenced = changed.filter(key =>
+    segments(result).some(
+      part => part.kind === 'declaration' && part.key !== key && references(part.text, key)
     )
+  )
 
   return {
-    content: consistent ? result : undefined,
+    content: verified ? result : undefined,
     added,
     updated,
     unchanged,
     kept,
-    unwritable
+    unwritable,
+    referenced
   }
 }

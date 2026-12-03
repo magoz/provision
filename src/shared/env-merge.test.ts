@@ -1,7 +1,14 @@
 import { parseEnv } from 'node:util'
 import { describe, expect, it } from '@effect/vitest'
 import { ConfigProvider, Effect, Predicate, Redacted } from 'effect'
-import { conflictingEnvKeys, mergeEnvValues, parseDotenv, renderEnvValue } from './env-merge.ts'
+import {
+  conflictingEnvKeys,
+  declaredEnvKeys,
+  mergeEnvValues,
+  parseDotenv,
+  partitionWritable,
+  renderEnvValue
+} from './env-merge.ts'
 
 const values = (...entries: ReadonlyArray<readonly [string, string]>) =>
   entries.map(([key, value]) => [key, Redacted.make(value)] as const)
@@ -30,14 +37,31 @@ describe('parseDotenv', () => {
     it.effect(`matches Effect's dotenv grammar for ${JSON.stringify(content)}`, () =>
       Effect.gen(function* () {
         const provider = ConfigProvider.fromDotEnvContents(content)
+        const root = yield* provider.load([])
+        const effectKeys = Predicate.isTagged(root, 'Record') ? [...root.keys] : []
+        const ours = parseDotenv(content)
 
-        for (const [key, value] of parseDotenv(content)) {
+        // The same keys both ways, then the same value for each.
+        expect(effectKeys.toSorted()).toEqual([...ours.keys()].toSorted())
+
+        for (const key of effectKeys) {
           const node = yield* provider.load([key])
-          expect(Predicate.isTagged(node, 'Value') ? node.value : undefined).toBe(value)
+          expect(Predicate.isTagged(node, 'Value') ? node.value : undefined).toBe(ours.get(key))
         }
       })
     )
   }
+})
+
+describe('declaredEnvKeys', () => {
+  it('finds keys as the readers do: export included, quoted continuation lines excluded', () => {
+    expect(
+      declaredEnvKeys('export ALLOW_E2E_DATABASE_RESET=1\n').has('ALLOW_E2E_DATABASE_RESET')
+    ).toBe(true)
+    expect(
+      [...declaredEnvKeys('NOTE="first\nALLOW_E2E_DATABASE_RESET=1\nlast"\nB=2\n')].toSorted()
+    ).toEqual(['B', 'NOTE'])
+  })
 })
 
 describe('renderEnvValue', () => {
@@ -55,6 +79,11 @@ describe('renderEnvValue', () => {
       expect(renderEnvValue('KEY', value)).toBe(rendered)
       expect(readers(`KEY=${rendered}\n`, 'KEY')).toEqual({ node: value, dotenv: value })
     }
+  })
+
+  it('quotes ~, which a shell sourcing the file would expand', () => {
+    expect(renderEnvValue('KEY', '~/cache')).toBe("'~/cache'")
+    expect(renderEnvValue('KEY', 'a:~/b')).toBe("'a:~/b'")
   })
 
   it('refuses values no form reads back exactly', () => {
@@ -145,5 +174,31 @@ describe('mergeEnvValues', () => {
 
     expect(merged.content).toBe('KEEP=1\n')
     expect(merged.unwritable).toEqual(['BAD'])
+  })
+
+  it('partitions unwritable values out before any conflict is computed', () => {
+    const { writable, unwritable } = partitionWritable(values(['BAD', 'a$b'], ['OK', 'fine']))
+
+    expect(writable.map(([key]) => key)).toEqual(['OK'])
+    expect(unwritable).toEqual(['BAD'])
+    expect(conflictingEnvKeys('BAD=other\nOK=fine\n', writable)).toEqual([])
+  })
+
+  it('refuses a merge after which one reader would see a key it did not see before', () => {
+    // Node reads the unterminated quote as K="m\nF=\\", dotenv as K and F; rewriting K would
+    // make Node read F.
+    const merged = mergeEnvValues("K='m\nF=\\'\n", values(['K', 'new']), 'update')
+
+    expect(merged.content).toBeUndefined()
+  })
+
+  it('names written keys other declarations reference, which Vite expands', () => {
+    const merged = mergeEnvValues(
+      'HOST=old\nURL=https://${HOST}/api\nRAW=$PORT\nPORTS=8080\n',
+      values(['HOST', 'new'], ['PORT', '1'], ['PORTS', '9090'], ['ALONE', 'x']),
+      'update'
+    )
+
+    expect(merged.referenced).toEqual(['PORT', 'HOST'])
   })
 })

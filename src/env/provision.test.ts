@@ -1073,6 +1073,88 @@ describe('provision env', () => {
       })
     )
 
+    it.live('fails on an exported reset consent in .env.local, making the file private', () =>
+      Effect.gen(function* () {
+        const env = yield* cloudflareWithEnv()
+        const file = join(env.worktree, '.env.local')
+        const content = 'export ALLOW_E2E_DATABASE_RESET=1\n'
+        yield* Effect.promise(async () => {
+          await writeFile(file, content)
+          await chmod(file, 0o644)
+        })
+
+        const output = yield* captureOutput(env.run('--repo', env.worktree, '--non-interactive'))
+
+        expect(process.exitCode).toBe(2)
+        expect(output.stderr.at(-1)).toContain('ALLOW_E2E_DATABASE_RESET is forbidden')
+        expect(yield* env.read('.env.local')).toBe(content)
+        expect((yield* Effect.promise(() => stat(file))).mode & 0o777).toBe(0o600)
+        expect(setupCommands(env.invocations)).toEqual([])
+      })
+    )
+
+    it.live('does not mistake a quoted line inside a multi-line value for the reset consent', () =>
+      Effect.gen(function* () {
+        const env = yield* cloudflareWithEnv({
+          onePassword: { fields: [{ title: 'API_KEY', value: 'abc' }] }
+        })
+        const content = 'NOTE="first\nALLOW_E2E_DATABASE_RESET=1\nlast"\n'
+        yield* Effect.promise(() => writeFile(join(env.worktree, '.env.local'), content))
+
+        yield* captureOutput(env.run('--repo', env.worktree, '--non-interactive'))
+
+        expect(process.exitCode).toBeUndefined()
+        expect(yield* env.read('.env.local')).toBe(`${content}API_KEY=abc\n`)
+      })
+    )
+
+    it.live('makes .env.local private even when the merge is refused', () =>
+      Effect.gen(function* () {
+        const env = yield* cloudflareWithEnv({
+          onePassword: { fields: [{ title: 'K', value: 'new' }] }
+        })
+        const file = join(env.worktree, '.env.local')
+        // Readers disagree in a way rewriting K would change (see env-merge tests).
+        const content = "K='m\nF=\\'\n"
+        yield* Effect.promise(async () => {
+          await writeFile(file, content)
+          await chmod(file, 0o640)
+        })
+
+        const output = yield* captureOutput(env.run('--repo', env.worktree, '--non-interactive'))
+
+        expect(process.exitCode).toBeUndefined()
+        expect(output.stderr.join('\n')).toContain('not merged')
+        expect(yield* env.read('.env.local')).toBe(content)
+        expect((yield* Effect.promise(() => stat(file))).mode & 0o777).toBe(0o600)
+      })
+    )
+
+    it.live('skips an unwritable value before --env-conflict=error decides about it', () =>
+      Effect.gen(function* () {
+        const env = yield* cloudflareWithEnv({
+          onePassword: {
+            fields: [
+              { title: 'DOLLAR', value: 'a$b' },
+              { title: 'API_KEY', value: 'abc' }
+            ]
+          }
+        })
+        yield* Effect.promise(() => writeFile(join(env.worktree, '.env.local'), 'DOLLAR=mine\n'))
+
+        const output = yield* captureOutput(
+          env.run('--repo', env.worktree, '--non-interactive', '--env-conflict', 'error')
+        )
+
+        expect(process.exitCode).toBeUndefined()
+        expect(output.stderr.join('\n')).toContain(
+          'DOLLAR from op://dev/acme-app cannot be written'
+        )
+        expect(yield* env.read('.env.local')).toBe('DOLLAR=mine\nAPI_KEY=abc\n')
+        expect(setupCommands(env.invocations)).toEqual(['pnpm env:local'])
+      })
+    )
+
     it.live('refuses provision.env for a Vercel app before any change', () =>
       Effect.gen(function* () {
         const env = yield* fixture({ packageJson: { provision: { env: 'op://dev/acme-app' } } })
