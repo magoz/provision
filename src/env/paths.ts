@@ -56,7 +56,7 @@ export const acquireCheckoutLock = (repo: string, lockDirectory: string) =>
       .pipe(
         Effect.mapError(() =>
           fail(
-            `another provision env or retire process is already using ${repo}; if none is running, remove stale lock ${lockDirectory}`
+            `another provision env or retire process is already using ${repo} (a setup or teardown command must not run provision env or retire on its own checkout); if none is running, remove stale lock ${lockDirectory}`
           )
         )
       )

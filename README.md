@@ -437,7 +437,9 @@ Under a per-checkout lock, it:
    deployment-only metadata, `ALLOW_E2E_DATABASE_RESET` from `.env.local`, and, with `--database`,
    Vercel's database URLs;
 6. with `--database`, creates the `default` and `test` database leases (see `provision db`);
-7. after releasing the lock, runs `package.json` `provision.setup` (skipped with `--skip-setup`).
+7. runs `package.json` `provision.setup` (skipped with `--skip-setup`), still holding the lock, so
+   `provision retire` cannot clean the checkout up while setup creates resources. A setup command
+   must not run `provision env` or `provision retire` on its own checkout: the lock refuses it.
 
 A failure in steps 1–6 rolls back what the run created (leases, env files, a new Vercel link). A
 setup failure keeps them, since they are valid; fix the cause and rerun to resume. For a Vercel

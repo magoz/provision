@@ -1,13 +1,21 @@
 import { execFileSync } from 'node:child_process'
+import { realpathSync } from 'node:fs'
 import { mkdir, readFile, stat, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from '@effect/vitest'
 import { Effect, Layer, Option } from 'effect'
 import { Command } from 'effect/cli'
+import type { HttpClient } from 'effect/http'
 import { readLease } from '../db/lease.ts'
-import { captureOutput } from '../testing/console.ts'
+import type { DbEnvironment } from '../db/environment.ts'
+import { retireCommand } from '../retire/commands.ts'
+import { captureOutput, type CapturedOutput } from '../testing/console.ts'
 import { fakeNeon, type FakeNeonOptions } from '../testing/fake-neon.ts'
-import { scriptedProcessLayer, type Invocation } from '../testing/scripted-process.ts'
+import {
+  scriptedProcessLayer,
+  type Invocation,
+  type ScriptResult
+} from '../testing/scripted-process.ts'
 import { dbEnvironmentLayer, temporaryDirectory } from '../testing/temporary.ts'
 import { envCommand } from './commands.ts'
 
@@ -68,6 +76,17 @@ interface Fixture {
   readonly lockfile?: boolean
   /** Extra committed files, relative to the checkout root. */
   readonly files?: Readonly<Record<string, string>>
+  /** Answers each setup command (default: success). */
+  readonly onSetup?: (
+    context: SetupContext,
+    command: string
+  ) => Effect.Effect<ScriptResult | undefined>
+}
+
+interface SetupContext {
+  readonly worktree: string
+  /** Runs `provision retire` on the same checkout, as a concurrent caller would. */
+  readonly retire: (...args: ReadonlyArray<string>) => Effect.Effect<CapturedOutput>
 }
 
 const fixture = (options: Fixture = {}) =>
@@ -112,8 +131,28 @@ const fixture = (options: Fixture = {}) =>
     const invocations: Array<Invocation> = []
     const neon = fakeNeon('repo-dev', options.neon)
 
-    const layer = Layer.mergeAll(
-      scriptedProcessLayer(vercelScript, invocations),
+    const context: SetupContext = {
+      worktree,
+      retire: (...args) =>
+        captureOutput(
+          Command.runWith(retireCommand, { version: 'test' })(args).pipe(Effect.provide(layer))
+        ).pipe(Effect.orDie)
+    }
+
+    const script = (invocation: Invocation) => {
+      const { onSetup } = options
+
+      if (invocation.args[0] === '-lc' && onSetup !== undefined) {
+        return onSetup(context, invocation.args[1] ?? '')
+      }
+
+      return vercelScript(invocation)
+    }
+
+    const layer: Layer.Layer<
+      Layer.Success<ReturnType<typeof scriptedProcessLayer>> | DbEnvironment | HttpClient.HttpClient
+    > = Layer.mergeAll(
+      scriptedProcessLayer(script, invocations),
       dbEnvironmentLayer({ configHome, stateHome }),
       neon.layer
     )
@@ -491,6 +530,70 @@ describe('provision env', () => {
       expect(Option.isNone(yield* env.lease('test'))).toBe(true)
       expect([...env.neon.branches.keys()]).toEqual(['parent'])
       expect(setupCommands(env.invocations)).toEqual([])
+    })
+  )
+
+  it.live('holds the checkout lock through setup, so retire refuses until setup ends', () =>
+    Effect.gen(function* () {
+      const during: Array<unknown> = []
+
+      const env = yield* fixture({
+        packageJson: { provision: { setup: ['pnpm env:local'] } },
+        files: { 'alchemy.run.ts': '' },
+        linkPrimary: false,
+        onSetup: (context, command) =>
+          Effect.gen(function* () {
+            const output = yield* context.retire('--repo', realpathSync(context.worktree), '--json')
+            during.push({
+              command,
+              exitCode: process.exitCode,
+              result: JSON.parse(output.stdout.join('\n'))
+            })
+            process.exitCode = undefined
+
+            return undefined
+          })
+      })
+
+      yield* env.run('--repo', env.worktree, '--non-interactive')
+
+      expect(process.exitCode).toBeUndefined()
+      expect(during).toEqual([
+        {
+          command: 'pnpm env:local',
+          exitCode: 2,
+          result: expect.objectContaining({
+            status: 'failed',
+            error: expect.stringContaining('already using'),
+            teardown: expect.objectContaining({ status: 'not-run' }),
+            docker: expect.objectContaining({ status: 'not-run' })
+          })
+        }
+      ])
+
+      // Once env is done, the lock is free again.
+      yield* env.run('--repo', env.worktree, '--non-interactive', '--skip-setup')
+      expect(process.exitCode).toBeUndefined()
+    })
+  )
+
+  it.live('keeps env files and leases and frees the lock when setup fails', () =>
+    Effect.gen(function* () {
+      const env = yield* fixture({
+        packageJson: { provision: { setup: ['pnpm db:migrate'] } },
+        onSetup: () => Effect.succeed({ exitCode: 1 })
+      })
+
+      yield* env.run('--repo', env.worktree, '--database', '--non-interactive', '--skip-install')
+
+      expect(process.exitCode).toBe(2)
+      expect(yield* env.read('.env.local')).toContain('API_URL=https://dev')
+      expect(Option.isSome(yield* env.lease('default'))).toBe(true)
+      expect(Option.isSome(yield* env.lease('test'))).toBe(true)
+
+      process.exitCode = undefined
+      yield* env.run('--repo', env.worktree, '--non-interactive', '--skip-install', '--skip-setup')
+      expect(process.exitCode).toBeUndefined()
     })
   )
 

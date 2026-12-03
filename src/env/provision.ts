@@ -141,31 +141,55 @@ const isUnexpected = (cause: Cause.Cause<unknown>) =>
   Cause.hasInterrupts(cause) || Cause.hasDies(cause)
 
 /**
- * Holds the checkout lock around `operation`; on failure runs `rollback` before releasing the
- * lock. Cleanup problems never hide the original cause, and defects or interruption are never
- * normalized into typed errors.
+ * Holds the checkout lock around `operation` and then `afterwards` (setup); runs `rollback` before
+ * releasing the lock only when `operation` itself failed or was interrupted, never for a failure
+ * in `afterwards`. Cleanup problems never hide the original cause, and defects or interruption are
+ * never normalized into typed errors.
  */
-export const withProvisionLifecycleUsing = <A, E, RAcquire, ROperation, RRollback, RRelease>(
+export const withProvisionLifecycleUsing = <
+  A,
+  B,
+  E,
+  E2,
+  RAcquire,
+  ROperation,
+  RAfterwards,
+  RRollback,
+  RRelease
+>(
   acquire: Effect.Effect<string, EnvError, RAcquire>,
   operation: Effect.Effect<A, E, ROperation>,
+  afterwards: (result: A) => Effect.Effect<B, E2, RAfterwards>,
   rollback: Effect.Effect<void, EnvError, RRollback>,
   release: (lock: string) => Effect.Effect<void, EnvError, RRelease>
 ) =>
   Effect.suspend(() => {
+    let operationSucceeded = false
     let rollbackExit: Exit.Exit<void, EnvError> | undefined
     let releaseExit: Exit.Exit<void, EnvError> | undefined
 
     return Effect.acquireUseRelease(
       acquire,
-      () => operation,
-      (lock, operationExit) =>
+      () =>
+        operation.pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              operationSucceeded = true
+            })
+          ),
+          Effect.flatMap(afterwards)
+        ),
+      (lock, useExit) =>
         Effect.gen(function* () {
-          if (Exit.isFailure(operationExit)) rollbackExit = yield* Effect.exit(rollback)
+          if (Exit.isFailure(useExit) && !operationSucceeded) {
+            rollbackExit = yield* Effect.exit(rollback)
+          }
+
           releaseExit = yield* Effect.exit(release(lock))
         })
     ).pipe(
       Effect.exit,
-      Effect.flatMap((operationExit): Effect.Effect<A, E | EnvError> => {
+      Effect.flatMap((operationExit): Effect.Effect<B, E | E2 | EnvError> => {
         const cleanupExits = [rollbackExit, releaseExit].filter(exit => exit !== undefined)
         const failedCleanup = cleanupExits.find(Exit.isFailure)
 
@@ -571,19 +595,21 @@ export const provisionEnvironment = (options: EnvOptions) =>
       }
     })
 
+    // Setup runs after provisioning, still under the checkout lock, so `provision retire` cannot
+    // sweep the checkout while setup creates resources (which would then leak). It never rolls
+    // back provisioned env or databases: they are valid, and setup commands are idempotent, so a
+    // re-run resumes. It follows the requested run, so a full run of a checkout that is not a
+    // Vercel app still sets it up. Setup commands must not run `provision env` or `retire` on
+    // their own checkout: the lock refuses them.
+    const runsSetup = !options.skipSetup && (!options.skipVercel || options.database)
+
     const { pulled, installed } = yield* withProvisionLifecycleUsing(
       acquireLock,
       operation,
+      result => (runsSetup ? runSetup(repo, config.setup) : Effect.void).pipe(Effect.as(result)),
       rollback,
       lock => fs.remove(lock, { recursive: true }).pipe(io(`cannot release provision lock ${lock}`))
     )
-
-    // Setup runs after the lock is released and never rolls back provisioned env or databases:
-    // they are valid, and setup commands are idempotent, so a re-run resumes. It follows the
-    // requested run, so a full run of a checkout that is not a Vercel app still sets it up.
-    const runsSetup = !options.skipSetup && (!options.skipVercel || options.database)
-
-    if (runsSetup) yield* runSetup(repo, config.setup)
 
     const vercelEnv = pulled
       ? '.env.local + .env.test'
