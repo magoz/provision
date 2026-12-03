@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { access, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { access, chmod, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it } from '@effect/vitest'
 import { Console, Effect, Layer, Option, Redacted } from 'effect'
@@ -643,7 +643,10 @@ describe('provision factory for a Cloudflare app', () => {
       const printed = yield* output('--on-existing', 'abort', ...secretFlags)
 
       expect(process.exitCode).toBe(2)
-      expect(printed).toContain('cannot read 1Password item acme-prod/acme-app-prod')
+      expect(printed).toContain(
+        'cannot read 1Password item acme-prod/acme-app-prod (op exit 1; op: the vault does not exist or is not visible to this credential)'
+      )
+      expect(printed).not.toContain("isn't a vault")
       expect(world.mutations).toEqual([])
     })
   )
@@ -754,7 +757,7 @@ describe('provision factory for a Cloudflare app', () => {
 
         expect(process.exitCode).toBe(2)
         expect(printed).toContain(
-          "but reading it back failed (cannot read 1Password item acme-prod/acme-app-prod (op exit 1; op's output is not shown because a revealed read may echo values)"
+          "but reading it back failed (cannot read 1Password item acme-prod/acme-app-prod (op exit 1; op's message is not shown, since it may echo values)"
         )
         expect(world.resend.keys).toHaveLength(2)
         // The edit committed: the item holds the new key, whose value never reaches the output.
@@ -776,7 +779,7 @@ describe('provision factory for a Cloudflare app', () => {
 
       expect(process.exitCode).toBe(2)
       expect(printed).toContain(
-        'op could not be run to completion writing RESEND_API_KEY, but the item shows RESEND_API_KEY as written (it may have committed before failing)'
+        'op could not be run to completion writing RESEND_API_KEY, but the item holds the new RESEND_API_KEY (it may have committed before failing)'
       )
       // The item holds the new key: neither key is revoked.
       const [old, fresh] = world.resend.keys
@@ -800,7 +803,7 @@ describe('provision factory for a Cloudflare app', () => {
 
       expect(process.exitCode).toBe(2)
       expect(printed).toContain(
-        "cannot write 1Password item acme-prod/acme-app-prod (op exited 1: Couldn't update the item.; reading it back shows none of the values)"
+        'cannot write 1Password item acme-prod/acme-app-prod (op exited 1; op could not update the item; the item holds none of the new values)'
       )
       expect(world.resend.keys.map(key => key.id)).toEqual(['re-old'])
       expect(prod(world)['RESEND_API_KEY']?.value).toBe('re_old')
@@ -866,7 +869,7 @@ describe('provision factory for a Cloudflare app', () => {
       )
 
       expect(process.exitCode).toBe(2)
-      expect(printed).toContain('(op: permission denied)')
+      expect(printed).toContain("op's message is not shown, since it may echo values")
       expect(printed).toContain(
         "setting GitHub secret OP_SERVICE_ACCOUNT_TOKEN failed (gh exit 1; gh's output is not shown because it may echo the value)"
       )
@@ -895,7 +898,7 @@ describe('provision factory for a Cloudflare app', () => {
 
       expect(process.exitCode).toBe(2)
       expect(printed).toContain(
-        "cannot write 1Password item acme-dev/acme-app-dev (op exited 1, and reading it back shows none of the values; op's output is not shown because it may echo values)"
+        "cannot write 1Password item acme-dev/acme-app-dev (op exited 1; op's message is not shown, since it may echo values; the item holds none of the new values)"
       )
       expect(printed).not.toContain("Couldn't update")
       expect(printed).not.toContain('kept-value')
@@ -2113,5 +2116,66 @@ describe('provision factory: item JSON through a private template file', () => {
         expect(yield* exists(dirname(template.path))).toBe(false)
       }
     })
+  )
+})
+
+describe('provision factory: settling uncertain writes, and template clean-up', () => {
+  it.live(
+    'keeps both keys when a failed write left the new value in a field of the wrong type',
+    () =>
+      Effect.gen(function* () {
+        const { world, output } = yield* setup()
+        world.resend.keys.push({ id: 're-old', name: 'acme-app-prod' })
+        addOpItem(world, 'acme-prod', 'acme-app-prod', { RESEND_API_KEY: 're_old' })
+        // op stores the new value as text, then fails before acknowledging.
+        world.onepassword.textOnWrite = true
+        world.onepassword.failAfterWrite = true
+
+        const printed = yield* output('--only', 'resend', '--on-existing', 'overwrite')
+
+        expect(process.exitCode).toBe(2)
+        expect(prod(world)['RESEND_API_KEY']?.type).toBe('STRING')
+        expect(printed).toContain('but the item holds the new RESEND_API_KEY')
+        // Present, though not a verified delivery: never revoked.
+        expect(world.resend.keys).toHaveLength(2)
+        expect(printed).toContain(
+          'manual: kept the previous Resend key acme-app-prod (id re-old) too'
+        )
+      })
+  )
+
+  // Root removes a read-only directory anyway.
+  it.live.skipIf(process.getuid?.() === 0)(
+    'reports a temporary directory it cannot remove, keeping the write a success',
+    () =>
+      Effect.gen(function* () {
+        const { world, output } = yield* setup()
+        addOpItem(world, 'acme-dev', 'acme-app-dev', { KEPT: 'kept' })
+        addOpItem(world, 'acme-prod', 'acme-app-prod', { KEPT: 'kept' })
+        world.onepassword.lockTemplateDirectory = true
+
+        const printed = yield* output(
+          '--only',
+          'secrets',
+          '--secret',
+          'BETTER_AUTH_SECRET',
+          '--on-existing',
+          'abort'
+        )
+
+        expect(process.exitCode).toBeUndefined()
+        expect(dev(world)['BETTER_AUTH_SECRET']?.type).toBe('CONCEALED')
+
+        for (const template of world.onepassword.templates) {
+          const directory = dirname(template.path)
+          expect(printed).toContain(
+            `manual: provision could not remove its temporary directory ${directory}, which may still hold the item's values; remove it: rm -r '${directory}'`
+          )
+          yield* Effect.promise(async () => {
+            await chmod(directory, 0o700)
+            await rm(directory, { recursive: true, force: true })
+          })
+        }
+      })
   )
 })

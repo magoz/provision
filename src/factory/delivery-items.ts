@@ -6,6 +6,7 @@ import {
   FileSystem,
   Option,
   Path,
+  Predicate,
   Redacted,
   Result,
   Schema,
@@ -14,12 +15,7 @@ import {
 import { envKeyPattern } from '../shared/env-file.ts'
 import { capture } from '../shared/process.ts'
 import { factoryError } from './context.ts'
-import {
-  opErrorMessage,
-  opPermissionDenied,
-  revealedReadDiagnosis,
-  safeOpOutput
-} from './onepassword.ts'
+import { classifyOpError, describeOpError } from './onepassword.ts'
 import { opEnvironment, type OpAuthSource } from './op-credential.ts'
 
 /**
@@ -145,9 +141,11 @@ const opOptions = (writer: ItemWriter) =>
 
 /**
  * Runs `use` with `json` in a private temporary file: a fresh directory under the OS temporary
- * directory (`mkdtemp`, mode `0700`), the file created exclusively with mode `0600`, its path never
- * logged. The directory and file are removed when `use` ends, whatever happens (success, failure,
- * interruption). A failure before `op` runs is a refusal: nothing was written.
+ * directory (`mkdtemp`, mode `0700`), the file created exclusively with mode `0600`. The directory
+ * and file are removed when `use` ends, whatever happens (success, failure, interruption). A
+ * removal that fails never changes the outcome (a write that succeeded stays a success): it prints
+ * a `manual:` line naming the directory to remove, since it may still hold the item's values. A
+ * failure before `op` runs is a refusal: nothing was written.
  */
 const withTemplate = <A, E, R>(json: string, use: (file: string) => Effect.Effect<A, E, R>) =>
   Effect.scoped(
@@ -155,7 +153,19 @@ const withTemplate = <A, E, R>(json: string, use: (file: string) => Effect.Effec
       const fs = yield* FileSystem.FileSystem
       const path = yield* Path.Path
       const prepare = Effect.gen(function* () {
-        const directory = yield* fs.makeTempDirectoryScoped({ prefix: 'provision-op-' })
+        const directory = yield* Effect.acquireRelease(
+          fs.makeTempDirectory({ prefix: 'provision-op-' }),
+          created =>
+            fs
+              .remove(created, { recursive: true })
+              .pipe(
+                Effect.catch(() =>
+                  Console.log(
+                    `  manual: provision could not remove its temporary directory ${created}, which may still hold the item's values; remove it: rm -r '${created}'`
+                  )
+                )
+              )
+        )
         const file = path.join(directory, 'item.json')
 
         yield* fs.writeFileString(file, json, { flag: 'wx', mode: 0o600 })
@@ -186,25 +196,16 @@ const accessHint = (writer: ItemWriter, vault: string, write: boolean) => {
 }
 
 /**
- * A failed revealed read: `op`'s output when provably safe (see `safeOpOutput`: it holds none of
- * `known`, the values this run sent or read), else a fixed diagnosis of what it said (a vault the
- * credential cannot see, `op` not signed in); and what the credential needs.
+ * A failed revealed read: the exit status, fixed text for a recognised `op` error (never `op`'s own
+ * output; see `classifyOpError`), and what the credential needs.
  */
 const readFailure = (
   writer: ItemWriter,
   location: ItemLocation,
-  result: { readonly exitCode: number; readonly stderr: string },
-  known: ReadonlyArray<string>
+  result: { readonly exitCode: number; readonly stderr: string }
 ) =>
   factoryError(
-    `cannot read ${describeItem(location)} (op exit ${result.exitCode}${Option.match(
-      safeOpOutput(result.stderr, known),
-      {
-        onNone: () =>
-          `${revealedReadDiagnosis(opErrorMessage(result.stderr))}; op's output is not shown because a revealed read may echo values`,
-        onSome: text => `: ${text}`
-      }
-    )}); ${accessHint(writer, location.vault, false)}`
+    `cannot read ${describeItem(location)} (op exit ${result.exitCode}; ${describeOpError(classifyOpError(result.stderr))}); ${accessHint(writer, location.vault, false)}`
   )
 
 /** Who writes the items, for a refusal: the factory's service account, or the signed-in account. */
@@ -214,39 +215,30 @@ const writerName = (writer: ItemWriter) =>
     : "the factory's service account"
 
 /**
- * A refused create or edit (the read-back shows none of the values). A permission refusal
- * (`(101) You do not have permission`) says so; otherwise `op`'s output when provably safe (it
- * holds none of `known`: the values sent and the item's values as read), else only the exit
- * status. Then what the credential needs.
+ * A refused create or edit (the item holds none of the new values). A permission refusal
+ * (`(101) You do not have permission`) says the credential cannot write to the vault; any other
+ * failure gives the exit status and fixed text for a recognised `op` error, never `op`'s own
+ * output. Then what the credential needs.
  */
 const writeFailure = (
   writer: ItemWriter,
   action: 'create' | 'write',
   location: ItemLocation,
-  failure: { readonly summary: string; readonly stderr: string },
-  known: ReadonlyArray<string>
-) =>
-  factoryError(
-    opPermissionDenied(failure.stderr)
+  failure: { readonly summary: string; readonly stderr: string }
+) => {
+  const kind = classifyOpError(failure.stderr)
+
+  return factoryError(
+    kind === 'permission-denied'
       ? `cannot ${action} ${describeItem(location)}: ${writerName(writer)} cannot write to vault ${location.vault} (op: permission denied); ${accessHint(writer, location.vault, true)}`
-      : `cannot ${action} ${describeItem(location)} (op ${failure.summary}${Option.match(
-          safeOpOutput(failure.stderr, known),
-          {
-            onNone: () =>
-              ", and reading it back shows none of the values; op's output is not shown because it may echo values",
-            onSome: text => `: ${text}; reading it back shows none of the values`
-          }
-        )}); ${accessHint(writer, location.vault, true)}`
+      : `cannot ${action} ${describeItem(location)} (op ${failure.summary}; ${describeOpError(kind)}; the item holds none of the new values); ${accessHint(writer, location.vault, true)}`
   )
+}
 
 const notStarted = () => factoryError('1Password CLI (op) could not be started')
 
 /** The item's JSON (values revealed; never printed), or `None` when the vault has no such item. */
-const readItemJson = (
-  writer: ItemWriter,
-  location: ItemLocation,
-  known: ReadonlyArray<string> = []
-) =>
+const readItemJson = (writer: ItemWriter, location: ItemLocation) =>
   Effect.gen(function* () {
     const result = yield* capture(
       'op',
@@ -265,11 +257,9 @@ const readItemJson = (
 
     if (result.exitCode === 0) return Option.some(result.stdout)
 
-    if (opErrorMessage(result.stderr)?.includes("isn't an item") === true) {
-      return Option.none<string>()
-    }
+    if (classifyOpError(result.stderr) === 'item-not-found') return Option.none<string>()
 
-    return yield* readFailure(writer, location, result, known)
+    return yield* readFailure(writer, location, result)
   })
 
 const parseItem = (location: ItemLocation, json: string) =>
@@ -373,8 +363,9 @@ const mergeItem = (location: ItemLocation, item: OpItem, values: ReadonlyArray<I
       }
     }
 
-    // Every new field references a section that is in the payload: the item's `Environment`
-    // section (found by label, with its id), or one added here. op 2.39 silently drops a field
+    // Every new field references a section present in the item JSON this write passes to op (the
+    // `--template` file): the item's `Environment` section (found by label, with its id), or one
+    // added here. op 2.39 silently drops a field
     // whose `section.id` the item lacks and still exits 0; the read-back after every write
     // (`verifyWritten`) is what would catch that, as an uncertain write.
     const sections = item.sections ?? []
@@ -398,7 +389,7 @@ const mergeItem = (location: ItemLocation, item: OpItem, values: ReadonlyArray<I
     } satisfies OpItem
   })
 
-/** Whether the item's fields hold `value` exactly, with the type it must have. */
+/** Whether the item's fields hold `value` exactly, once, with the type it must have. */
 const holds = (fields: ReadonlyMap<string, ReadonlyArray<OpField>>, value: ItemValue) => {
   const [field, ...others] = fields.get(value.key) ?? []
 
@@ -410,25 +401,24 @@ const holds = (fields: ReadonlyMap<string, ReadonlyArray<OpField>>, value: ItemV
   )
 }
 
+/** Every string anywhere in a JSON value (field values of any type, duplicates, anything else). */
+const stringsIn = (value: unknown): ReadonlyArray<string> =>
+  Predicate.isString(value)
+    ? [value]
+    : Array.isArray(value)
+      ? value.flatMap(stringsIn)
+      : Predicate.isObject(value)
+        ? Object.values(value).flatMap(stringsIn)
+        : []
+
+const ItemJson = Schema.fromJsonString(Schema.Unknown)
+
 /**
- * Reads the item back: which of `values` it holds (compared in memory, never printed); a failure
- * when it cannot be read, as the message to show (see `readFailure`; `known` the values sent and
- * read).
+ * Reads the item back (never printed): its JSON, or `None` when it does not exist; a failure when
+ * it cannot be read, as the message to show.
  */
-const readBack = (
-  writer: ItemWriter,
-  location: ItemLocation,
-  values: ReadonlyArray<ItemValue>,
-  known: ReadonlyArray<string>
-) =>
-  readItemJson(writer, location, known).pipe(
-    Effect.flatMap(json =>
-      Option.match(json, {
-        onNone: () => Effect.succeed(new Map<string, ReadonlyArray<OpField>>()),
-        onSome: text => parseItem(location, text).pipe(Effect.map(variableFields))
-      })
-    ),
-    Effect.map(fields => values.filter(value => holds(fields, value))),
+const readBackJson = (writer: ItemWriter, location: ItemLocation) =>
+  readItemJson(writer, location).pipe(
     Effect.mapError(error => error.message),
     Effect.result
   )
@@ -441,27 +431,40 @@ const uncertain = (location: ItemLocation, values: ReadonlyArray<ItemValue>, wha
   })
 
 /**
- * After `op` reported the write as done: the item must show every value with its type. A failed
- * read or a mismatch is an {@link UncertainWriteError}: the item may hold either value.
+ * Verified delivery, after `op` reported the write as done: every value must be in its field,
+ * once, with the type it must have (concealed for secrets; compared in memory, never printed). A
+ * failed read or a mismatch is an {@link UncertainWriteError}: the item may hold either value.
  */
 const verifyWritten = (
   writer: ItemWriter,
   location: ItemLocation,
-  values: ReadonlyArray<ItemValue>,
-  known: ReadonlyArray<string>
+  values: ReadonlyArray<ItemValue>
 ) =>
   Effect.gen(function* () {
-    const shown = yield* readBack(writer, location, values, known)
+    const read = yield* readBackJson(writer, location)
 
-    if (Result.isFailure(shown)) {
+    if (Result.isFailure(read)) {
       return yield* uncertain(
         location,
         values,
-        `op reported writing ${keysOf(values)}, but reading it back failed (${shown.failure})`
+        `op reported writing ${keysOf(values)}, but reading it back failed (${read.failure})`
       )
     }
 
-    const lost = values.filter(value => !shown.success.includes(value))
+    const fields = Option.isNone(read.success)
+      ? new Map<string, ReadonlyArray<OpField>>()
+      : variableFields(
+          yield* parseItem(location, read.success.value).pipe(
+            Effect.mapError(() =>
+              uncertain(
+                location,
+                values,
+                `op reported writing ${keysOf(values)}, but the item read back in an unexpected shape`
+              )
+            )
+          )
+        )
+    const lost = values.filter(value => !holds(fields, value))
 
     if (lost.length > 0) {
       return yield* uncertain(
@@ -474,38 +477,58 @@ const verifyWritten = (
 
 /**
  * After `op` failed (a non-zero exit, or a run whose outcome could not be read: a timeout, a lost
- * response, a stream failure): `op` may still have committed. The item is read back: no written
- * value in it is a refusal (what depends on the write may be undone); any of them, or a read-back
- * that fails, is an {@link UncertainWriteError}. `op`'s own output is never shown.
+ * response, a stream failure): `op` may still have committed. The item is read back, and a new
+ * value present ANYWHERE in it (any field, any type, a duplicate, any other property) is enough to
+ * make the write {@link UncertainWriteError}, as is a read-back that fails: only when the item
+ * clearly holds none of them is the write refused (and what depends on it may be undone). The
+ * strict checks (its own field, once, the right type) are for verifying a write `op` reported.
  */
 const settleFailedWrite = (
   writer: ItemWriter,
   action: 'create' | 'write',
   location: ItemLocation,
   values: ReadonlyArray<ItemValue>,
-  failure: { readonly summary: string; readonly stderr: string },
-  known: ReadonlyArray<string>
+  failure: { readonly summary: string; readonly stderr: string }
 ) =>
   Effect.gen(function* () {
-    const shown = yield* readBack(writer, location, values, known)
+    const read = yield* readBackJson(writer, location)
 
-    if (Result.isFailure(shown)) {
+    if (Result.isFailure(read)) {
       return yield* uncertain(
         location,
         values,
-        `op ${failure.summary} writing ${keysOf(values)}, and reading the item back failed (${shown.failure})`
+        `op ${failure.summary} writing ${keysOf(values)}, and reading the item back failed (${read.failure})`
       )
     }
 
-    if (shown.success.length > 0) {
+    const parsed = Option.isNone(read.success)
+      ? Option.some<unknown>(undefined)
+      : Schema.decodeUnknownOption(ItemJson)(read.success.value)
+
+    if (Option.isNone(parsed)) {
       return yield* uncertain(
         location,
         values,
-        `op ${failure.summary} writing ${keysOf(values)}, but the item shows ${keysOf(shown.success)} as written (it may have committed before failing)`
+        `op ${failure.summary} writing ${keysOf(values)}, and the item read back in an unexpected shape`
       )
     }
 
-    return yield* writeFailure(writer, action, location, failure, known)
+    const strings = stringsIn(parsed.value)
+    const present = values.filter(value => {
+      const written = Redacted.value(value.value)
+
+      return written !== '' && strings.some(text => text.includes(written))
+    })
+
+    if (present.length > 0) {
+      return yield* uncertain(
+        location,
+        values,
+        `op ${failure.summary} writing ${keysOf(values)}, but the item holds the new ${keysOf(present)} (it may have committed before failing)`
+      )
+    }
+
+    return yield* writeFailure(writer, action, location, failure)
   })
 
 /**
@@ -517,7 +540,6 @@ const runWrite = (
   action: 'create' | 'write',
   location: ItemLocation,
   values: ReadonlyArray<ItemValue>,
-  known: ReadonlyArray<string>,
   args: ReadonlyArray<string>,
   json: string
 ) =>
@@ -529,25 +551,17 @@ const runWrite = (
     if (Result.isFailure(result)) {
       if (result.failure.failure.kind === 'not-found') return yield* notStarted()
 
-      return yield* settleFailedWrite(
-        writer,
-        action,
-        location,
-        values,
-        { summary: 'could not be run to completion', stderr: '' },
-        known
-      )
+      return yield* settleFailedWrite(writer, action, location, values, {
+        summary: 'could not be run to completion',
+        stderr: ''
+      })
     }
 
     if (result.success.exitCode !== 0) {
-      return yield* settleFailedWrite(
-        writer,
-        action,
-        location,
-        values,
-        { summary: `exited ${result.success.exitCode}`, stderr: result.success.stderr },
-        known
-      )
+      return yield* settleFailedWrite(writer, action, location, values, {
+        summary: `exited ${result.success.exitCode}`,
+        stderr: result.success.stderr
+      })
     }
   })
 
@@ -563,7 +577,6 @@ export const writeDeliveryItem = (
 ) =>
   writer.lock.withPermits(1)(
     Effect.gen(function* () {
-      const sent = values.map(value => Redacted.value(value.value))
       const json = yield* readItemJson(writer, location)
 
       if (Option.isNone(json)) {
@@ -580,32 +593,24 @@ export const writeDeliveryItem = (
           'create',
           location,
           values,
-          sent,
           ['item', 'create', '--vault', location.vault],
           JSON.stringify(template)
         )
-        yield* verifyWritten(writer, location, values, sent)
+        yield* verifyWritten(writer, location, values)
         yield* Console.log(`  created ${describeItem(location)}`)
       } else {
         const item = yield* parseItem(location, json.value)
         const merged = yield* mergeItem(location, item, values)
-        // What op's output must not contain to be shown: every value sent, and every value the
-        // item held as read.
-        const known = [
-          ...sent,
-          ...(item.fields ?? []).flatMap(field => (field.value === undefined ? [] : [field.value]))
-        ]
 
         yield* runWrite(
           writer,
           'write',
           location,
           values,
-          known,
           ['item', 'edit', item.id, '--vault', location.vault],
           JSON.stringify(merged)
         )
-        yield* verifyWritten(writer, location, values, known)
+        yield* verifyWritten(writer, location, values)
       }
     })
   )

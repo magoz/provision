@@ -39,71 +39,73 @@ export const opErrorMessage = (stderr: string) => {
 }
 
 /**
- * What a failed revealed read (`--reveal`) may say, as fixed text: `op`'s own output is never
- * repeated, since it could echo a value.
+ * The `op` errors provision recognises. `op`'s output is never shown, not even in part (it may
+ * echo values of the item it was given or read): a recognised error is described with fixed text
+ * written here, anything else with a fixed generic diagnosis.
  */
-export const revealedReadDiagnosis = (reason: string | undefined) =>
-  reason === undefined
-    ? ''
-    : reason.includes("isn't a vault")
-      ? '; the vault is not visible to this credential'
-      : /not (currently )?signed in|no accounts? (are )?configured/i.test(reason)
-        ? '; op is not signed in'
-        : ''
+export type OpErrorKind =
+  | 'permission-denied'
+  | 'update-failed'
+  | 'item-not-found'
+  | 'vault-not-visible'
+  | 'not-signed-in'
+  | 'unrecognised'
 
 /** `op`'s prefix on each error line: `[ERROR] YYYY/MM/DD HH:MM:SS `. */
 const opErrorPrefix = /^\[ERROR\]\s*\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}:\d{2}\s*/
 
-/** A URL, which may carry credentials (`postgres://user:password@…`). */
-const urlPattern = /\b[a-z][a-z0-9+.-]*:\/\/\S+/gi
+/** Recognised messages, matched against each line once its prefix is stripped. */
+const opErrorPatterns: ReadonlyArray<readonly [OpErrorKind, RegExp]> = [
+  ['permission-denied', /^\(101\) You do not have permission to perform this action\.?$/],
+  ['update-failed', /^Couldn't update the item\.?$/],
+  ['item-not-found', /^"[^"]*" isn't an item in the "[^"]*" vault\./],
+  ['vault-not-visible', /^"[^"]*" isn't a vault in this account\./],
+  [
+    'not-signed-in',
+    /^(You are not currently signed in\b|.*\bsession (has )?expired\b|.*\b(invalid|expired) (service account )?token\b|No accounts configured\b)/i
+  ]
+]
 
-/** How much of `op`'s output is ever shown: a short message, not a dump. */
-const maxOpLines = 3
-
-const maxOpLength = 300
-
-/**
- * `op`'s own output after a failed write or revealed read, only when it is provably safe to show:
- * at most a few short lines (its `[ERROR] <timestamp>` prefix stripped), none of which contains
- * any value `known` (every value sent, and every value of the item as read; exact substrings of
- * the trimmed values, any length). URLs are scrubbed too. `None` otherwise: the caller shows a
- * fixed diagnosis instead.
- */
-export const safeOpOutput = (stderr: string, known: ReadonlyArray<string>) => {
+/** Which recognised `op` error `stderr` reports, if any. */
+export const classifyOpError = (stderr: string): OpErrorKind => {
   const lines = stderr
     // oxlint-disable-next-line no-control-regex
     .replace(/\u001b\[[0-9;]*m/g, '')
     .split('\n')
     .map(line => line.trim().replace(opErrorPrefix, '').trim())
     .filter(line => line !== '')
-  const text = lines.join(' / ')
-  // oxlint-disable-next-line no-control-regex
-  const printable = !/[\u0000-\u001f\u007f]/.test(text)
-  const echoes = known.some(value => {
-    const trimmed = value.trim()
 
-    return trimmed !== '' && text.includes(trimmed)
-  })
+  for (const [kind, pattern] of opErrorPatterns) {
+    if (lines.some(line => pattern.test(line))) return kind
+  }
 
-  return lines.length === 0 ||
-    lines.length > maxOpLines ||
-    text.length > maxOpLength ||
-    !printable ||
-    echoes
-    ? Option.none<string>()
-    : Option.some(text.replace(urlPattern, '[url]'))
+  return 'unrecognised'
 }
 
-/** Whether `op` refused for lack of permission (`(101) You do not have permission …`). */
-export const opPermissionDenied = (stderr: string) =>
-  /\(101\)\s*You do not have permission/.test(stderr)
+/** Fixed text for an `op` error; never any of `op`'s own output. */
+export const describeOpError = (kind: OpErrorKind) => {
+  switch (kind) {
+    case 'permission-denied':
+      return 'op: permission denied'
+    case 'update-failed':
+      return 'op could not update the item'
+    case 'item-not-found':
+      return 'op: no such item in the vault'
+    case 'vault-not-visible':
+      return 'op: the vault does not exist or is not visible to this credential'
+    case 'not-signed-in':
+      return 'op: not signed in, or its session or token is invalid or expired'
+    case 'unrecognised':
+      return "op's message is not shown, since it may echo values"
+  }
+}
 
 /** Item fields keyed `section.label` (or `label` without a section); values stay redacted. */
 export type ItemFields = ReadonlyMap<string, Redacted.Redacted<string>>
 
 /**
  * Reads one factory item as `op` JSON (values revealed; never printed). A failing `op` call
- * reports only its exit code.
+ * reports its exit code and fixed text for a recognised error (see {@link classifyOpError}).
  */
 export const readItemJson = (entry: FactoryEntry, auth: OpAuthSource) =>
   Effect.gen(function* () {
@@ -122,9 +124,9 @@ export const readItemJson = (entry: FactoryEntry, auth: OpAuthSource) =>
     )
 
     if (result.exitCode !== 0) {
-      const reason = opErrorMessage(result.stderr)
+      const kind = classifyOpError(result.stderr)
 
-      if (reason?.includes("isn't an item") === true) {
+      if (kind === 'item-not-found') {
         return yield* new CredentialsError({
           message: `item ${entry.item} does not exist in vault ${entry.vault}`,
           notFound: true
@@ -133,12 +135,7 @@ export const readItemJson = (entry: FactoryEntry, auth: OpAuthSource) =>
 
       return yield* new CredentialsError({
         message:
-          `cannot read 1Password item ${entry.item} in vault ${entry.vault} (op exit ${result.exitCode}` +
-          Option.match(safeOpOutput(result.stderr, []), {
-            onNone: () =>
-              `${revealedReadDiagnosis(reason)}; op's output is not shown because a revealed read may echo values); `,
-            onSome: text => `: ${text}); `
-          }) +
+          `cannot read 1Password item ${entry.item} in vault ${entry.vault} (op exit ${result.exitCode}; ${describeOpError(kind)}); ` +
           (auth.kind === 'session'
             ? 'sign in with `eval "$(op signin)"` or store a service-account token with `provision config op-token set`'
             : 'check that the service account has read access to this vault')

@@ -1,17 +1,18 @@
 import { readFile, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from '@effect/vitest'
-import { Console, Effect, Layer, Option, Redacted } from 'effect'
+import { Console, Effect, Layer, Redacted } from 'effect'
 import { Command } from 'effect/cli'
 import { scriptedProcessLayer, type Invocation } from '../testing/scripted-process.ts'
 import { passphraseLayer, temporaryDirectory } from '../testing/temporary.ts'
 import { DevHost, DevTokenLocation } from '../shared/dev-token.ts'
 import { configCommand } from './config-commands.ts'
 import {
+  classifyOpError,
   credentialWarnings,
   decodeCredentials,
-  opErrorMessage,
-  safeOpOutput
+  describeOpError,
+  opErrorMessage
 } from './onepassword.ts'
 import { RegistryLocation } from './registry.ts'
 
@@ -580,30 +581,45 @@ describe('provision config add', () => {
   )
 })
 
-describe('safeOpOutput', () => {
-  it("shows op's message without its prefix when it holds no known value", () => {
-    expect(
-      safeOpOutput(
-        '[ERROR] 2026/12/03 21:00:00 (101) You do not have permission to perform this action\n',
-        ['a-secret']
-      )
-    ).toEqual(Option.some('(101) You do not have permission to perform this action'))
-    expect(safeOpOutput("[ERROR] 2026/12/03 21:00:00 Couldn't update the item.", [])).toEqual(
-      Option.some("Couldn't update the item.")
-    )
+describe('classifyOpError', () => {
+  const stamp = '[ERROR] 2026/12/03 21:00:00 '
+
+  it('recognises the op errors it knows, after the timestamp prefix', () => {
+    for (const [stderr, kind] of [
+      [`${stamp}(101) You do not have permission to perform this action\n`, 'permission-denied'],
+      [`${stamp}Couldn't update the item.`, 'update-failed'],
+      [
+        `${stamp}"acme-app-dev" isn't an item in the "acme-dev" vault. Specify the item with its UUID, name, or domain.`,
+        'item-not-found'
+      ],
+      [
+        `${stamp}"acme-dev" isn't a vault in this account. Specify the vault with its ID or name.`,
+        'vault-not-visible'
+      ],
+      [`${stamp}You are not currently signed in. Please run \`op signin --help\``, 'not-signed-in'],
+      [`${stamp}authentication failed: session expired, sign in again`, 'not-signed-in'],
+      [`${stamp}invalid service account token`, 'not-signed-in']
+    ] as const) {
+      expect(classifyOpError(stderr)).toBe(kind)
+    }
   })
 
-  it('hides it when it echoes any known value, of any length, or is long', () => {
-    expect(safeOpOutput('[ERROR] 2026/12/03 21:00:00 bad value x9', ['x9'])).toEqual(Option.none())
-    expect(safeOpOutput('[ERROR] 2026/12/03 21:00:00 bad value', [' l '])).toEqual(Option.none())
-    expect(safeOpOutput('a\nb\nc\nd', [])).toEqual(Option.none())
-    expect(safeOpOutput('x'.repeat(301), [])).toEqual(Option.none())
-    expect(safeOpOutput('', [])).toEqual(Option.none())
-  })
+  it('maps everything else to a generic diagnosis, never repeating op', () => {
+    const echoed = `${stamp}Couldn't update the item. {"value":"secret-value"}`
 
-  it('scrubs URLs, which may carry credentials', () => {
-    expect(safeOpOutput('cannot reach postgres://u:p@host/db now', [])).toEqual(
-      Option.some('cannot reach [url] now')
-    )
+    expect(classifyOpError(echoed)).toBe('unrecognised')
+    expect(classifyOpError('')).toBe('unrecognised')
+
+    for (const kind of [
+      'permission-denied',
+      'update-failed',
+      'item-not-found',
+      'vault-not-visible',
+      'not-signed-in',
+      'unrecognised'
+    ] as const) {
+      expect(describeOpError(kind)).not.toContain('secret-value')
+      expect(describeOpError(kind)).not.toContain('[ERROR]')
+    }
   })
 })

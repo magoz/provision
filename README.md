@@ -382,25 +382,33 @@ Writes use the factory's own 1Password credential, which needs write access to b
 [Passphrase and 1Password authentication](#passphrase-and-1password-authentication)). The item JSON
 never goes into `op`'s arguments: it is written to a private temporary file (a fresh directory
 under the OS temporary directory, mode `0700`; the file `0600`) passed as `--template <file>` to
-`op item edit` and `op item create`, and both are removed when `op` returns, whatever happened. Not
-stdin: `op` 2.39 ignores JSON piped to `op item edit` from a program like `provision` (it exits 0
-and changes nothing), and `/dev/stdin` cannot be opened for such a pipe on Linux. One run writes one item at a time, reading
-it fresh first, and reads it back after every write to check each written field holds its value
-with its type (concealed for secrets; compared in memory, never printed). A failed `op` write (a
-non-zero exit, or a run whose outcome is lost: a timeout, a broken stream) is not taken as a
-refusal: `op` may have committed first, so the item is read back. Only when it shows none of the
-values (or `op` is not installed) is the write refused, and a key created for it revoked. When it
-shows any of them, when the read-back fails, or when a write `op` reported as done does not read
-back as written, the write is **uncertain**: the item may hold the new values or the old ones, so
+`op item edit` and `op item create`, and both are removed when `op` returns, whatever happened (if
+removing them fails, the run says so in a `manual:` line naming the directory to remove; the write
+itself still counts). Not stdin: `op` 2.39 ignores JSON piped to `op item edit` from a program like
+`provision` (it exits 0 and changes nothing), and `/dev/stdin` cannot be opened for such a pipe on
+Linux. One run writes one item at a time, reading it fresh first.
+
+After every write the item is read back (compared in memory, never printed), and two questions are
+kept apart:
+
+- **Verified delivery**, after `op` reported the write as done: each value is in its own field,
+  once, with the type it must have (concealed for secrets). Anything less is an uncertain write.
+- **Value present**, after `op` failed (a non-zero exit, or a run whose outcome is lost: a timeout,
+  a broken stream), since `op` may have committed first: a new value found anywhere in the item (any
+  field, any type, a duplicate) means the write may have landed, so it is uncertain. Only when the
+  item clearly holds none of the new values (or `op` is not installed) is the write refused, and a
+  key created for it revoked.
+
+An **uncertain** write (also: a read-back that fails) may have left the new values or the old ones:
 the step fails, keeps both the new key and the previous one (on a rotation), and names both (never
 their values) in `manual:` lines for you to delete the one the item does not hold.
 
-A refused write or a failed revealed read shows `op`'s own message only when it is provably safe:
-a few short lines (its `[ERROR] <timestamp>` prefix stripped, URLs scrubbed) containing none of
-the values sent or read (any of them, however short). Otherwise it shows the exit status and a
-fixed diagnosis (a vault the credential cannot see, `op` not signed in). A permission refusal
-(`(101) You do not have permission`) says the credential cannot write to that vault. Each says what
-the credential needs.
+`op`'s own output is never shown, not even in part: it may echo values. Failures give the exit
+status and fixed text for the `op` errors `provision` recognises: a permission refusal
+(`(101) You do not have permission`: the credential cannot write to that vault), `Couldn't update
+the item.`, an item or vault that does not exist or is not visible, and `op` not signed in or its
+session or token invalid or expired. Anything else gets a generic diagnosis. Each says what the
+credential needs.
 
 | Step         | Creates                                                                                    | Development item (`<repo>-dev`)                  | Production item (`<repo>-prod`)                                         |
 | ------------ | ------------------------------------------------------------------------------------------ | ------------------------------------------------ | ----------------------------------------------------------------------- |

@@ -1,4 +1,4 @@
-import { readFileSync, statSync } from 'node:fs'
+import { chmodSync, readFileSync, statSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { Effect, Layer, Predicate } from 'effect'
 import { HttpClient, HttpClientResponse } from 'effect/http'
@@ -125,6 +125,8 @@ export interface FakeWorld {
     failAfterWrite: boolean
     /** When set, an edit keeps only the item's existing sections (fields of new ones are lost). */
     ignoreNewSections: boolean
+    /** When set, a write leaves its template directory read-only, so removing it fails. */
+    lockTemplateDirectory: boolean
     /** Every `--template` file a write read, with its mode and its directory's, when it ran. */
     readonly templates: Array<{ path: string; mode: number; directoryMode: number }>
   }
@@ -169,6 +171,7 @@ export const makeWorld = (): FakeWorld => ({
     textOnWrite: false,
     failAfterWrite: false,
     ignoreNewSections: false,
+    lockTemplateDirectory: false,
     templates: []
   },
   github: {
@@ -545,6 +548,8 @@ const onePassword = (world: FakeWorld, invocation: Invocation): ScriptResult => 
     mode: statSync(templatePath).mode & 0o777,
     directoryMode: statSync(dirname(templatePath)).mode & 0o777
   })
+
+  if (world.onepassword.lockTemplateDirectory) chmodSync(dirname(templatePath), 0o500)
 
   if (world.onepassword.readOnly) {
     return opError(
