@@ -52,11 +52,13 @@ const run = (args: ReadonlyArray<string>, input?: string) =>
   )
 
 /**
- * What `systemd-creds` prints for an option it does not know (getopt, in the C locale), the only
- * positive evidence that it predates `--user`.
+ * Exactly what `systemd-creds` prints, and all it prints, for an option it does not know: glibc
+ * getopt's C-locale diagnostic (`<argv0>: unrecognized option '--user'`), after which it exits
+ * without logging anything else. The only positive evidence that it predates `--user`; any other
+ * message, even one mentioning `--user`, is not.
  */
 const rejectsUserOption = (stderr: string) =>
-  /unrecognized option '--user'|unrecognized option: user|unknown option.*--user/i.test(stderr)
+  /^(?:\S*\/)?systemd-creds: unrecognized option '--user'$/.test(stderr.trim())
 
 /**
  * Whether per-user credentials (`systemd-creds --user`, systemd 256 and later) can be used,

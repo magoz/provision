@@ -26,8 +26,9 @@ const linux: DevAuthHost = { env: {}, platform: 'linux' }
 /**
  * A systemd-creds stand-in: `supported` stores its input as the "encrypted" file; `not-installed`
  * has no executable; `no-user` is an older systemd rejecting `--user`; `broken` cannot be run;
- * `probe-exits` fails the probe for another reason; `encrypt-exits` / `encrypt-broken` fail only
- * the encryption.
+ * `probe-exits` fails the probe for another reason; `probe-near-user` / `probe-mentions-user` fail
+ * it with messages close to, but not exactly, the unrecognized-option diagnostic;
+ * `encrypt-exits` / `encrypt-broken` fail only the encryption.
  */
 type Creds =
   | 'supported'
@@ -35,6 +36,8 @@ type Creds =
   | 'no-user'
   | 'broken'
   | 'probe-exits'
+  | 'probe-near-user'
+  | 'probe-mentions-user'
   | 'encrypt-exits'
   | 'encrypt-broken'
 
@@ -53,6 +56,16 @@ const fakeCreds = (invocations: Array<Invocation>, creds: Creds) =>
       }
       if (creds === 'probe-exits') {
         return { exitCode: 1, stderr: 'Failed to connect to user scope bus: No medium found\n' }
+      }
+      if (creds === 'probe-near-user') {
+        return { exitCode: 1, stderr: "systemd-creds: unrecognized option '--user-scope'\n" }
+      }
+      if (creds === 'probe-mentions-user') {
+        return {
+          exitCode: 1,
+          stderr:
+            "systemd-creds: unrecognized option '--user'\nFailed to determine --user credential key\n"
+        }
       }
 
       return undefined
@@ -141,7 +154,14 @@ describe('development token', () => {
     )
   }
 
-  for (const creds of ['broken', 'probe-exits', 'encrypt-exits', 'encrypt-broken'] as const) {
+  for (const creds of [
+    'broken',
+    'probe-exits',
+    'probe-near-user',
+    'probe-mentions-user',
+    'encrypt-exits',
+    'encrypt-broken'
+  ] as const) {
     it.live(`stores nothing and keeps both stored forms when systemd-creds is ${creds}`, () =>
       Effect.gen(function* () {
         const { directory, layer } = yield* setup(creds)
