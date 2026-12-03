@@ -34,11 +34,21 @@ export type OnExisting = (typeof onExistingPolicies)[number]
  */
 export type ResourceKind = 'data' | 'key' | 'secret' | 'setting'
 
-/** One of a Cloudflare app's 1Password items, as it was when the run started. */
+/**
+ * One of a Cloudflare app's 1Password items, as it was when the steps started (after any import
+ * from Vercel).
+ */
 export interface DeliveryTarget {
   readonly location: ItemLocation
   /** `None`: the item does not exist yet (the first write creates it). */
   readonly item: Option.Option<DeliveryItem>
+  /** Variables this run imported from Vercel (`--import-from vercel`): steps never replace them. */
+  readonly imported: ReadonlySet<string>
+  /**
+   * Variables the import could not read (Vercel never returns Sensitive values): steps never
+   * generate a replacement; they are `manual:` follow-ups.
+   */
+  readonly unreadable: ReadonlySet<string>
 }
 
 /**

@@ -263,7 +263,8 @@ provision factory [--checkout <repo>] [--domain <production-host>]
                   [--factory <name>]
                   [--only vercel,neon,ai-gateway,r2,upstash,resend,reports,secrets,domain,github]
                   [--on-existing ask|reuse|overwrite|abort] [--neon-parent-branch <id>]
-                  [--secret NAME[=base64-<bytes>|hex-<bytes>|vapid]]... [--dry-run]
+                  [--secret NAME[=base64-<bytes>|hex-<bytes>|vapid]]... [--import-from vercel]
+                  [--dry-run]
 ```
 
 Creates what the repository declares (`provision.factory.steps`, else its platform's steps,
@@ -394,6 +395,38 @@ provision factory: acme/acme-edge with factory acme (dry run: nothing is changed
   exists: BASELINE_DATABASE_URL (1Password item acme-dev/acme-edge-dev) (on-existing=ask)
   exists: Neon project acme-edge-prod (on-existing=ask)
   would write DATABASE_URL to 1Password item acme-prod/acme-edge-prod
+```
+
+### Moving from Vercel to Cloudflare (`--import-from vercel`)
+
+A live app keeps its values when it moves: `--import-from vercel` (Cloudflare apps only) first
+reads the Vercel project `<repo>` on the factory's team and copies its **Production** variables into
+the production item and its **Development** variables into the development item, one field per
+variable (plain values as text, the others concealed), before any step runs. Values are decrypted
+through the Vercel API and written through `op`'s stdin; output names variables only. Each field the
+item already has follows `--on-existing`; a dry run reads no value and lists the names it would
+write.
+
+- **Sensitive** variables cannot be read back from Vercel (neither the API nor `vercel env pull`
+  returns them). Each one the item lacks is a `manual:` line (`copy <NAME> into <vault>/<item> by
+  hand`); one the item already has is kept. Production values a Vercel factory run wrote are
+  Sensitive, so expect these lines for a factory-made app.
+- **Not imported** (each listed by name with its reason, never dropped silently): `VERCEL_*`
+  (system variables); database variables (`DATABASE_URL*`, `PG*`, `POSTGRES_*`, `SANDBOX_DB_*`),
+  since the `neon` step writes the Cloudflare app's own direct URLs; `ALLOW_E2E_DATABASE_RESET`;
+  variables only in Preview or custom environments such as `test` (Cloudflare apps have no
+  previews); values that are empty in Vercel. Everything else is imported, integration variables
+  included.
+- **The steps keep what the import decided.** A variable imported (or kept) in this run is never
+  generated, replaced, or rotated by a step, whatever `--on-existing` says, so `--secret BETTER_AUTH_SECRET`
+  keeps the live value. A variable Vercel could not return is never generated or rotated in this
+  run: `secrets` skips it (a VAPID pair with half of it imported is a `manual:` line), and
+  `resend`, `reports`, and `ai-gateway` leave the key alone. Rerun without `--import-from` once the
+  values are copied, or to rotate a key on purpose.
+
+```bash
+provision factory --checkout ~/src/acme-app --import-from vercel \
+  --secret BETTER_AUTH_SECRET --secret VAPID=vapid --on-existing reuse --dry-run
 ```
 
 ### First run on a project

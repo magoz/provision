@@ -322,6 +322,12 @@ secrets, QStash, reports) and `<prod_vault>/<repo>-prod` (what Alchemy deploys w
   requests only and the run prints a `manual:` line.
 - The `github` step needs the human's `gh` logged in with admin access. A `manual:` line about
   rulesets (HTTP 403) means the plan lacks them: relay what to set by hand.
+- **Moving a live app from Vercel**: add `--import-from vercel` (with the same `--secret` flags).
+  It copies the Vercel project's Production and Development variables into the items first, and
+  the steps keep them (never regenerating an imported secret). Vercel cannot return Sensitive
+  values: relay each `manual: copy <NAME> into … by hand` line; never ask for the value in chat.
+  `not imported (…)` lines name what it skipped and why (`VERCEL_*`, database variables, Preview
+  only).
 - A `cannot create|write 1Password item …` failure means the factory's service account cannot
   write that vault: the human recreates it (the README has the `op service-account create`
   command) and stores it with `provision config op-token set --factory <name>`.

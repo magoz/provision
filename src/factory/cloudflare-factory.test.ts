@@ -236,6 +236,60 @@ const handMade = (world: FakeWorld, options: { readonly ruleset?: boolean } = {}
   }
 }
 
+/** A Vercel environment variable record (the fake keeps its value). */
+const vercelRecord = (key: string, value: string, type: string, target: ReadonlyArray<string>) => ({
+  id: `env_${key}_${target.join('_')}`,
+  key,
+  value,
+  type,
+  target,
+  customEnvironmentIds: []
+})
+
+/** The app's Vercel project, as a live app moving to Cloudflare has it. */
+const vercelProject = (world: FakeWorld) => {
+  world.vercel.projects.set('prj_live', {
+    id: 'prj_live',
+    name: 'acme-app',
+    repo: 'acme/acme-app',
+    rootDirectory: null,
+    functionRegions: ['fra1'],
+    sandbox: { region: 'fra1', failoverRegions: [] }
+  })
+  world.vercel.envs.set('prj_live', [
+    vercelRecord('BETTER_AUTH_SECRET', 'live-prod-auth-secret', 'encrypted', ['production']),
+    vercelRecord('BETTER_AUTH_SECRET', 'live-dev-auth-secret', 'encrypted', [
+      'development',
+      'preview'
+    ]),
+    vercelRecord('INTEGRATION_CREDENTIAL_ENCRYPTION_KEY', 'live-prod-encryption-key', 'encrypted', [
+      'production'
+    ]),
+    vercelRecord('VAPID_PUBLIC_KEY', 'live-vapid-public', 'plain', ['production', 'development']),
+    vercelRecord('VAPID_PRIVATE_KEY', 'live-vapid-private', 'sensitive', ['production']),
+    vercelRecord('AUTH_EMAIL_FROM', 'Acme <hi@acme.test>', 'plain', ['production', 'preview']),
+    vercelRecord('VERCEL_URL', 'acme-app.vercel.app', 'plain', ['production']),
+    vercelRecord('DATABASE_URL_UNPOOLED', 'postgres://vercel-direct', 'encrypted', ['production']),
+    vercelRecord('POSTGRES_URL', 'postgres://vercel-pooled', 'encrypted', ['production']),
+    vercelRecord('PREVIEW_ONLY', 'preview-value', 'encrypted', ['preview'])
+  ])
+}
+
+const importFlags = [
+  '--import-from',
+  'vercel',
+  '--only',
+  'secrets',
+  '--email-from',
+  'hi@acme.test',
+  '--secret',
+  'BETTER_AUTH_SECRET',
+  '--secret',
+  'INTEGRATION_CREDENTIAL_ENCRYPTION_KEY',
+  '--secret',
+  'VAPID=vapid'
+]
+
 afterEach(() => {
   process.exitCode = undefined
 })
@@ -696,4 +750,194 @@ describe('provision factory for a Cloudflare app', () => {
         expect(world.mutations).toEqual([])
       })
   )
+
+  describe('--import-from vercel', () => {
+    it.live('keeps the live values, never regenerating an imported or unreadable secret', () =>
+      Effect.gen(function* () {
+        const { world, invocations, output } = yield* setup()
+        vercelProject(world)
+
+        // The default policy (ask, no terminal): nothing existed, so nothing prompts.
+        const printed = yield* output(...importFlags)
+
+        expect(process.exitCode).toBeUndefined()
+        expect(prod(world)).toEqual({
+          AUTH_EMAIL_FROM: { value: 'Acme <hi@acme.test>', type: 'STRING' },
+          BETTER_AUTH_SECRET: { value: 'live-prod-auth-secret', type: 'CONCEALED' },
+          INTEGRATION_CREDENTIAL_ENCRYPTION_KEY: {
+            value: 'live-prod-encryption-key',
+            type: 'CONCEALED'
+          },
+          VAPID_PUBLIC_KEY: { value: 'live-vapid-public', type: 'STRING' }
+        })
+        expect(dev(world)).toEqual({
+          BETTER_AUTH_SECRET: { value: 'live-dev-auth-secret', type: 'CONCEALED' },
+          VAPID_PUBLIC_KEY: { value: 'live-vapid-public', type: 'STRING' },
+          // Not in Vercel Development: generated as usual.
+          INTEGRATION_CREDENTIAL_ENCRYPTION_KEY: expect.objectContaining({ type: 'CONCEALED' })
+        })
+        // Half a pair came over: the rest is copied by hand, never generated over it.
+        expect(printed).toContain(
+          'manual: 1Password item acme-dev/acme-app-dev got VAPID_PUBLIC_KEY from Vercel but not VAPID_PRIVATE_KEY; add it by hand'
+        )
+
+        for (const line of [
+          'manual: copy VAPID_PRIVATE_KEY into 1Password item acme-prod/acme-app-prod by hand; Vercel cannot return sensitive values',
+          'not imported (Vercel system variables): VERCEL_URL',
+          "not imported (database variables: the neon step writes the Cloudflare app's own direct URLs): DATABASE_URL_UNPOOLED, POSTGRES_URL",
+          'not imported (Preview or custom environments only; Cloudflare apps have no previews): PREVIEW_ONLY',
+          'kept BETTER_AUTH_SECRET (1Password item acme-prod/acme-app-prod) imported from Vercel',
+          'kept AUTH_EMAIL_FROM (1Password item acme-prod/acme-app-prod) imported from Vercel',
+          'skipped VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY (1Password item acme-prod/acme-app-prod): Vercel could not return VAPID_PRIVATE_KEY'
+        ]) {
+          expect(printed).toContain(line)
+        }
+
+        // A rerun with reuse still keeps every live value.
+        const before = prod(world)
+        yield* output(...importFlags, '--on-existing', 'reuse')
+        expect(process.exitCode).toBeUndefined()
+        expect(prod(world)).toEqual(before)
+
+        const argv = JSON.stringify(invocations.map(invocation => invocation.args))
+
+        for (const value of [
+          'live-prod-auth-secret',
+          'live-dev-auth-secret',
+          'live-vapid-private'
+        ]) {
+          expect(argv).not.toContain(value)
+          expect(printed).not.toContain(value)
+        }
+      })
+    )
+
+    it.live('keeps an existing field on reuse and replaces it on overwrite', () =>
+      Effect.gen(function* () {
+        const { world, output } = yield* setup()
+        vercelProject(world)
+        addOpItem(world, 'acme-prod', 'acme-app-prod', { BETTER_AUTH_SECRET: 'item-secret' })
+        const flags = [
+          '--import-from',
+          'vercel',
+          '--only',
+          'secrets',
+          '--secret',
+          'BETTER_AUTH_SECRET'
+        ]
+
+        const reused = yield* output(...flags, '--on-existing', 'reuse')
+        expect(process.exitCode).toBeUndefined()
+        expect(prod(world)['BETTER_AUTH_SECRET']?.value).toBe('item-secret')
+        expect(reused).toContain('kept BETTER_AUTH_SECRET (1Password item acme-prod/acme-app-prod)')
+
+        yield* output(...flags, '--on-existing', 'overwrite')
+        expect(process.exitCode).toBeUndefined()
+        // Replaced from Vercel, and the secrets step does not regenerate it.
+        expect(prod(world)['BETTER_AUTH_SECRET']?.value).toBe('live-prod-auth-secret')
+      })
+    )
+
+    it.live('names what it would import in a dry run, reading no value', () =>
+      Effect.gen(function* () {
+        const { world, invocations, output } = yield* setup()
+        vercelProject(world)
+
+        const printed = yield* output(...importFlags, '--dry-run')
+
+        expect(process.exitCode).toBeUndefined()
+        expect(world.mutations).toEqual([])
+        expect(printed).toContain(
+          'would write AUTH_EMAIL_FROM, BETTER_AUTH_SECRET, INTEGRATION_CREDENTIAL_ENCRYPTION_KEY, VAPID_PUBLIC_KEY to 1Password item acme-prod/acme-app-prod (new item)'
+        )
+        expect(printed).toContain(
+          'would write BETTER_AUTH_SECRET, VAPID_PUBLIC_KEY to 1Password item acme-dev/acme-app-dev (new item)'
+        )
+        // The secrets step plans around the import instead of generating over it.
+        expect(printed).toContain(
+          'kept BETTER_AUTH_SECRET (1Password item acme-prod/acme-app-prod) imported from Vercel'
+        )
+        expect(invocations.some(invocation => /\/env\/env_/.test(invocation.args[1] ?? ''))).toBe(
+          false
+        )
+        expect(printed).not.toContain('live-')
+      })
+    )
+
+    it.live('never creates a key in place of a sensitive value, and keeps one already copied', () =>
+      Effect.gen(function* () {
+        const { world, output } = yield* setup()
+        vercelProject(world)
+        world.vercel.envs
+          .get('prj_live')
+          ?.push(
+            vercelRecord('RESEND_API_KEY', 're_live', 'sensitive', ['production']),
+            vercelRecord('REPORT_RECEIVER_TOKEN', 'rt_live', 'sensitive', ['production'])
+          )
+        addOpItem(world, 'acme-prod', 'acme-app-prod', { REPORT_RECEIVER_TOKEN: 'rt_copied' })
+
+        const printed = yield* output(
+          '--import-from',
+          'vercel',
+          '--only',
+          'resend',
+          '--on-existing',
+          'reuse'
+        )
+
+        expect(process.exitCode).toBeUndefined()
+        expect(world.resend.keys).toEqual([])
+        expect(printed).toContain(
+          'skipped Resend key acme-app-prod: Vercel could not return RESEND_API_KEY'
+        )
+        expect(printed).toContain(
+          "kept REPORT_RECEIVER_TOKEN (1Password item acme-prod/acme-app-prod): Sensitive in Vercel, so not readable; the item's value stays"
+        )
+        expect(prod(world)['REPORT_RECEIVER_TOKEN']?.value).toBe('rt_copied')
+      })
+    )
+
+    it.live('keeps an imported key value even on overwrite', () =>
+      Effect.gen(function* () {
+        const { world, output } = yield* setup()
+        vercelProject(world)
+        world.resend.keys.push({ id: 're-prod', name: 'acme-app-prod' })
+        world.vercel.envs
+          .get('prj_live')
+          ?.push(vercelRecord('RESEND_API_KEY', 're_live_key', 'encrypted', ['production']))
+
+        const printed = yield* output(
+          '--import-from',
+          'vercel',
+          '--only',
+          'resend',
+          '--on-existing',
+          'overwrite'
+        )
+
+        expect(process.exitCode).toBeUndefined()
+        expect(printed).toContain(
+          'kept Resend key acme-app-prod: its values were imported from Vercel'
+        )
+        expect(world.resend.keys.map(key => key.id)).toEqual(['re-prod'])
+        expect(prod(world)['RESEND_API_KEY']?.value).toBe('re_live_key')
+      })
+    )
+
+    it.live('refuses a Vercel app and a missing Vercel project', () =>
+      Effect.gen(function* () {
+        const vercelApp = yield* setup({ provision: { platform: 'vercel' } })
+        const refused = yield* vercelApp.output('--import-from', 'vercel', '--dry-run')
+        expect(process.exitCode).toBe(2)
+        expect(refused).toContain('--import-from vercel is for a Cloudflare app moving off Vercel')
+        expect(vercelApp.invocations.filter(invocation => invocation.command === 'op')).toEqual([])
+
+        process.exitCode = undefined
+        const { output } = yield* setup()
+        const missing = yield* output('--import-from', 'vercel', '--dry-run')
+        expect(process.exitCode).toBe(2)
+        expect(missing).toContain("the factory's Vercel team has no project acme-app")
+      })
+    )
+  })
 })

@@ -312,6 +312,17 @@ const vercelApi = (world: FakeWorld, invocation: Invocation): ScriptResult => {
 
   const envId = /^\/env\/([^/]+)$/.exec(rest)?.[1]
 
+  if (envId !== undefined && method === 'GET') {
+    const record = envs.find(candidate => candidate.id === envId)
+
+    if (record === undefined) return missing
+
+    // Vercel never returns a Sensitive value.
+    const { value, ...listed } = record
+
+    return ok(record.type === 'sensitive' ? listed : { ...listed, value, decrypted: true })
+  }
+
   if (envId !== undefined && method === 'DELETE') {
     world.vercel.envs.set(
       found.id,

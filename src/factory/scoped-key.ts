@@ -17,6 +17,13 @@ export interface ScopedKey<E, R> {
    * otherwise. Omitted: a new key's write replaces them.
    */
   readonly unkeyed?: KeyState
+  /**
+   * Values derived from the key that an import from Vercel could not read (Sensitive): the key is
+   * then left alone in this run, never created or rotated to replace them.
+   */
+  readonly unreadable?: ReadonlyArray<string>
+  /** Values derived from the key that this run imported from Vercel: kept, never rotated. */
+  readonly imported?: ReadonlyArray<string>
   /** Creates a key and writes its values. */
   readonly createAndWrite: Effect.Effect<void, E, R>
   /** Deletes a provider key by id. */
@@ -35,6 +42,20 @@ export interface ScopedKey<E, R> {
  */
 export const ensureScopedKey = <E, R>(context: FactoryContext, key: ScopedKey<E, R>) =>
   Effect.gen(function* () {
+    if (key.unreadable !== undefined && key.unreadable.length > 0) {
+      yield* Console.log(
+        `  skipped ${key.description}: Vercel could not return ${key.unreadable.join(', ')}, and an import run never replaces it (see the manual: lines above)`
+      )
+
+      return
+    }
+
+    if (key.imported !== undefined && key.imported.length > 0) {
+      yield* Console.log(`  kept ${key.description}: its values were imported from Vercel`)
+
+      return
+    }
+
     if (Option.isNone(key.existing)) {
       if (key.unkeyed !== undefined && key.unkeyed !== 'none') {
         const complete = key.unkeyed === 'complete'

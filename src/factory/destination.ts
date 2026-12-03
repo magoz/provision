@@ -39,6 +39,13 @@ export interface Destination {
    */
   readonly guardsUnkeyed: boolean
   readonly state: (keys: ReadonlyArray<string>) => KeyState
+  /** Of `keys`, those this run imported from Vercel: kept whatever `--on-existing` says. */
+  readonly imported: (keys: ReadonlyArray<string>) => ReadonlyArray<string>
+  /**
+   * Of `keys`, those the import could not read from Vercel (Sensitive): never generated or
+   * replaced in this run; copied by hand.
+   */
+  readonly unreadable: (keys: ReadonlyArray<string>) => ReadonlyArray<string>
   /** Writes `entries` (`None` in a dry run, which only describes the write). */
   readonly write: (
     entries: ReadonlyArray<EnvEntry>
@@ -56,6 +63,8 @@ export const vercelDestination = (
   store: 'Vercel',
   guardsUnkeyed: false,
   state: keys => groupKeyState(records, group, keys),
+  imported: () => [],
+  unreadable: () => [],
   write: entries => writeGroup(context, handle, group, entries)
 })
 
@@ -77,6 +86,8 @@ export const itemDestination = (
     place,
     store: place,
     guardsUnkeyed: true,
+    imported: keys => keys.filter(key => target.imported.has(key)),
+    unreadable: keys => keys.filter(key => target.unreadable.has(key)),
     state: keys => {
       const present = Option.match(target.item, {
         onNone: () => [],
@@ -178,9 +189,49 @@ export const delivery = (destination: Destination, keys: ReadonlyArray<string>) 
   return {
     store: destination.store,
     complete: state === 'complete',
+    unreadable: destination.unreadable(keys),
+    imported: destination.imported(keys),
     ...(destination.guardsUnkeyed ? { unkeyed: state } : {})
   }
 }
+
+/**
+ * Whether a step leaves `keys` alone in this destination because an import from Vercel decided
+ * them: imported values are kept, and unreadable (Sensitive) ones are never replaced by a
+ * generated value. Prints why.
+ */
+export const heldByImport = (
+  destination: Destination,
+  description: string,
+  keys: ReadonlyArray<string>
+) =>
+  Effect.gen(function* () {
+    const unreadable = destination.unreadable(keys)
+
+    if (unreadable.length > 0) {
+      yield* Console.log(
+        `  skipped ${description} (${destination.label}): Vercel could not return ${unreadable.join(', ')}; never generated in an import run (see the manual: lines above)`
+      )
+
+      return true
+    }
+
+    const imported = destination.imported(keys)
+
+    if (imported.length > 0) {
+      const missing = keys.filter(key => destination.state([key]) === 'none')
+
+      yield* Console.log(
+        missing.length === 0
+          ? `  kept ${description} (${destination.label}) imported from Vercel`
+          : `  manual: ${destination.label} got ${imported.join(', ')} from Vercel but not ${missing.join(', ')}; add ${missing.length === 1 ? 'it' : 'them'} by hand (generating would replace the imported values)`
+      )
+
+      return true
+    }
+
+    return false
+  })
 
 /**
  * Writes `entries` unless the destination already has any of `keys`: whole or partial, an
@@ -195,6 +246,8 @@ export const ensureValues = (
   entries: () => ReadonlyArray<EnvEntry>
 ) =>
   Effect.gen(function* () {
+    if (yield* heldByImport(destination, description, keys)) return
+
     const state = destination.state(keys)
 
     if (state !== 'none') {

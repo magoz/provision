@@ -24,6 +24,7 @@ import { decodeCredentials, readItemFields, type FactoryCredentials } from './on
 import { resolveOpAuth, type OpAuthSource } from './op-credential.ts'
 import { resolveFactoryPlatform, selectSteps } from './platform.ts'
 import { readRegistry, type FactoryEntry, type Registry } from './registry.ts'
+import { importFromVercel, importSources, type ImportSource } from './vercel-import.ts'
 import { aiGatewayStep } from './steps/ai-gateway.ts'
 import { domainStep } from './steps/domain.ts'
 import { githubStep } from './steps/github.ts'
@@ -169,6 +170,7 @@ interface FactoryOptions {
   readonly neonParentBranch: Option.Option<string>
   readonly secret: ReadonlyArray<string>
   readonly dryRun: boolean
+  readonly importFrom: Option.Option<ImportSource>
 }
 
 /**
@@ -209,8 +211,18 @@ const cloudflarePlatform = (
       deploy,
       writer,
       items: {
-        development: { location: development, item: developmentItem },
-        production: { location: production, item: productionItem }
+        development: {
+          location: development,
+          item: developmentItem,
+          imported: new Set<string>(),
+          unreadable: new Set<string>()
+        },
+        production: {
+          location: production,
+          item: productionItem,
+          imported: new Set<string>(),
+          unreadable: new Set<string>()
+        }
       }
     } satisfies CloudflarePlatform
   })
@@ -249,6 +261,12 @@ export const runFactory = (options: FactoryOptions) =>
     const app = yield* resolveAppDirectory(workspace.root, repoConfig.appDir)
     const detected = yield* resolveFactoryPlatform(workspace.root, repoConfig, app.directory)
     const selected = yield* selectSteps(detected.kind, repoConfig.factory.steps, options.only)
+
+    if (Option.isSome(options.importFrom) && detected.kind !== 'cloudflare') {
+      return yield* factoryError(
+        '--import-from vercel is for a Cloudflare app moving off Vercel; this checkout is a Vercel app (declare package.json "provision": { "platform": "cloudflare" } once it deploys with Alchemy)'
+      )
+    }
     const domain = Option.getOrUndefined(options.domain)?.toLowerCase()
 
     if (domain !== undefined && !domainPattern.test(domain)) {
@@ -283,7 +301,7 @@ export const runFactory = (options: FactoryOptions) =>
         ? yield* cloudflarePlatform(factory, detected.evidence, names)
         : detected
 
-    const context: FactoryContext = {
+    const base: FactoryContext = {
       factory: factory.name,
       credentials: factory.credentials,
       platform,
@@ -309,6 +327,17 @@ export const runFactory = (options: FactoryOptions) =>
           : '') +
         `  steps: ${selected.join(', ')}`
     )
+
+    // An import runs before the steps, so they find (and keep) what it brought over.
+    const context: FactoryContext =
+      platform.kind === 'cloudflare' && Option.isSome(options.importFrom)
+        ? {
+            ...base,
+            platform: yield* Console.log('\n[import from vercel]').pipe(
+              Effect.andThen(importFromVercel(base, platform))
+            )
+          }
+        : base
 
     // Every other step needs the Vercel project, so `vercel` runs alone first.
     if (selected.includes('vercel')) yield* runStep('vercel', context)
@@ -381,6 +410,12 @@ export const factoryCommand = Command.make(
         'repeatable: a secret the code reads, NAME[=base64-<bytes>|hex-<bytes>|vapid] (default base64-32), generated per environment group'
       ),
       Flag.atLeast(0)
+    ),
+    importFrom: Flag.Literals('import-from', importSources).pipe(
+      Flag.withDescription(
+        "Cloudflare apps moving off Vercel: first copy the Vercel project's Production and Development variables into the 1Password items"
+      ),
+      Flag.optional
     ),
     dryRun: Flag.Boolean('dry-run').pipe(
       Flag.withDescription('inspect and print planned changes without making them'),
