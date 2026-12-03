@@ -376,6 +376,55 @@ describe('provision env', () => {
     )
   }
 
+  it.live(
+    'creates no lease, env file, or link in the other checkout when an install script swaps it (--env-conflict preserve --database)',
+    () =>
+      Effect.gen(function* () {
+        const env = yield* fixture({
+          onInstall: worktree =>
+            Effect.promise(async () => {
+              await rename(worktree, `${worktree}-moved`)
+              await symlink(join(worktree, '..', 'primary'), worktree)
+            })
+        })
+        const primaryLocal = `${profile}\nKEEP=primary\n`
+        yield* Effect.promise(async () => {
+          for (const checkout of [env.primary, env.worktree]) {
+            await writeFile(join(checkout, '.env.local'), primaryLocal)
+            await writeFile(join(checkout, '.env.test'), 'KEEP=test\n')
+          }
+        })
+
+        const output = yield* captureOutput(
+          env.run(
+            '--repo',
+            env.worktree,
+            '--env-conflict',
+            'preserve',
+            '--database',
+            '--non-interactive'
+          )
+        )
+
+        expect(process.exitCode).toBe(2)
+        expect(output.stderr.join('\n')).toContain('resolves elsewhere than before install')
+        expect(env.invocations.map(invocation => invocation.command)).toEqual(['pnpm'])
+        expect([...env.neon.branches.keys()]).toEqual(['parent'])
+        expect(Option.isNone(yield* env.lease('default'))).toBe(true)
+        expect(Option.isNone(yield* env.lease('test'))).toBe(true)
+        const primaryFiles = yield* Effect.promise(async () => ({
+          local: await readFile(join(env.primary, '.env.local'), 'utf8'),
+          test: await readFile(join(env.primary, '.env.test'), 'utf8'),
+          link: await readFile(join(env.primary, '.vercel', 'project.json'), 'utf8')
+        }))
+        expect(primaryFiles).toEqual({
+          local: primaryLocal,
+          test: 'KEEP=test\n',
+          link: JSON.stringify({ orgId: 'team_1', projectId: 'prj_1' })
+        })
+      })
+  )
+
   it.live('still fails a Vercel app without a lockfile', () =>
     Effect.gen(function* () {
       const env = yield* fixture({ lockfile: false })

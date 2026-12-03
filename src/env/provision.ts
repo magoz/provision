@@ -516,7 +516,7 @@ export const provisionEnvironment = (options: EnvOptions) =>
 
         yield* ensureEnvUnchanged(localEnvFile, localExists, state.localEnvSnapshot)
         yield* ensureEnvUnchanged(testEnvFile, testExists, state.testEnvSnapshot)
-        // The install ran repository code since the paths were checked.
+        // The pull ran the Vercel CLI since the paths were checked.
         yield* ensureSameTarget(repo, appDir, pinned, ['.env.local', '.env.test'])
 
         yield* Effect.uninterruptible(
@@ -572,6 +572,12 @@ export const provisionEnvironment = (options: EnvOptions) =>
       const installed = options.skipInstall
         ? false
         : yield* installDependencies(repo, detection.platform === 'none' ? 'skip' : 'fail')
+
+      // The install ran repository code: before any link, pull, env-file read, or lease, the root
+      // and app must still be the ones pinned before it (a pull checks again before publishing).
+      if (touchesEnvFiles) {
+        yield* ensureSameTarget(repo, appDir, pinned, ['.env.local', '.env.test'])
+      }
 
       if (pullVercel) yield* pullEnvironments(localExists, testExists)
 

@@ -434,7 +434,12 @@ Under a per-checkout lock, it:
 
 1. validates the checkout, app directory, and env paths (ignored, untracked, not symlinks);
 2. resolves existing env files (`--env-conflict`; default: refresh from Vercel);
-3. installs dependencies from the root lockfile (pnpm, bun, npm, or yarn; frozen);
+3. installs dependencies from the root lockfile (pnpm, bun, npm, or yarn; frozen). Its lifecycle
+   scripts run repository code, so right after it, before any Vercel link, pull, env-file read, or
+   lease (whenever the run touches env files or leases, `--env-conflict preserve` and `--database`
+   without a pull included), it checks that the checkout root and app directory still resolve to
+   the canonical paths pinned in step 1 and that `.env.local` and `.env.test` are still reached
+   without symlinks, untracked, and git-ignored; otherwise it fails before changing anything;
 4. reuses or creates the app's Vercel link (existing link, `--source`, `--vercel-project`, or the
    single project shared by linked sibling worktrees; `--vercel-project` must name a project in the
    Vercel CLI's current scope). Links are written as `.vercel/project.json`
@@ -442,10 +447,9 @@ Under a per-checkout lock, it:
    `.gitignore`;
 5. pulls Vercel Development into `.env.local` and `test` into `.env.test` (mode `0600`), dropping
    deployment-only metadata, `ALLOW_E2E_DATABASE_RESET` from `.env.local`, and, with `--database`,
-   Vercel's database URLs. Before publishing them it checks again that the checkout root and app
-   directory resolve to the canonical paths pinned before the install (whose lifecycle scripts
-   run repository code), and that both files are still reached without symlinks, untracked, and
-   git-ignored;
+   Vercel's database URLs. Right before publishing them it runs the step 3 check again (the root
+   and app directory still resolve to the paths pinned in step 1; both files still reached without
+   symlinks, untracked, and git-ignored);
 6. with `--database`, creates the `default` and `test` database leases (see `provision db`);
 7. with `provision.env`, writes the 1Password item's development values into `.env.local` (see
    [Development values from 1Password](#development-values-from-1password));
