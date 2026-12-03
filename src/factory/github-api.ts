@@ -62,9 +62,9 @@ const ghApi = (
 
       if (status === '404') return Option.none<unknown>()
 
-      // A request with a body never repeats gh's output (it could echo the body).
-      const detail =
-        options.body === undefined ? ghMessage(result.stdout, result.stderr) : Option.none<string>()
+      // These requests carry no secret (environments, branch policies, rulesets), so GitHub's own
+      // message is shown, cleaned; `gh secret set` never goes through here.
+      const detail = ghMessage(result.stdout, result.stderr)
 
       return yield* new ProviderError({
         message:
@@ -109,6 +109,10 @@ const repoPath = (repository: string) => `repos/${repository}`
 // ---------------------------------------------------------------------------
 
 const Environment = Schema.Struct({
+  /**
+   * Whether admins may deploy past the environment's protection, the main-only branch policy
+   * included. Kept as it is: provision never changes it.
+   */
   can_admins_bypass: Schema.optional(Schema.Boolean),
   protection_rules: Schema.optional(Schema.NullOr(Schema.Array(Schema.Unknown))),
   deployment_branch_policy: Schema.optional(
@@ -125,16 +129,16 @@ export type GitHubEnvironment = typeof Environment.Type
 
 /** The protection rules an environment update can send back as they are. */
 const ProtectionRule = Schema.Union([
+  // Every setting must be there to be sent back: a rule without its reviewers is not reconstructed
+  // as an empty one.
   Schema.Struct({
     type: Schema.Literal('required_reviewers'),
-    prevent_self_review: Schema.optional(Schema.Boolean),
-    reviewers: Schema.optional(
-      Schema.Array(
-        Schema.Struct({
-          type: Schema.Literals(['User', 'Team']),
-          reviewer: Schema.Struct({ id: Schema.Number })
-        })
-      )
+    prevent_self_review: Schema.Boolean,
+    reviewers: Schema.NonEmptyArray(
+      Schema.Struct({
+        type: Schema.Literals(['User', 'Team']),
+        reviewer: Schema.Struct({ id: Schema.Number })
+      })
     )
   }),
   Schema.Struct({ type: Schema.Literal('wait_timer'), wait_timer: Schema.Number }),
@@ -157,16 +161,25 @@ export const mainOnlyPolicy = { protected_branches: false, custom_branch_policie
 
 /**
  * The update that makes an environment deployable only from selected branches while keeping its
- * protection: required reviewers (with self-review prevention), wait timer, and whether admins may
- * bypass. `undefined` when a rule cannot be sent back exactly (a custom deployment protection
- * rule, an unknown shape): updating it automatically could lose it.
+ * protection exactly: required reviewers (with self-review prevention), wait timer, and whether
+ * admins may bypass. `undefined` whenever that cannot be reconstructed exactly (no rule list or
+ * admin-bypass setting, a rule without its settings, a custom deployment protection rule, an
+ * unknown shape): updating it automatically could lose protection, so it is never synthesized.
  */
 export const environmentUpdate = (
   environment: GitHubEnvironment
 ): EnvironmentUpdate | undefined => {
-  let update: EnvironmentUpdate = { deployment_branch_policy: mainOnlyPolicy }
+  const rules = environment.protection_rules
+  const bypass = environment.can_admins_bypass
 
-  for (const raw of environment.protection_rules ?? []) {
+  if (rules === undefined || rules === null || bypass === undefined) return undefined
+
+  let update: EnvironmentUpdate = {
+    deployment_branch_policy: mainOnlyPolicy,
+    can_admins_bypass: bypass
+  }
+
+  for (const raw of rules) {
     const rule = Schema.decodeUnknownOption(ProtectionRule)(raw)
 
     if (Option.isNone(rule)) return undefined
@@ -174,22 +187,18 @@ export const environmentUpdate = (
     if (rule.value.type === 'required_reviewers') {
       update = {
         ...update,
-        reviewers: (rule.value.reviewers ?? []).map(entry => ({
+        reviewers: rule.value.reviewers.map(entry => ({
           type: entry.type,
           id: entry.reviewer.id
         })),
-        ...(rule.value.prevent_self_review === undefined
-          ? {}
-          : { prevent_self_review: rule.value.prevent_self_review })
+        prevent_self_review: rule.value.prevent_self_review
       }
     } else if (rule.value.type === 'wait_timer') {
       update = { ...update, wait_timer: rule.value.wait_timer }
     }
   }
 
-  return environment.can_admins_bypass === undefined
-    ? update
-    : { ...update, can_admins_bypass: environment.can_admins_bypass }
+  return update
 }
 
 export const getEnvironment = (repository: string, name: string) =>
@@ -249,12 +258,21 @@ export const listBranchPolicies = (repository: string, environment: string) =>
     )
   )
 
+/** Allows `branch`; one that already exists (a race with another change) counts as done. */
 export const createBranchPolicy = (repository: string, environment: string, branch: string) =>
   ghApi(
     'GitHub deployment branch policy creation',
     `${repoPath(repository)}/environments/${encodeURIComponent(environment)}/deployment-branch-policies`,
     { method: 'POST', body: { name: branch, type: 'branch' } }
-  ).pipe(Effect.flatMap(required('GitHub deployment branch policy creation')), Effect.asVoid)
+  ).pipe(
+    Effect.flatMap(required('GitHub deployment branch policy creation')),
+    Effect.asVoid,
+    Effect.catchIf(
+      error =>
+        error.status === 409 || (error.status === 422 && /already exist/i.test(error.message)),
+      () => Effect.void
+    )
+  )
 
 const Secrets = Schema.Struct({ secrets: Schema.Array(Schema.Struct({ name: Schema.String })) })
 
@@ -305,6 +323,7 @@ export const setEnvironmentSecret = (
 const RulesetSummary = Schema.Struct({
   id: Schema.Number,
   name: Schema.String,
+  target: Schema.optional(Schema.NullOr(Schema.String)),
   source_type: Schema.optional(Schema.String)
 })
 

@@ -14,7 +14,12 @@ import {
   type FactoryError,
   type ProjectHandle
 } from './context.ts'
-import { describeItem, writeDeliveryItem } from './delivery-items.ts'
+import {
+  describeItem,
+  textFieldReason,
+  writeDeliveryItem,
+  type UncertainWriteError
+} from './delivery-items.ts'
 import type { ProviderError } from './http.ts'
 import { listEnvRecords, type EnvRecord } from './vercel-api.ts'
 
@@ -51,10 +56,19 @@ export interface Destination {
    * several fields of that name): reported, never written.
    */
   readonly blocked: (keys: ReadonlyArray<string>) => ReadonlyArray<string>
-  /** Writes `entries` (`None` in a dry run, which only describes the write). */
+  /** Of `keys`, those whose field is text (a secret never goes into one). */
+  readonly textFields: (keys: ReadonlyArray<string>) => ReadonlyArray<string>
+  /**
+   * Writes `entries` (`None` in a dry run, which only describes the write). An
+   * `UncertainWriteError` means the write may or may not have landed (see `delivery-items.ts`).
+   */
   readonly write: (
     entries: ReadonlyArray<EnvEntry>
-  ) => Effect.Effect<Option.Option<void>, FactoryError | ProviderError, ProcessRunner>
+  ) => Effect.Effect<
+    Option.Option<void>,
+    FactoryError | ProviderError | UncertainWriteError,
+    ProcessRunner
+  >
 }
 
 export const vercelDestination = (
@@ -71,6 +85,7 @@ export const vercelDestination = (
   imported: () => [],
   unreadable: () => [],
   blocked: () => [],
+  textFields: () => [],
   write: entries => writeGroup(context, handle, group, entries)
 })
 
@@ -99,6 +114,11 @@ export const itemDestination = (
         onNone: () => [],
         onSome: item =>
           keys.flatMap(key => Option.toArray(Option.fromUndefinedOr(item.blocked.get(key))))
+      }),
+    textFields: keys =>
+      Option.match(target.item, {
+        onNone: () => [],
+        onSome: item => keys.filter(key => item.textFields.has(key))
       }),
     // A blocked field counts as present: nothing writes over it.
     state: keys => {
@@ -197,8 +217,9 @@ export const stepDestinations = (context: FactoryContext) =>
 
 /**
  * Why a step leaves `keys` alone in this destination this run, as the lines to print; `None` when it
- * may go ahead:
+ * may go ahead (`plain`: the keys written as text; every other one is a secret):
  * - a blocked field (another type, or several of that name) is never written;
+ * - a secret never goes into a text field (the field stays as it is);
  * - a value an import from Vercel could not read (Sensitive) is never generated or replaced;
  * - imported values are kept, whatever `--on-existing` says; when only some of a set came over
  *   (half a VAPID pair, a report URL without its token), the rest is a manual follow-up, since
@@ -207,9 +228,16 @@ export const stepDestinations = (context: FactoryContext) =>
 export const holdReason = (
   destination: Destination,
   description: string,
-  keys: ReadonlyArray<string>
+  keys: ReadonlyArray<string>,
+  plain: ReadonlyArray<string> = []
 ) => {
-  const blocked = destination.blocked(keys)
+  const blocked = [
+    ...destination.blocked(keys),
+    ...destination
+      .textFields(keys)
+      .filter(key => !plain.includes(key))
+      .map(textFieldReason)
+  ]
 
   if (blocked.length > 0) {
     return Option.some(
@@ -239,8 +267,13 @@ export const holdReason = (
 }
 
 /** Prints {@link holdReason} when there is one; `true` when the step must leave `keys` alone. */
-export const held = (destination: Destination, description: string, keys: ReadonlyArray<string>) =>
-  Option.match(holdReason(destination, description, keys), {
+export const held = (
+  destination: Destination,
+  description: string,
+  keys: ReadonlyArray<string>,
+  plain: ReadonlyArray<string> = []
+) =>
+  Option.match(holdReason(destination, description, keys, plain), {
     onNone: () => Effect.succeed(false),
     onSome: line => Console.log(line).pipe(Effect.as(true))
   })
@@ -262,9 +295,36 @@ export const delivery = (
 }
 
 /**
- * Writes `entries` unless the destination already has any of `keys`: whole or partial, an
- * existing value is only replaced when `--on-existing` says so (never silently). `entries` runs
- * only when the values will be written (it may generate or validate them).
+ * Whether `keys` will be written to the destination: not when held (see {@link holdReason}), and
+ * when any already exists, whole or partial, only when `--on-existing` says so (never silently).
+ * Decides (and prints) without writing, so a step can check what the write needs first.
+ */
+export const willWrite = (
+  context: FactoryContext,
+  destination: Destination,
+  kind: 'secret' | 'setting',
+  description: string,
+  keys: ReadonlyArray<string>,
+  plain: ReadonlyArray<string> = []
+) =>
+  Effect.gen(function* () {
+    if (yield* held(destination, description, keys, plain)) return false
+
+    const state = destination.state(keys)
+
+    if (state === 'none') return true
+
+    const partly = state === 'partial' ? ', set only in part of it' : ''
+
+    return (
+      (yield* decide(context, kind, `${description} (${destination.label}${partly})`)) ===
+      'overwrite'
+    )
+  })
+
+/**
+ * Writes `entries` when {@link willWrite} says so. `entries` runs only then (it may generate the
+ * values).
  */
 export const ensureValues = <E, R>(
   context: FactoryContext,
@@ -272,23 +332,11 @@ export const ensureValues = <E, R>(
   kind: 'secret' | 'setting',
   description: string,
   keys: ReadonlyArray<string>,
+  plain: ReadonlyArray<string>,
   entries: Effect.Effect<ReadonlyArray<EnvEntry>, E, R>
 ) =>
   Effect.gen(function* () {
-    if (yield* held(destination, description, keys)) return
-
-    const state = destination.state(keys)
-
-    if (state !== 'none') {
-      const partly = state === 'partial' ? ', set only in part of it' : ''
-      const decision = yield* decide(
-        context,
-        kind,
-        `${description} (${destination.label}${partly})`
-      )
-
-      if (decision === 'reuse') return
+    if (yield* willWrite(context, destination, kind, description, keys, plain)) {
+      yield* destination.write(yield* entries)
     }
-
-    yield* destination.write(yield* entries)
   })

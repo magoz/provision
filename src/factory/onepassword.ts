@@ -38,6 +38,19 @@ export const opErrorMessage = (stderr: string) => {
     : line.replace(/^\[ERROR\]\s*\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}:\d{2}\s*/, '').slice(0, 300)
 }
 
+/**
+ * What a failed revealed read (`--reveal`) may say, as fixed text: `op`'s own output is never
+ * repeated, since it could echo a value.
+ */
+export const revealedReadDiagnosis = (reason: string | undefined) =>
+  reason === undefined
+    ? ''
+    : reason.includes("isn't a vault")
+      ? '; the vault is not visible to this credential'
+      : /not (currently )?signed in|no accounts? (are )?configured/i.test(reason)
+        ? '; op is not signed in'
+        : ''
+
 /** Item fields keyed `section.label` (or `label` without a section); values stay redacted. */
 export type ItemFields = ReadonlyMap<string, Redacted.Redacted<string>>
 
@@ -74,7 +87,7 @@ export const readItemJson = (entry: FactoryEntry, auth: OpAuthSource) =>
       return yield* new CredentialsError({
         message:
           `cannot read 1Password item ${entry.item} in vault ${entry.vault} (op exit ${result.exitCode}` +
-          `${reason === undefined ? '' : `: ${reason}`}); ` +
+          `${revealedReadDiagnosis(reason)}; op's output is not shown because a revealed read may echo values); ` +
           (auth.kind === 'session'
             ? 'sign in with `eval "$(op signin)"` or store a service-account token with `provision config op-token set`'
             : 'check that the service account has read access to this vault')
@@ -130,7 +143,7 @@ export interface FactoryCredentials {
     | {
         readonly apiKey: Redacted.Redacted<string>
         /** Optional default sender domain for `AUTH_EMAIL_FROM` (`noreply@<domain>`). */
-        readonly sendingDomain: string | undefined
+        readonly sendingDomain: SendingDomain | undefined
       }
     | undefined
   readonly reportReceiver:
@@ -188,6 +201,21 @@ export const describeSections = (fields: ItemFields) =>
     }
   })
 
+/**
+ * `resend.sending_domain`: a bare domain, or something else (an address, a whole sender), which
+ * fails only where it is used (composing `AUTH_EMAIL_FROM`) and which `config verify` reports.
+ */
+export type SendingDomain =
+  | { readonly kind: 'domain'; readonly domain: string }
+  | { readonly kind: 'invalid' }
+
+export const sendingDomainProblem =
+  'resend.sending_domain must be a bare domain such as mail.example.com, not an address or a sender name (AUTH_EMAIL_FROM is composed from it as noreply@<domain>)'
+
+/** Problems in a decoded item that only matter where the value is used (names, never values). */
+export const credentialWarnings = (credentials: FactoryCredentials) =>
+  credentials.resend?.sendingDomain?.kind === 'invalid' ? [sendingDomainProblem] : []
+
 /** A lower-case host name such as `mail.example.com`. */
 const sendingDomainPattern = /^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/
 
@@ -241,12 +269,12 @@ export const decodeCredentials = (fields: ItemFields) =>
     const prodVault = text('deploy.prod_vault')
     // A bare domain: `AUTH_EMAIL_FROM` becomes `"<sender> <noreply@<domain>>"`, so an address or a
     // whole sender here would compose into nonsense (and fail Resend's domain check confusingly).
-    if (sendingDomain !== undefined && !sendingDomainPattern.test(sendingDomain)) {
-      return yield* new CredentialsError({
-        message:
-          'resend.sending_domain must be a bare domain such as mail.example.com, not an address or a sender name (AUTH_EMAIL_FROM is composed from it as noreply@<domain>)'
-      })
-    }
+    const sending: SendingDomain | undefined =
+      sendingDomain === undefined
+        ? undefined
+        : sendingDomainPattern.test(sendingDomain)
+          ? { kind: 'domain', domain: sendingDomain }
+          : { kind: 'invalid' }
 
     const deployToken =
       deployOpToken === undefined ? undefined : readServiceAccountToken(deployOpToken)
@@ -277,7 +305,7 @@ export const decodeCredentials = (fields: ItemFields) =>
           ? { apiToken: cloudflareToken, accountId: cloudflareAccount }
           : undefined,
       upstash: upstashEmail && upstashKey ? { email: upstashEmail, apiKey: upstashKey } : undefined,
-      resend: resendKey ? { apiKey: resendKey, sendingDomain } : undefined,
+      resend: resendKey ? { apiKey: resendKey, sendingDomain: sending } : undefined,
       reportReceiver:
         receiverUrl && receiverKey ? { url: receiverUrl, factoryKey: receiverKey } : undefined,
       deploy:

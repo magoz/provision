@@ -7,7 +7,7 @@ import {
   type Destination
 } from '../destination.ts'
 import { createSendingKey, deleteApiKey, findApiKey } from '../providers/resend.ts'
-import { ensureScopedKey } from '../scoped-key.ts'
+import { afterFailedWrite, ensureScopedKey } from '../scoped-key.ts'
 
 const variableKey = 'RESEND_API_KEY'
 
@@ -55,7 +55,11 @@ export const resendStep = (context: FactoryContext) =>
 
           yield* target.destination
             .write([{ key: variableKey, value: key.token, type: target.type }])
-            .pipe(Effect.tapError(() => deleteApiKey(resend.apiKey, key.id).pipe(Effect.ignore)))
+            .pipe(
+              Effect.tapError(error =>
+                afterFailedWrite(error, description, key.id, deleteApiKey(resend.apiKey, key.id))
+              )
+            )
         }),
         remove: id => deleteApiKey(resend.apiKey, id)
       })

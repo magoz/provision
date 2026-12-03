@@ -7,7 +7,7 @@ import { scriptedProcessLayer, type Invocation } from '../testing/scripted-proce
 import { passphraseLayer, temporaryDirectory } from '../testing/temporary.ts'
 import { DevHost, DevTokenLocation } from '../shared/dev-token.ts'
 import { configCommand } from './config-commands.ts'
-import { decodeCredentials, opErrorMessage } from './onepassword.ts'
+import { credentialWarnings, decodeCredentials, opErrorMessage } from './onepassword.ts'
 import { RegistryLocation } from './registry.ts'
 
 const fields = (entries: Record<string, string>) =>
@@ -63,19 +63,22 @@ describe('decodeCredentials', () => {
     })
   )
 
-  it.effect('accepts only a bare resend.sending_domain, naming the field', () =>
+  it.effect('reads resend.sending_domain as a bare domain, or warns without failing', () =>
     Effect.gen(function* () {
       const domain = yield* decodeCredentials(
         fields({ ...base, 'resend.api_key': 'key', 'resend.sending_domain': 'Mail.Example.test' })
       )
-      expect(domain.resend?.sendingDomain).toBe('mail.example.test')
+      expect(domain.resend?.sendingDomain).toEqual({ kind: 'domain', domain: 'mail.example.test' })
+      expect(credentialWarnings(domain)).toEqual([])
 
       for (const invalid of ['M <noreply@example.test>', 'noreply@example.test', 'localhost']) {
-        const error = yield* decodeCredentials(
+        const credentials = yield* decodeCredentials(
           fields({ ...base, 'resend.api_key': 'key', 'resend.sending_domain': invalid })
-        ).pipe(Effect.flip)
-        expect(error.message).toContain('resend.sending_domain must be a bare domain')
-        expect(error.message).not.toContain(invalid)
+        )
+        expect(credentials.resend?.sendingDomain).toEqual({ kind: 'invalid' })
+        const [warning] = credentialWarnings(credentials)
+        expect(warning).toContain('resend.sending_domain must be a bare domain')
+        expect(warning).not.toContain(invalid)
       }
     })
   )
@@ -504,6 +507,40 @@ describe('provision config add', () => {
           sections: expect.arrayContaining([{ section: 'deploy', status: 'complete', missing: [] }])
         }
       ])
+    })
+  )
+
+  it.live('warns in verify --json about a malformed sending domain, exiting 1', () =>
+    Effect.gen(function* () {
+      const item = {
+        ...base,
+        'resend.api_key': 'key',
+        'resend.sending_domain': 'M <noreply@a.test>'
+      }
+      const { run } = yield* setup({ vault: true, item })
+      yield* run(...add)
+      expect(process.exitCode).toBeUndefined()
+
+      const lines: Array<string> = []
+      const console = yield* Console.Console
+      yield* run('verify', 'acme', '--json').pipe(
+        Effect.provideService(Console.Console, {
+          ...console,
+          log: (...values: ReadonlyArray<unknown>) => {
+            lines.push(values.map(String).join(' '))
+          }
+        })
+      )
+      const parsed: unknown = JSON.parse(lines.join('\n'))
+
+      expect(parsed).toMatchObject([
+        {
+          ok: true,
+          warnings: [expect.stringContaining('resend.sending_domain must be a bare domain')]
+        }
+      ])
+      expect(lines.join('\n')).not.toContain('noreply@a.test')
+      expect(process.exitCode).toBe(1)
     })
   )
 

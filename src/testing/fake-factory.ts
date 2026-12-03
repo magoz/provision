@@ -39,7 +39,8 @@ export interface FakeOpItem {
 
 export interface FakeGitHubEnvironment {
   policy: { protected_branches: boolean; custom_branch_policies: boolean } | null
-  branchPolicies: Array<{ id: number; name: string; type: string }>
+  /** `type` is left out as an API response could. */
+  branchPolicies: Array<{ id: number; name: string; type?: string }>
   /** Secret values by name (GitHub itself only ever returns the names). */
   secrets: Map<string, string>
   reviewers?: Array<{ type: 'User' | 'Team'; id: number }>
@@ -48,6 +49,8 @@ export interface FakeGitHubEnvironment {
   canAdminsBypass?: boolean
   /** A custom deployment protection rule (an app's), which no update can send back. */
   customRule?: boolean
+  /** A `required_reviewers` rule that comes back without its reviewers. */
+  incompleteReviewerRule?: boolean
 }
 
 /**
@@ -109,6 +112,13 @@ export interface FakeWorld {
     echoInput: boolean
     /** When set, writes report success but keep nothing. */
     dropWrites: boolean
+    /**
+     * When set, every read after a successful write fails (exit 1), its stderr echoing what was
+     * written: a write committed but not verifiable.
+     */
+    failReadsAfterWrite: boolean
+    /** When set, written fields are stored as text, whatever type they were sent with. */
+    textOnWrite: boolean
   }
   readonly github: {
     readonly environments: Map<string, FakeGitHubEnvironment>
@@ -118,6 +128,10 @@ export interface FakeWorld {
     defaultBranch: string
     /** When set, `gh secret set` fails, echoing the value it read on stderr. */
     failSecrets: boolean
+    /** Listings of deployment branch policies that come back empty before they catch up. */
+    policyListLags: number
+    /** When set, creating or updating a ruleset fails with GitHub's 422 message. */
+    failRulesetWrites: boolean
   }
 }
 
@@ -142,14 +156,18 @@ export const makeWorld = (): FakeWorld => ({
     items: [],
     readOnly: false,
     echoInput: false,
-    dropWrites: false
+    dropWrites: false,
+    failReadsAfterWrite: false,
+    textOnWrite: false
   },
   github: {
     environments: new Map(),
     rulesets: [],
     refuseRulesets: false,
     defaultBranch: 'main',
-    failSecrets: false
+    failSecrets: false,
+    policyListLags: 0,
+    failRulesetWrites: false
   }
 })
 
@@ -470,6 +488,15 @@ const onePassword = (world: FakeWorld, invocation: Invocation): ScriptResult => 
   )
 
   if (verb === 'get') {
+    if (
+      world.onepassword.failReadsAfterWrite &&
+      world.mutations.some(m => m.startsWith('op item'))
+    ) {
+      return opError(
+        `Something went wrong reading ${found?.item.fields.map(entry => entry.value).join(' ')}`
+      )
+    }
+
     return found === undefined
       ? opError(
           `"${target}" isn't an item in the "${vault}" vault. Specify the item with its UUID, name, or domain.`
@@ -483,8 +510,13 @@ const onePassword = (world: FakeWorld, invocation: Invocation): ScriptResult => 
     )
   }
 
+  const stored = (item: FakeOpItem): FakeOpItem =>
+    world.onepassword.textOnWrite
+      ? { ...item, fields: item.fields.map(entry => ({ ...entry, type: 'STRING' })) }
+      : item
+
   if (verb === 'create' && target === '--vault') {
-    const item = parseOpItem(invocation.input ?? '{}', nextId('opitem'), '')
+    const item = stored(parseOpItem(invocation.input ?? '{}', nextId('opitem'), ''))
     world.mutations.push(`op item create ${vault}/${item.title}`)
 
     if (!world.onepassword.dropWrites) world.onepassword.items.push({ vault, item })
@@ -493,7 +525,7 @@ const onePassword = (world: FakeWorld, invocation: Invocation): ScriptResult => 
   }
 
   if (verb === 'edit' && found !== undefined) {
-    const item = parseOpItem(invocation.input ?? '{}', found.item.id, found.item.title)
+    const item = stored(parseOpItem(invocation.input ?? '{}', found.item.id, found.item.title))
     world.mutations.push(`op item edit ${vault}/${item.title}`)
 
     if (!world.onepassword.dropWrites) found.item = item
@@ -650,6 +682,9 @@ const gitHub = (world: FakeWorld, invocation: Invocation): ScriptResult => {
           ...(environment.policy === null ? [] : [{ id: 3, type: 'branch_policy' }]),
           ...(environment.customRule === true
             ? [{ id: 4, type: 'custom', app: { id: 9, slug: 'acme-gate' } }]
+            : []),
+          ...(environment.incompleteReviewerRule === true
+            ? [{ id: 5, type: 'required_reviewers' }]
             : [])
         ],
         deployment_branch_policy: environment.policy
@@ -657,6 +692,12 @@ const gitHub = (world: FakeWorld, invocation: Invocation): ScriptResult => {
     }
 
     if (rest === '/deployment-branch-policies' && method === 'GET') {
+      if (world.github.policyListLags > 0) {
+        world.github.policyListLags -= 1
+
+        return ok({ total_count: 0, branch_policies: [] })
+      }
+
       return ok({
         total_count: environment.branchPolicies.length,
         branch_policies: environment.branchPolicies
@@ -664,6 +705,10 @@ const gitHub = (world: FakeWorld, invocation: Invocation): ScriptResult => {
     }
 
     if (rest === '/deployment-branch-policies' && method === 'POST') {
+      if (environment.branchPolicies.some(policy => policy.name === text(body, 'name'))) {
+        return ghStatus(422, 'Deployment branch policy already exists')
+      }
+
       const created = {
         id: environment.branchPolicies.length + 1,
         name: text(body, 'name'),
@@ -698,9 +743,14 @@ const gitHub = (world: FakeWorld, invocation: Invocation): ScriptResult => {
         world.github.rulesets.map(ruleset => ({
           id: ruleset.id,
           name: text(ruleset.body, 'name'),
+          target: text(ruleset.body, 'target') || 'branch',
           source_type: 'Repository'
         }))
       )
+    }
+
+    if (method !== 'GET' && world.github.failRulesetWrites) {
+      return ghStatus(422, 'Validation Failed: rule required_status_checks is invalid')
     }
 
     if (path === '/rulesets' && method === 'POST') {

@@ -6,7 +6,7 @@ import {
   findReportToken,
   revokeReportToken
 } from '../providers/report-receiver.ts'
-import { ensureScopedKey } from '../scoped-key.ts'
+import { afterFailedWrite, ensureScopedKey } from '../scoped-key.ts'
 
 export const reportVariableKeys = ['REPORT_RECEIVER_URL', 'REPORT_RECEIVER_TOKEN'] as const
 
@@ -58,7 +58,14 @@ export const reportsStep = (context: FactoryContext) =>
               { key: tokenKey, value: created.token, type: target.type }
             ])
             .pipe(
-              Effect.tapError(() => revokeReportToken(receiver, created.id).pipe(Effect.ignore))
+              Effect.tapError(error =>
+                afterFailedWrite(
+                  error,
+                  description,
+                  created.id,
+                  revokeReportToken(receiver, created.id)
+                )
+              )
             )
         }),
         remove: id => revokeReportToken(receiver, id)

@@ -11,7 +11,7 @@ import {
   type FactoryContext
 } from '../context.ts'
 import { delivery, itemDestination } from '../destination.ts'
-import { ensureScopedKey } from '../scoped-key.ts'
+import { afterFailedWrite, ensureScopedKey } from '../scoped-key.ts'
 import {
   createGatewayKey,
   deleteGatewayKey,
@@ -72,11 +72,16 @@ const cloudflareGateway = (context: FactoryContext, platform: CloudflarePlatform
           yield* target.destination
             .write([{ key: variableKey, value: key.token, type: target.type }])
             .pipe(
-              Effect.tapError(() =>
-                deleteGatewayKey(teamId, key.id).pipe(
-                  Effect.catch(() =>
-                    Console.log(
-                      `  manual: remove AI Gateway key ${target.name} (${key.id}): ${target.destination.place} refused its value and the removal failed`
+              Effect.tapError(error =>
+                afterFailedWrite(
+                  error,
+                  description,
+                  key.id,
+                  deleteGatewayKey(teamId, key.id).pipe(
+                    Effect.catch(() =>
+                      Console.log(
+                        `  manual: remove AI Gateway key ${target.name} (${key.id}): ${target.destination.place} refused its value and the removal failed`
+                      )
                     )
                   )
                 )

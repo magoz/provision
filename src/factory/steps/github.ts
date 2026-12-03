@@ -43,11 +43,16 @@ interface BranchPolicy {
   readonly type?: string | undefined
 }
 
+/** Only a policy GitHub says is a branch policy for `main`; one without a type is not verified. */
 const isDeployBranch = (policy: BranchPolicy) =>
-  policy.name === deployBranch && (policy.type ?? 'branch') === 'branch'
+  policy.name === deployBranch && policy.type === 'branch'
 
 const describePolicy = (policy: BranchPolicy) =>
-  `${(policy.type ?? 'branch') === 'tag' ? 'tag ' : ''}${policy.name}`
+  policy.type === 'branch'
+    ? policy.name
+    : policy.type === undefined
+      ? `${policy.name} (no type)`
+      : `${policy.type} ${policy.name}`
 
 /**
  * What keeps the environment from being deployable from `main` only; empty when it is: custom
@@ -98,7 +103,7 @@ const ensureEnvironment = (context: FactoryContext) =>
         `create ${description}, deployable only from ${deployBranch}`,
         putEnvironment(repository, deployEnvironment, {
           deployment_branch_policy: mainOnlyPolicy
-        }).pipe(Effect.andThen(createBranchPolicy(repository, deployEnvironment, deployBranch)))
+        }).pipe(Effect.andThen(allowDeployBranch(repository)))
       )
 
       return Option.isNone(created) || (yield* verifyMainOnly(context))
@@ -151,16 +156,25 @@ const ensureEnvironment = (context: FactoryContext) =>
       context,
       `make ${description} deployable only from ${deployBranch} (keeping its reviewers, wait timer, and admin bypass)`,
       putEnvironment(repository, deployEnvironment, update).pipe(
-        Effect.andThen(
-          policies.some(isDeployBranch)
-            ? Effect.void
-            : createBranchPolicy(repository, deployEnvironment, deployBranch)
-        )
+        Effect.andThen(allowDeployBranch(repository))
       )
     )
 
     return Option.isNone(changed) || (yield* verifyMainOnly(context))
   })
+
+/**
+ * Allows `main` after an environment update: the policies are listed again first (the update may
+ * have changed them), and one that already exists counts as done.
+ */
+const allowDeployBranch = (repository: string) =>
+  listBranchPolicies(repository, deployEnvironment).pipe(
+    Effect.flatMap(policies =>
+      policies.some(isDeployBranch)
+        ? Effect.void
+        : createBranchPolicy(repository, deployEnvironment, deployBranch)
+    )
+  )
 
 /** Reads the environment again after a change and reports its deployment branches. */
 const verifyMainOnly = (context: FactoryContext) =>
@@ -223,32 +237,35 @@ const ensureSecrets = (
 // the ruleset on main
 // ---------------------------------------------------------------------------
 
+/** Whether a `ref_name` pattern covers `main`: certainly, certainly not, or unknown. */
+export type Coverage = 'yes' | 'no' | 'unknown'
+
+const globCharacters = /[*?[\]{}!\\]/
+
 /**
- * Whether a `ref_name` pattern covers `ref`, as GitHub matches them (fnmatch: `*` within a path
- * segment, `**` across segments, `?` one character).
+ * Whether a ruleset `ref_name` pattern covers `main`, only where that is certain: `~ALL`,
+ * `~DEFAULT_BRANCH` (with the repository's default branch), an exact ref, or a literal prefix
+ * followed by one trailing `*` (when what it must match holds no `/`, since GitHub's fnmatch flags
+ * decide whether `*` crosses one) or `**`. Anything else (another `~` token, `?`, classes, a
+ * wildcard before the end, such as `refs/heads/**\/main`) is `unknown`: never treated as
+ * protecting main, nor as not excluding it.
  */
-export const refPatternMatches = (pattern: string, ref: string) => {
-  let source = ''
+export const patternCoversMain = (pattern: string, defaultBranch: string): Coverage => {
+  if (pattern === '~ALL') return 'yes'
+  if (pattern === '~DEFAULT_BRANCH') return defaultBranch === deployBranch ? 'yes' : 'no'
+  if (pattern.startsWith('~')) return 'unknown'
+  if (!globCharacters.test(pattern)) return pattern === deployRef ? 'yes' : 'no'
 
-  for (let index = 0; index < pattern.length; index += 1) {
-    const character = pattern[index] ?? ''
+  const trailing = /^([^*?[\]{}!\\]*)(\*\*?)$/.exec(pattern)
 
-    if (character === '*' && pattern[index + 1] === '*') {
-      source += '.*'
-      index += 1
-    } else if (character === '*') source += '[^/]*'
-    else if (character === '?') source += '[^/]'
-    else source += character.replace(/[.+^${}()|[\]\\]/g, '\\$&')
-  }
+  if (trailing === null) return 'unknown'
 
-  return new RegExp(`^${source}$`).test(ref)
+  const [, prefix = '', star] = trailing
+
+  if (!deployRef.startsWith(prefix)) return 'no'
+
+  return star === '**' || !deployRef.slice(prefix.length).includes('/') ? 'yes' : 'unknown'
 }
-
-/** Whether a ruleset `ref_name` entry covers `main`. */
-const coversMain = (pattern: string, defaultBranch: string) =>
-  pattern === '~ALL' ||
-  (pattern === '~DEFAULT_BRANCH' && defaultBranch === deployBranch) ||
-  refPatternMatches(pattern, deployRef)
 
 const pullRequestDefaults = {
   required_approving_review_count: 0,
@@ -315,12 +332,12 @@ export const rulesetGaps = (
   const has = (type: string) => rules.some(rule => rule.type === type)
   const include = ruleset.conditions?.ref_name?.include ?? []
   const exclude = ruleset.conditions?.ref_name?.exclude ?? []
-  const excluding = exclude.filter(pattern => coversMain(pattern, defaultBranch))
+  const coverage = (pattern: string) => patternCoversMain(pattern, defaultBranch)
+  const excluding = exclude.filter(pattern => coverage(pattern) === 'yes')
   const gaps: Array<string> = []
 
   if (ruleset.enforcement !== 'active') gaps.push(`enforcement ${ruleset.enforcement}`)
-  if ((ruleset.target ?? 'branch') !== 'branch') gaps.push(`targets ${ruleset.target}`)
-  if (!include.some(pattern => coversMain(pattern, defaultBranch))) gaps.push('does not cover main')
+  if (!include.some(pattern => coverage(pattern) === 'yes')) gaps.push('does not cover main')
   if (excluding.length > 0) gaps.push(`excludes main (${excluding.join(', ')})`)
   if ((ruleset.bypass_actors ?? []).length > 0) gaps.push('has bypass actors')
   if (!has('pull_request')) gaps.push('no pull request rule')
@@ -394,7 +411,9 @@ export const rulesetReplacement = (
       ref_name: {
         ...refName,
         include: include.includes(deployRef) ? include : [...include, deployRef],
-        exclude: (refName?.exclude ?? []).filter(pattern => !coversMain(pattern, defaultBranch))
+        exclude: (refName?.exclude ?? []).filter(
+          pattern => patternCoversMain(pattern, defaultBranch) !== 'yes'
+        )
       }
     },
     rules: [
@@ -436,9 +455,24 @@ const ensureRuleset = (context: FactoryContext) =>
     } else {
       const defaultBranch = yield* getDefaultBranch(repository)
       const ruleset = yield* getRuleset(repository, existing.id)
+      const refName = ruleset.conditions?.ref_name
+      const uncertain = [...(refName?.include ?? []), ...(refName?.exclude ?? [])].filter(
+        pattern => patternCoversMain(pattern, defaultBranch) === 'unknown'
+      )
       const gaps = rulesetGaps(ruleset, requiredChecks, defaultBranch)
 
-      if (gaps.length === 0) yield* matches(context, description)
+      // Fail closed on what cannot be evaluated: a ruleset of that name for tags or pushes is a
+      // naming conflict, and a pattern provision cannot evaluate with certainty may or may not
+      // cover (or exclude) main. Neither is reused nor rebuilt.
+      if ((ruleset.target ?? 'branch') !== 'branch') {
+        yield* Console.log(
+          `  manual: a GitHub ruleset named ${rulesetName} already targets ${ruleset.target}, not branches; rename it, or protect ${deployBranch} by hand (${protectionSteps(requiredChecks)}); provision never rebuilds it in place`
+        )
+      } else if (uncertain.length > 0) {
+        yield* Console.log(
+          `  manual: ${description} uses ref patterns provision cannot evaluate with certainty (${uncertain.join(', ')}); check by hand that it covers ${deployRef} and does not exclude it${gaps.length === 0 ? '' : `, and fix: ${gaps.join('; ')}`}`
+        )
+      } else if (gaps.length === 0) yield* matches(context, description)
       else {
         const decision = yield* decide(context, 'setting', `${description} (${gaps.join('; ')})`)
 

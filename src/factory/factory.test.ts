@@ -477,6 +477,30 @@ describe('provision factory', () => {
     })
   )
 
+  it.live('checks a sender it will write before writing any secret', () =>
+    Effect.gen(function* () {
+      const withoutDomain = { ...itemFields }
+      delete withoutDomain['resend.sending_domain']
+      const { world, run } = yield* setup(withoutDomain)
+      yield* run('--on-existing', 'abort', '--only', 'vercel')
+
+      yield* run(
+        '--only',
+        'secrets',
+        '--on-existing',
+        'abort',
+        '--secret',
+        'BETTER_AUTH_SECRET',
+        '--email-from',
+        'hi@pending.test'
+      )
+
+      expect(process.exitCode).toBe(2)
+      expect(recordFor(world, 'BETTER_AUTH_SECRET', 'production')).toEqual([])
+      expect(recordFor(world, 'AUTH_EMAIL_FROM', 'production')).toEqual([])
+    })
+  )
+
   it.live('generates only the secrets passed with --secret', () =>
     Effect.gen(function* () {
       const { world, run } = yield* setup()

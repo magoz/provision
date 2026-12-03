@@ -1,9 +1,9 @@
 import { randomBytes } from 'node:crypto'
-import { Console, Effect, Option, Redacted, Schema, type Semaphore } from 'effect'
+import { Console, Data, Effect, Option, Redacted, Schema, type Semaphore } from 'effect'
 import { envKeyPattern } from '../shared/env-file.ts'
 import { capture } from '../shared/process.ts'
 import { factoryError } from './context.ts'
-import { opErrorMessage } from './onepassword.ts'
+import { opErrorMessage, revealedReadDiagnosis } from './onepassword.ts'
 import { opEnvironment, type OpAuthSource } from './op-credential.ts'
 
 /**
@@ -52,7 +52,18 @@ export interface DeliveryItem {
    * several fields with that name. Each says why (names and types only).
    */
   readonly blocked: ReadonlyMap<string, string>
+  /** Variables whose field is text: a value that must be concealed never goes into one. */
+  readonly textFields: ReadonlySet<string>
 }
+
+/**
+ * `op` reported a write as done (exit 0) but reading the item back failed, or did not show the
+ * values: the item may hold the new values or the old ones. Unlike a refused write, what depends
+ * on it (a new provider key) must be kept for the operator to reconcile, never revoked.
+ */
+export class UncertainWriteError extends Data.TaggedError('UncertainWriteError')<{
+  readonly message: string
+}> {}
 
 /** One value to write: `text` for plain values, `concealed` for secrets. */
 export interface ItemValue {
@@ -129,31 +140,18 @@ const accessHint = (writer: ItemWriter, vault: string, write: boolean) => {
   }
 }
 
-/** `op`'s reason with every value just written removed (it should never echo one; never trust it). */
-const scrubbed = (stderr: string, written: ReadonlyArray<ItemValue>) => {
-  const reason = opErrorMessage(stderr)
-
-  if (reason === undefined) return undefined
-
-  return written
-    .map(value => Redacted.value(value.value))
-    .filter(value => value !== '')
-    .reduce((text, value) => text.replaceAll(value, '[value]'), reason)
-}
-
-/** A failed read; `op`'s reason is kept (scrubbed of `written`: a read right after a write). */
+/**
+ * A failed read. It revealed values, so `op`'s output is never repeated: only a fixed diagnosis
+ * of what it said (a vault the credential cannot see) and what the credential needs.
+ */
 const readFailure = (
   writer: ItemWriter,
   location: ItemLocation,
-  result: { readonly exitCode: number; readonly stderr: string },
-  written: ReadonlyArray<ItemValue>
-) => {
-  const reason = scrubbed(result.stderr, written)
-
-  return factoryError(
-    `cannot read ${describeItem(location)} (op exit ${result.exitCode}${reason === undefined ? '' : `: ${reason}`}); ${accessHint(writer, location.vault, false)}`
+  result: { readonly exitCode: number; readonly stderr: string }
+) =>
+  factoryError(
+    `cannot read ${describeItem(location)} (op exit ${result.exitCode}${revealedReadDiagnosis(opErrorMessage(result.stderr))}; op's output is not shown because a revealed read may echo values); ${accessHint(writer, location.vault, false)}`
   )
-}
 
 /**
  * A failed create or edit: stdin held the values, so `op`'s own output is never repeated; only the
@@ -172,11 +170,7 @@ const writeFailure = (
 const notStarted = () => factoryError('1Password CLI (op) could not be started')
 
 /** The item's JSON (values revealed; never printed), or `None` when the vault has no such item. */
-const readItemJson = (
-  writer: ItemWriter,
-  location: ItemLocation,
-  written: ReadonlyArray<ItemValue> = []
-) =>
+const readItemJson = (writer: ItemWriter, location: ItemLocation) =>
   Effect.gen(function* () {
     const result = yield* capture(
       'op',
@@ -199,7 +193,7 @@ const readItemJson = (
       return Option.none<string>()
     }
 
-    return yield* readFailure(writer, location, result, written)
+    return yield* readFailure(writer, location, result)
   })
 
 const parseItem = (location: ItemLocation, json: string) =>
@@ -243,16 +237,24 @@ const blockReason = (name: string, fields: ReadonlyArray<OpField>) => {
 const describeVariables = (item: OpItem): DeliveryItem => {
   const variables = new Set<string>()
   const blocked = new Map<string, string>()
+  const textFields = new Set<string>()
 
   for (const [name, fields] of variableFields(item)) {
     const reason = blockReason(name, fields)
 
     if (reason !== undefined) blocked.set(name, reason)
-    else if ((fields[0]?.value ?? '') !== '') variables.add(name)
+    else {
+      if (fields[0]?.type === 'STRING') textFields.add(name)
+      if ((fields[0]?.value ?? '') !== '') variables.add(name)
+    }
   }
 
-  return { variables, blocked }
+  return { variables, blocked, textFields }
 }
+
+/** Why a value that must be concealed is never written into the text field `name`. */
+export const textFieldReason = (name: string) =>
+  `field ${name} is text, but its value is a secret; change the field to concealed by hand (provision never writes a secret into a text field, nor retypes one)`
 
 /** Reads an item's variables; `None` when it does not exist yet. */
 export const readDeliveryItem = (writer: ItemWriter, location: ItemLocation) =>
@@ -289,6 +291,10 @@ const mergeItem = (location: ItemLocation, item: OpItem, values: ReadonlyArray<I
       if (existing.has(value.key) && reason !== undefined) {
         return yield* factoryError(`${describeItem(location)} ${reason}`)
       }
+
+      if (value.concealed && existing.get(value.key)?.[0]?.type === 'STRING') {
+        return yield* factoryError(`${describeItem(location)}: ${textFieldReason(value.key)}`)
+      }
     }
 
     const sections = item.sections ?? []
@@ -313,9 +319,9 @@ const mergeItem = (location: ItemLocation, item: OpItem, values: ReadonlyArray<I
   })
 
 /**
- * Reads the item back and checks every written field holds its value (compared in memory, never
- * printed), so a write `op` reported but did not keep fails before anything depends on it (a
- * rotation deletes the previous key only after this).
+ * Reads the item back and checks every written field holds its value, with the type it must have
+ * (concealed for secrets; compared in memory, never printed). `op` reported the write as done, so
+ * a failed read or a mismatch is an {@link UncertainWriteError}: the item may hold either value.
  */
 const verifyWritten = (
   writer: ItemWriter,
@@ -323,10 +329,24 @@ const verifyWritten = (
   values: ReadonlyArray<ItemValue>
 ) =>
   Effect.gen(function* () {
-    const json = yield* readItemJson(writer, location, values)
-    const fields = Option.isNone(json)
-      ? new Map<string, Array<OpField>>()
-      : variableFields(yield* parseItem(location, json.value))
+    const uncertain = (what: string) =>
+      new UncertainWriteError({
+        message: `op reported writing ${values.map(value => value.key).join(', ')} to ${describeItem(location)}, but ${what}; it may hold the new values or the old ones: check the item in 1Password`
+      })
+    const json = yield* readItemJson(writer, location).pipe(
+      Effect.mapError(() => uncertain('reading it back failed'))
+    )
+    const item = Option.isNone(json)
+      ? Option.none<OpItem>()
+      : Option.some(
+          yield* parseItem(location, json.value).pipe(
+            Effect.mapError(() => uncertain('it read back in an unexpected shape'))
+          )
+        )
+    const fields = Option.match(item, {
+      onNone: () => new Map<string, Array<OpField>>(),
+      onSome: variableFields
+    })
     const lost = values.filter(value => {
       const [field, ...others] = fields.get(value.key) ?? []
 
@@ -334,13 +354,13 @@ const verifyWritten = (
         field === undefined ||
         others.length > 0 ||
         field.value !== Redacted.value(value.value) ||
-        !usableTypes.has(field.type ?? '')
+        (value.concealed ? field.type !== 'CONCEALED' : !usableTypes.has(field.type ?? ''))
       )
     })
 
     if (lost.length > 0) {
-      return yield* factoryError(
-        `${describeItem(location)} does not hold what was just written to ${lost.map(value => value.key).join(', ')}; check the item in 1Password, then rerun`
+      return yield* uncertain(
+        `reading it back does not show ${lost.map(value => value.key).join(', ')} as written`
       )
     }
   })

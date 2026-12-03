@@ -1,8 +1,10 @@
 import { generateKeyPairSync, randomBytes } from 'node:crypto'
 import { Console, Effect, Option, Redacted } from 'effect'
 import { factoryError, type EnvEntry, type FactoryContext } from '../context.ts'
+import { sendingDomainProblem } from '../onepassword.ts'
 import {
   ensureValues,
+  willWrite,
   stepDestinations,
   vercelDestination,
   wouldRunAfterVercel
@@ -109,56 +111,85 @@ const generate = (spec: SecretSpec, type: 'encrypted' | 'sensitive'): ReadonlyAr
 export const secretsStep = (context: FactoryContext) =>
   Effect.gen(function* () {
     const resend = context.credentials.resend
-    const fromAddress =
-      context.emailFrom ??
-      (resend?.sendingDomain === undefined ? undefined : `noreply@${resend.sendingDomain}`)
+    const domain = resend?.sendingDomain
+    // Where the sender comes from; a malformed `resend.sending_domain` fails only when used.
+    const sender =
+      context.emailFrom !== undefined
+        ? Option.some({ address: Option.some(context.emailFrom), source: '--email-from' })
+        : domain === undefined
+          ? Option.none()
+          : Option.some({
+              address:
+                domain.kind === 'domain'
+                  ? Option.some(`noreply@${domain.domain}`)
+                  : Option.none<string>(),
+              source: 'resend.sending_domain'
+            })
 
-    if (context.secrets.length === 0 && fromAddress === undefined) {
+    if (context.secrets.length === 0 && Option.isNone(sender)) {
       yield* Console.log('  nothing to generate: pass --secret NAME=FORMAT or --email-from')
 
       return
     }
 
-    // The sender is checked only when it will be written: a value the destination keeps (reuse,
-    // or held by an import) needs no Resend domain at all.
-    const sender =
-      fromAddress === undefined
-        ? Effect.succeed<ReadonlyArray<EnvEntry>>([])
-        : Effect.gen(function* () {
-            if (resend === undefined) {
-              return yield* factoryError(
-                'AUTH_EMAIL_FROM needs the resend section to verify its domain'
-              )
-            }
+    /** The sender's value, composed and its Resend domain checked: only when it will be written. */
+    const senderEntries = Effect.gen(function* () {
+      if (Option.isNone(sender)) return []
 
-            yield* requireVerifiedDomain(
-              resend.apiKey,
-              fromAddress.slice(fromAddress.indexOf('@') + 1),
-              context.emailFrom === undefined ? 'resend.sending_domain' : '--email-from'
-            )
+      if (Option.isNone(sender.value.address)) return yield* factoryError(sendingDomainProblem)
 
-            return [
-              {
-                key: 'AUTH_EMAIL_FROM',
-                value: Redacted.make(`${context.senderName} <${fromAddress}>`),
-                type: 'plain'
-              } satisfies EnvEntry
-            ]
-          })
+      if (resend === undefined) {
+        return yield* factoryError('AUTH_EMAIL_FROM needs the resend section to verify its domain')
+      }
+
+      const address = sender.value.address.value
+
+      yield* requireVerifiedDomain(
+        resend.apiKey,
+        address.slice(address.indexOf('@') + 1),
+        sender.value.source
+      )
+
+      return [
+        {
+          key: 'AUTH_EMAIL_FROM',
+          value: Redacted.make(`${context.senderName} <${address}>`),
+          type: 'plain'
+        } satisfies EnvEntry
+      ]
+    })
 
     const destinations = yield* stepDestinations(context)
 
     if (Option.isNone(destinations)) {
       // Nothing exists yet that could be kept: check the sender now, as the write would.
-      yield* sender
+      yield* senderEntries
 
       return yield* wouldRunAfterVercel
     }
 
     const { preproduction, production } = destinations.value
+    const senderDestination =
+      destinations.value.kind === 'vercel'
+        ? vercelDestination(
+            context,
+            destinations.value.handle,
+            destinations.value.records,
+            destinations.value.groups.all
+          )
+        : production
+    const senderKey = 'AUTH_EMAIL_FROM'
+
+    // Decided first, and checked before any secret is written: a sender that fails stops the
+    // step before it changes anything. One the destination keeps needs no Resend domain at all.
+    const writeSender =
+      Option.isSome(sender) &&
+      (yield* willWrite(context, senderDestination, 'setting', senderKey, [senderKey], [senderKey]))
+    const senderValues = writeSender ? yield* senderEntries : []
 
     for (const spec of context.secrets) {
       const keys = specKeys(spec)
+      const plain = spec.format.kind === 'vapid' ? [`${spec.name}_PUBLIC_KEY`] : []
 
       for (const [destination, type] of [
         [preproduction, 'encrypted'],
@@ -170,29 +201,11 @@ export const secretsStep = (context: FactoryContext) =>
           'secret',
           keys.join(', '),
           keys,
+          plain,
           Effect.sync(() => generate(spec, type))
         )
       }
     }
 
-    if (fromAddress !== undefined) {
-      const destination =
-        destinations.value.kind === 'vercel'
-          ? vercelDestination(
-              context,
-              destinations.value.handle,
-              destinations.value.records,
-              destinations.value.groups.all
-            )
-          : production
-
-      yield* ensureValues(
-        context,
-        destination,
-        'setting',
-        'AUTH_EMAIL_FROM',
-        ['AUTH_EMAIL_FROM'],
-        sender
-      )
-    }
+    if (writeSender) yield* senderDestination.write(senderValues)
   })

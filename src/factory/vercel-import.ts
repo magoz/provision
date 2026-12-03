@@ -164,6 +164,10 @@ const afterImport = (target: DeliveryTarget, result: StageImport): DeliveryTarge
     blocked: Option.match(target.item, {
       onNone: () => new Map<string, string>(),
       onSome: item => item.blocked
+    }),
+    textFields: Option.match(target.item, {
+      onNone: () => new Set<string>(),
+      onSome: item => item.textFields
     })
   }),
   imported: result.held,

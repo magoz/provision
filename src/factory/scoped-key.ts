@@ -1,4 +1,4 @@
-import { Console, Effect, Option } from 'effect'
+import { Console, Effect, Option, Predicate } from 'effect'
 import { decide, factoryError, mutate, type FactoryContext } from './context.ts'
 import type { KeyState } from './destination.ts'
 
@@ -28,6 +28,26 @@ export interface ScopedKey<E, R> {
   /** Deletes a provider key by id. */
   readonly remove: (id: string) => Effect.Effect<void, E, R>
 }
+
+/** A write that may or may not have landed (see `UncertainWriteError` in `delivery-items.ts`). */
+const isUncertain = (error: unknown) => Predicate.isTagged(error, 'UncertainWriteError')
+
+/**
+ * After the new key's values failed to be written: a refused write revokes the key (`revoke`); an
+ * uncertain one keeps it, since the destination may hold its value, and names it (never its value)
+ * for the operator to reconcile.
+ */
+export const afterFailedWrite = <E, R>(
+  error: unknown,
+  description: string,
+  id: string,
+  revoke: Effect.Effect<void, E, R>
+) =>
+  isUncertain(error)
+    ? Console.log(
+        `  manual: kept the new ${description} (id ${id}): the write may have landed; check which key the destination holds, then delete the other by hand`
+      )
+    : revoke.pipe(Effect.ignore)
 
 /**
  * Ensures one scoped key per destination:
@@ -94,6 +114,14 @@ export const ensureScopedKey = <E, R>(context: FactoryContext, key: ScopedKey<E,
     }
 
     const previous = key.existing.value
-    yield* mutate(context, `rotate ${key.description}`, key.createAndWrite)
+    yield* mutate(context, `rotate ${key.description}`, key.createAndWrite).pipe(
+      Effect.tapError(error =>
+        isUncertain(error)
+          ? Console.log(
+              `  manual: kept the previous ${key.description} (id ${previous}) too, since the new one's write is uncertain; delete whichever key the destination does not hold`
+            )
+          : Effect.void
+      )
+    )
     yield* mutate(context, `delete the previous ${key.description}`, key.remove(previous))
   })

@@ -21,7 +21,7 @@ import { storeServiceAccountToken } from './op-credential.ts'
 import { RegistryLocation } from './registry.ts'
 import { parseEnvBlock, SecretInput } from './secret-input.ts'
 import { holdReason, type Destination } from './destination.ts'
-import { refPatternMatches, rulesetBody } from './steps/github.ts'
+import { patternCoversMain, rulesetBody } from './steps/github.ts'
 
 const deployToken = `ops_${'d'.repeat(40)}`
 
@@ -67,28 +67,35 @@ const setup = (options: Options = {}) =>
     const registry = join(configHome, 'config.json')
     const fields = options.fields ?? factoryFields
 
+    /** A checkout of acme/acme-app at `root` (this one, or another clone). */
+    const checkout = (root: string) =>
+      Effect.promise(async () => {
+        execFileSync('git', ['-C', root, 'init', '--quiet'])
+        execFileSync('git', [
+          '-C',
+          root,
+          'remote',
+          'add',
+          'origin',
+          'git@github.com:acme/acme-app.git'
+        ])
+        await writeFile(join(root, '.gitignore'), '.env*.local\n')
+        await writeFile(join(root, 'alchemy.run.ts'), 'export {}\n')
+        await writeFile(
+          join(root, 'package.json'),
+          JSON.stringify({
+            name: 'acme-app',
+            provision: options.provision ?? {
+              env: devReference,
+              factory: { github: { requiredChecks: ['static', 'test', 'e2e'] } }
+            }
+          })
+        )
+      })
+
+    yield* checkout(repo)
+
     yield* Effect.promise(async () => {
-      execFileSync('git', ['-C', repo, 'init', '--quiet'])
-      execFileSync('git', [
-        '-C',
-        repo,
-        'remote',
-        'add',
-        'origin',
-        'git@github.com:acme/acme-app.git'
-      ])
-      await writeFile(join(repo, '.gitignore'), '.env*.local\n')
-      await writeFile(join(repo, 'alchemy.run.ts'), 'export {}\n')
-      await writeFile(
-        join(repo, 'package.json'),
-        JSON.stringify({
-          name: 'acme-app',
-          provision: options.provision ?? {
-            env: devReference,
-            factory: { github: { requiredChecks: ['static', 'test', 'e2e'] } }
-          }
-        })
-      )
       await writeFile(
         registry,
         JSON.stringify({
@@ -136,8 +143,8 @@ const setup = (options: Options = {}) =>
       Layer.succeed(RegistryLocation, { file: registry })
     )
 
-    /** Runs and returns what the command printed. */
-    const output = (...args: ReadonlyArray<string>) =>
+    /** Runs in the checkout at `root` and returns what the command printed. */
+    const outputAt = (root: string, ...args: ReadonlyArray<string>) =>
       Effect.gen(function* () {
         const lines: Array<string> = []
         const console = yield* Console.Console
@@ -147,7 +154,7 @@ const setup = (options: Options = {}) =>
 
         yield* Command.runWith(factoryCommand, { version: 'test' })([
           '--checkout',
-          repo,
+          root,
           ...args
         ]).pipe(
           Effect.provide(layer),
@@ -157,11 +164,22 @@ const setup = (options: Options = {}) =>
         return lines.join('\n')
       })
 
+    /** Runs in this checkout and returns what the command printed. */
+    const output = (...args: ReadonlyArray<string>) => outputAt(repo, ...args)
+
+    /** Another clone of the same repository. */
+    const clone = Effect.gen(function* () {
+      const root = yield* temporaryDirectory('acme-app-clone')
+      yield* checkout(root)
+
+      return root
+    })
+
     /** Stores a passphrase-protected service-account token for factory acme. */
     const storeToken = (token: string) =>
       storeServiceAccountToken('acme', Redacted.make(token)).pipe(Effect.provide(layer))
 
-    return { repo, world, invocations, answers, output, storeToken }
+    return { repo, configHome, world, invocations, answers, output, outputAt, clone, storeToken }
   })
 
 const dev = (world: FakeWorld) => opItemFields(world, 'acme-dev', 'acme-app-dev')
@@ -700,7 +718,7 @@ describe('provision factory for a Cloudflare app', () => {
     })
   )
 
-  it.live('fails, before deleting the previous key, when the item does not keep a write', () =>
+  it.live('keeps both keys when op reports a write the item does not show', () =>
     Effect.gen(function* () {
       const { world, output } = yield* setup()
       world.resend.keys.push({ id: 're-old', name: 'acme-app-prod' })
@@ -711,11 +729,81 @@ describe('provision factory for a Cloudflare app', () => {
 
       expect(process.exitCode).toBe(2)
       expect(printed).toContain(
-        '1Password item acme-prod/acme-app-prod does not hold what was just written to RESEND_API_KEY'
+        'reading it back does not show RESEND_API_KEY as written; it may hold the new values or the old ones'
       )
-      // The old key stays; the new one is removed again.
-      expect(world.resend.keys.map(key => key.id)).toEqual(['re-old'])
-      expect(prod(world)['RESEND_API_KEY']?.value).toBe('re_old')
+      // Neither key is deleted: the item may hold either.
+      const [old, fresh] = world.resend.keys
+      expect(old?.id).toBe('re-old')
+      expect(printed).toContain(`manual: kept the new Resend key acme-app-prod (id ${fresh?.id})`)
+      expect(printed).toContain(
+        'manual: kept the previous Resend key acme-app-prod (id re-old) too'
+      )
+    })
+  )
+
+  it.live(
+    'keeps both keys when the read-back after a committed edit fails, printing no op output',
+    () =>
+      Effect.gen(function* () {
+        const { world, output } = yield* setup()
+        world.resend.keys.push({ id: 're-old', name: 'acme-app-prod' })
+        addOpItem(world, 'acme-prod', 'acme-app-prod', { RESEND_API_KEY: 're_old' })
+        world.onepassword.failReadsAfterWrite = true
+
+        const printed = yield* output('--only', 'resend', '--on-existing', 'overwrite')
+
+        expect(process.exitCode).toBe(2)
+        expect(printed).toContain(
+          'but reading it back failed; it may hold the new values or the old ones'
+        )
+        expect(world.resend.keys).toHaveLength(2)
+        // The edit committed: the item holds the new key, whose value never reaches the output.
+        const written = prod(world)['RESEND_API_KEY']?.value ?? ''
+        expect(written).not.toBe('re_old')
+        expect(printed).not.toContain(written)
+        expect(printed).not.toContain('Something went wrong')
+      })
+  )
+
+  it.live('fails as uncertain when a secret comes back stored as text', () =>
+    Effect.gen(function* () {
+      const { world, output } = yield* setup()
+      world.onepassword.textOnWrite = true
+
+      const printed = yield* output('--only', 'resend', '--on-existing', 'abort')
+
+      expect(process.exitCode).toBe(2)
+      expect(printed).toContain('reading it back does not show RESEND_API_KEY as written')
+      expect(world.resend.keys).toHaveLength(1)
+    })
+  )
+
+  it.live('never writes a secret into a text field, nor retypes it', () =>
+    Effect.gen(function* () {
+      const { world, output } = yield* setup()
+      addOpItem(world, 'acme-prod', 'acme-app-prod', { BETTER_AUTH_SECRET: 'plain-secret' })
+      const field = world.onepassword.items[0]?.item.fields.find(
+        entry => entry.label === 'BETTER_AUTH_SECRET'
+      )
+
+      if (field !== undefined) field.type = 'STRING'
+
+      const printed = yield* output(
+        '--only',
+        'secrets',
+        '--secret',
+        'BETTER_AUTH_SECRET',
+        '--on-existing',
+        'overwrite'
+      )
+
+      expect(process.exitCode).toBeUndefined()
+      expect(printed).toContain(
+        'manual: 1Password item acme-prod/acme-app-prod: field BETTER_AUTH_SECRET is text, but its value is a secret; change the field to concealed by hand'
+      )
+      expect(prod(world)['BETTER_AUTH_SECRET']).toEqual({ value: 'plain-secret', type: 'STRING' })
+      // The development item had no such field: written there, concealed.
+      expect(dev(world)['BETTER_AUTH_SECRET']?.type).toBe('CONCEALED')
     })
   )
 
@@ -1452,13 +1540,24 @@ describe('provision factory for a Cloudflare app: the main ruleset', () => {
     })
   )
 
-  it('matches ref patterns as GitHub does', () => {
-    expect(refPatternMatches('refs/heads/main', 'refs/heads/main')).toBe(true)
-    expect(refPatternMatches('refs/heads/*', 'refs/heads/main')).toBe(true)
-    expect(refPatternMatches('refs/*', 'refs/heads/main')).toBe(false)
-    expect(refPatternMatches('refs/**', 'refs/heads/main')).toBe(true)
-    expect(refPatternMatches('refs/heads/ma?n', 'refs/heads/main')).toBe(true)
-    expect(refPatternMatches('refs/heads/main.x', 'refs/heads/mainax')).toBe(false)
+  it('evaluates only the ref patterns it can be certain about', () => {
+    expect(cover('refs/heads/main')).toBe('yes')
+    expect(cover('refs/heads/other')).toBe('no')
+    expect(cover('~ALL')).toBe('yes')
+    expect(cover('~DEFAULT_BRANCH')).toBe('yes')
+    expect(cover('~DEFAULT_BRANCH', 'trunk')).toBe('no')
+    expect(cover('refs/heads/*')).toBe('yes')
+    expect(cover('refs/heads/ma*')).toBe('yes')
+    expect(cover('refs/heads/main*')).toBe('yes')
+    expect(cover('refs/heads/release/*')).toBe('no')
+    expect(cover('refs/tags/*')).toBe('no')
+    expect(cover('refs/**')).toBe('yes')
+    // Uncertain: whether `*` crosses `/`, mid-pattern wildcards, classes, other tokens.
+    expect(cover('refs/*')).toBe('unknown')
+    expect(cover('refs/heads/**/main')).toBe('unknown')
+    expect(cover('refs/heads/ma?n')).toBe('unknown')
+    expect(cover('refs/heads/[m]ain')).toBe('unknown')
+    expect(cover('~OTHER')).toBe('unknown')
   })
 })
 
@@ -1619,6 +1718,7 @@ const fakeDestination = (
   imported: keys => keys.filter(key => held.imported?.includes(key) === true),
   unreadable: keys => keys.filter(key => held.unreadable?.includes(key) === true),
   blocked: () => [],
+  textFields: () => [],
   write: () => Effect.succeed(Option.none())
 })
 
@@ -1642,4 +1742,171 @@ describe('holdReason', () => {
       holdReason(fakeDestination({}, ['DATABASE_URL']), 'DATABASE_URL', ['DATABASE_URL'])
     ).toEqual(Option.none())
   })
+})
+
+const cover = (pattern: string, defaultBranch = 'main') => patternCoversMain(pattern, defaultBranch)
+
+const exists = (path: string) =>
+  Effect.promise(() =>
+    access(path).then(
+      () => true,
+      () => false
+    )
+  )
+
+describe('provision factory: review round 2', () => {
+  it.live('holds one lock per repository, shared by every clone', () =>
+    Effect.gen(function* () {
+      const { configHome, world, output, outputAt, clone } = yield* setup()
+      const other = yield* clone
+      const lock = join(configHome, 'factory-locks', 'acme', 'acme-app.lock')
+
+      // Another clone's run holds the repository's lock.
+      yield* Effect.promise(() => mkdir(lock, { recursive: true }))
+      const refused = yield* outputAt(other, '--only', 'secrets', '--secret', 'BETTER_AUTH_SECRET')
+      expect(process.exitCode).toBe(2)
+      expect(refused).toContain('a provision run is starting on acme/acme-app')
+      expect(world.mutations).toEqual([])
+      // The checkout lock it took first is released again.
+      const checkoutLock = execFileSync('git', [
+        '-C',
+        other,
+        'rev-parse',
+        '--git-path',
+        'provision-env.lock'
+      ])
+        .toString()
+        .trim()
+      expect(yield* exists(join(other, checkoutLock))).toBe(false)
+
+      yield* Effect.promise(() => rm(lock, { recursive: true }))
+      process.exitCode = undefined
+      yield* output('--only', 'secrets', '--secret', 'BETTER_AUTH_SECRET', '--on-existing', 'abort')
+      expect(process.exitCode).toBeUndefined()
+      expect(yield* exists(lock)).toBe(false)
+    })
+  )
+
+  it.live('withholds the secrets when a main policy comes without its type', () =>
+    Effect.gen(function* () {
+      const { world, output } = yield* setup()
+      environment(world, { branchPolicies: [{ id: 1, name: 'main' }] })
+
+      const printed = yield* output('--only', 'github', '--on-existing', 'overwrite')
+
+      expect(process.exitCode).toBeUndefined()
+      expect(printed).toContain(
+        'also deploys from main (no type), so its deploy secrets are withheld'
+      )
+      expect(world.github.environments.get('production')?.secrets.size).toBe(0)
+    })
+  )
+
+  it.live('never updates an environment whose reviewer rule comes back incomplete', () =>
+    Effect.gen(function* () {
+      const { world, output } = yield* setup()
+      environment(world, { policy: null, branchPolicies: [], incompleteReviewerRule: true })
+
+      const printed = yield* output('--only', 'github', '--on-existing', 'overwrite')
+
+      expect(process.exitCode).toBeUndefined()
+      expect(printed).toContain('it has a protection rule provision cannot send back unchanged')
+      expect(world.mutations.filter(mutation => mutation.startsWith('gh PUT'))).toEqual([])
+      expect(world.github.environments.get('production')?.secrets.size).toBe(0)
+    })
+  )
+
+  it.live('re-lists the policies after the update and takes an existing main as done', () =>
+    Effect.gen(function* () {
+      const { world, output } = yield* setup()
+      environment(world, {
+        policy: null,
+        branchPolicies: [{ id: 1, name: 'main', type: 'branch' }],
+        canAdminsBypass: true
+      })
+      world.github.policyListLags = 1
+
+      const printed = yield* output('--only', 'github', '--on-existing', 'overwrite')
+
+      expect(process.exitCode).toBeUndefined()
+      expect(printed).toContain('GitHub environment production deploys from: main')
+      expect(world.github.environments.get('production')?.branchPolicies).toHaveLength(1)
+      expect(world.github.environments.get('production')?.secrets.size).toBe(3)
+    })
+  )
+
+  it.live('never reuses or rebuilds a ruleset whose patterns it cannot evaluate', () =>
+    Effect.gen(function* () {
+      const { world, output } = yield* setup()
+      environment(world)
+      const body = rulesetBody(['static', 'test', 'e2e'])
+      world.github.rulesets.push({
+        id: 8,
+        body: {
+          ...body,
+          enforcement: 'evaluate',
+          conditions: {
+            ref_name: { include: ['refs/heads/main'], exclude: ['refs/heads/**/main'] }
+          }
+        }
+      })
+
+      const printed = yield* output('--only', 'github', '--on-existing', 'overwrite')
+
+      expect(process.exitCode).toBeUndefined()
+      expect(printed).toContain(
+        'manual: GitHub ruleset main on main uses ref patterns provision cannot evaluate with certainty (refs/heads/**/main)'
+      )
+      expect(world.mutations.some(mutation => mutation.includes('/rulesets'))).toBe(false)
+    })
+  )
+
+  it.live('reports a same-named ruleset for tags as a naming conflict', () =>
+    Effect.gen(function* () {
+      const { world, output } = yield* setup()
+      environment(world)
+      world.github.rulesets.push({ id: 9, body: { ...rulesetBody(undefined), target: 'tag' } })
+
+      const printed = yield* output('--only', 'github', '--on-existing', 'overwrite')
+
+      expect(printed).toContain(
+        'manual: a GitHub ruleset named main already targets tag, not branches'
+      )
+      expect(world.mutations.some(mutation => mutation.includes('/rulesets'))).toBe(false)
+    })
+  )
+
+  it.live("shows GitHub's message when a ruleset write is refused", () =>
+    Effect.gen(function* () {
+      const { world, output } = yield* setup()
+      environment(world)
+      world.github.failRulesetWrites = true
+
+      const printed = yield* output('--only', 'github', '--on-existing', 'abort')
+
+      expect(process.exitCode).toBe(2)
+      expect(printed).toContain(
+        'GitHub ruleset creation failed (422): Validation Failed: rule required_status_checks is invalid'
+      )
+    })
+  )
+
+  it.live('lets runs that do not compose the sender proceed with a malformed sending domain', () =>
+    Effect.gen(function* () {
+      const fields = { ...factoryFields, 'resend.sending_domain': 'M <noreply@acme.test>' }
+      const { world, output } = yield* setup({ fields })
+      addOpItem(world, 'acme-prod', 'acme-app-prod', { AUTH_EMAIL_FROM: 'Acme <hi@acme.test>' })
+
+      yield* output('--only', 'neon', '--on-existing', 'abort')
+      expect(process.exitCode).toBeUndefined()
+
+      yield* output('--only', 'secrets', '--on-existing', 'reuse')
+      expect(process.exitCode).toBeUndefined()
+
+      const printed = yield* output('--only', 'secrets', '--on-existing', 'overwrite')
+      expect(process.exitCode).toBe(2)
+      expect(printed).toContain('resend.sending_domain must be a bare domain')
+      expect(printed).not.toContain('M <noreply@acme.test>')
+    })
+  )
 })

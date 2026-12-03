@@ -9,6 +9,7 @@ import {
 import { humanOnly, type HumanOnlyReason } from './approval.ts'
 import { report } from '../shared/output.ts'
 import {
+  credentialWarnings,
   decodeCredentials,
   describeSections,
   parseItemFields,
@@ -120,7 +121,9 @@ const inspectFactory = (entry: FactoryEntry, auth: OpAuthSource) =>
     return {
       githubOwner: credentials.githubOwner,
       vercelTeamId: credentials.vercel.teamId,
-      sections: describeSections(fields)
+      sections: describeSections(fields),
+      /** Values that fail only where they are used (names the field, never the value). */
+      warnings: credentialWarnings(credentials)
     }
   })
 
@@ -227,6 +230,11 @@ const add = Command.make(
         yield* writeRegistry({ factories: { ...registry.factories, [name]: entry } })
 
         yield* Console.log(sectionTable(sections))
+
+        for (const warning of credentialWarnings(credentials.success)) {
+          yield* Console.log(`warning: ${warning}`)
+        }
+
         yield* report(false, {
           status: name in registry.factories ? 'updated' : 'added',
           factory: name,
@@ -312,13 +320,14 @@ const verify = Command.make(
                         section =>
                           `  ${section.section.padEnd(16)} ${section.status}${section.missing.length > 0 && section.status === 'partial' ? ` (missing ${section.missing.join(', ')})` : ''}`
                       )
-                      .join('\n')
+                      .join('\n') +
+                    result.warnings.map(warning => `\n  warning: ${warning}`).join('')
                 : `${result.factory}: ${result.error}`
             )
           }
         }
 
-        if (results.some(result => !result.ok)) yield* setExitCode(1)
+        if (results.some(result => !result.ok || result.warnings.length > 0)) yield* setExitCode(1)
       })
     )
 ).pipe(Command.withDescription("Read each factory's 1Password item and report its sections."))
