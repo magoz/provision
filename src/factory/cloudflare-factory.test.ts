@@ -1765,7 +1765,13 @@ describe('provision factory: review round 2', () => {
       yield* Effect.promise(() => mkdir(lock, { recursive: true }))
       const refused = yield* outputAt(other, '--only', 'secrets', '--secret', 'BETTER_AUTH_SECRET')
       expect(process.exitCode).toBe(2)
-      expect(refused).toContain('a provision run is starting on acme/acme-app')
+      expect(refused).toContain(
+        'a provision factory run is starting for repository acme/acme-app (its factory lock'
+      )
+      expect(refused).toContain(
+        'If this persists while no provision factory run for acme/acme-app is running on this machine, remove the lock by hand'
+      )
+      expect(refused).not.toContain('provision env')
       expect(world.mutations).toEqual([])
       // The checkout lock it took first is released again.
       const checkoutLock = execFileSync('git', [

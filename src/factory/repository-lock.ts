@@ -1,5 +1,5 @@
 import { Data, Effect, FileSystem, Path } from 'effect'
-import { withLockAt } from '../shared/checkout-lock.ts'
+import { withLockAt, type LockWording } from '../shared/checkout-lock.ts'
 import { registryFile } from './registry.ts'
 
 export class RepositoryLockError extends Data.TaggedError('RepositoryLockError')<{
@@ -21,6 +21,17 @@ export const repositoryLockPath = (repository: string) =>
     return { directory, lock: path.join(directory, `${name}.lock`) }
   })
 
+/** Refusals of the factory lock talk about factory runs for the repository, from any clone. */
+const factoryLockWording = (repository: string): LockWording => ({
+  scope: `for repository ${repository}`,
+  lock: 'factory lock',
+  run: 'provision factory run',
+  busy: `only one provision factory run per repository at a time (from any checkout or clone); wait for it to finish and retry`,
+  starting: removal =>
+    `If this persists while no provision factory run for ${repository} is running on this machine, remove the lock by hand, then rerun: ${removal}`,
+  joins: false
+})
+
 /**
  * Runs `use` holding the repository's factory lock (see {@link repositoryLockPath}), with the
  * checkout lock's holder, stale, and refusal rules.
@@ -39,5 +50,5 @@ export const withRepositoryLock = <A, E, R>(repository: string, use: Effect.Effe
         )
       )
 
-    return yield* withLockAt(repository, lock, 'factory', use)
+    return yield* withLockAt(repository, lock, 'factory', factoryLockWording(repository), use)
   })

@@ -366,6 +366,32 @@ const shellQuote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`
 const pidList = (markers: ReadonlyArray<NestedMarker>) =>
   markers.map(marker => marker.pid).join(', ')
 
+/** How refusals describe a lock: a checkout's, or another kind (the factory's per repository). */
+export interface LockWording {
+  /** Where it applies: `on <checkout>`, `for repository <owner/repo>`. */
+  readonly scope: string
+  /** What it is called: `lock`, `factory lock`. */
+  readonly lock: string
+  /** What runs under it: `provision run`, `provision factory run`. */
+  readonly run: string
+  /** What to do while its holder runs. */
+  readonly busy: string
+  /** The hint after a lock that records no holder yet, given the removal command. */
+  readonly starting: (removal: string) => string
+  /** Whether `provision db create` can join it (only the checkout lock). */
+  readonly joins: boolean
+}
+
+export const checkoutLockWording = (repo: string): LockWording => ({
+  scope: `on ${repo}`,
+  lock: 'lock',
+  run: 'provision run',
+  busy: 'a setup or teardown command must not run provision env or retire on its own checkout, and db create only inside provision env setup',
+  starting: () =>
+    'If this persists while no provision process runs on this checkout, see "Stale lock" in the provision README',
+  joins: true
+})
+
 /**
  * Why the lock is held: starting (no holder recorded yet), in use, finishing (`releasing.json`),
  * or a `db create` joined to it still running; only a lock whose recorded holder is gone, that no
@@ -373,7 +399,7 @@ const pidList = (markers: ReadonlyArray<NestedMarker>) =>
  * called stale, with the command (absolute path) to remove it. A lock taken on another host is
  * never called stale: the operator must check that host before removing it.
  */
-const heldError = (repo: string, lockDirectory: string) =>
+const heldError = (lockDirectory: string, wording: LockWording) =>
   Effect.gen(function* () {
     const host = yield* LockHost
     const observed = yield* holderRecord(lockDirectory)
@@ -386,34 +412,34 @@ const heldError = (repo: string, lockDirectory: string) =>
         ? `; provision db create (pid ${pidList(live)}), started by its setup, is still running`
         : ''
     const removal = `rm -r ${shellQuote(lockDirectory)}`
-    const nesting =
-      'a setup or teardown command must not run provision env or retire on its own checkout, and db create only inside provision env setup'
+    const { scope, lock } = wording
+    const joinedToo = wording.joins ? ' nor a provision db create joined to it' : ''
 
     const message = yield* Option.match(record, {
       onNone: () =>
         Effect.succeed(
-          `a provision run is starting on ${repo} (its lock ${lockDirectory} records no holder yet)${joined}; wait a moment and retry. If this persists while no provision process runs on this checkout, see "Stale lock" in the provision README`
+          `a ${wording.run} is starting ${scope} (its ${lock} ${lockDirectory} records no holder yet)${joined}; wait a moment and retry. ${wording.starting(removal)}`
         ),
       onSome: ({ kind, pid, host: ownerHost, startedAt, processStart: ownerStart, token }) =>
         Effect.gen(function* () {
           const holder = `provision ${kind} (pid ${pid}, started ${startedAt})`
 
           if (ownerHost !== host.hostname) {
-            return `the lock ${lockDirectory} on ${repo} was taken on another host, ${ownerHost}, by provision ${kind} (pid ${pid} on ${ownerHost}, started ${startedAt})${finishing ? ', which was releasing it' : ''}; this host cannot check those processes. Only after verifying on ${ownerHost} that neither that process nor a provision db create joined to it is running, remove the lock by hand, then rerun: ${removal}`
+            return `the ${lock} ${lockDirectory} ${scope} was taken on another host, ${ownerHost}, by provision ${kind} (pid ${pid} on ${ownerHost}, started ${startedAt})${finishing ? ', which was releasing it' : ''}; this host cannot check those processes. Only after verifying on ${ownerHost} that neither that process${joinedToo} is running, remove the lock by hand, then rerun: ${removal}`
           }
 
           if (yield* isRunning(pid, ownerStart)) {
             return finishing
-              ? `${holder} is finishing on ${repo} (releasing its lock)${joined}; wait for it to finish and retry`
-              : `${holder} is already using ${repo}${joined}; ${nesting}`
+              ? `${holder} is finishing ${scope} (releasing its ${lock})${joined}; wait for it to finish and retry`
+              : `${holder} is already using ${scope.replace(/^(on|for) /, '')}${joined}; ${wording.busy}`
           }
 
           if (Option.isNone(markers)) {
-            return `${holder} is no longer running, but its lock ${lockDirectory} cannot be listed to check for a provision db create joined to it; wait a moment and retry`
+            return `${holder} is no longer running, but its ${lock} ${lockDirectory} cannot be listed to check for a provision db create joined to it; wait a moment and retry`
           }
 
           if (live.length > 0) {
-            return `provision db create (pid ${pidList(live)}) is still running on ${repo}, joined to ${holder}, which is no longer running; wait for it to finish and retry`
+            return `provision db create (pid ${pidList(live)}) is still running ${scope}, joined to ${holder}, which is no longer running; wait for it to finish and retry`
           }
 
           // The holder may have released the lock and another run taken it since the first read:
@@ -425,10 +451,10 @@ const heldError = (repo: string, lockDirectory: string) =>
             now.value.owner.token !== token ||
             now.value.finishing !== finishing
           ) {
-            return `the lock ${lockDirectory} on ${repo} changed hands while it was checked (${holder} recorded it before); retry`
+            return `the ${lock} ${lockDirectory} ${scope} changed hands while it was checked (${holder} recorded it before); retry`
           }
 
-          return `${holder} left a stale lock on ${repo}: that process is no longer running${finishing ? ' (it was releasing the lock)' : ''}, and no provision db create joined to it is. Remove the lock by hand, then rerun: ${removal}`
+          return `${holder} left a stale ${lock} ${scope}: that process is no longer running${finishing ? ' (it was releasing the lock)' : ''}${wording.joins ? ', and no provision db create joined to it is' : ''}. Remove the lock by hand, then rerun: ${removal}`
         })
     })
 
@@ -440,7 +466,12 @@ const heldError = (repo: string, lockDirectory: string) =>
  * holder, with a fresh acquisition token. If the owner record cannot be written, the lock is
  * removed again.
  */
-export const acquireCheckoutLock = (repo: string, lockDirectory: string, kind: LockHolder) =>
+export const acquireCheckoutLock = (
+  repo: string,
+  lockDirectory: string,
+  kind: LockHolder,
+  wording: LockWording = checkoutLockWording(repo)
+) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem
     const path = yield* Path.Path
@@ -450,7 +481,7 @@ export const acquireCheckoutLock = (repo: string, lockDirectory: string, kind: L
 
     if (Result.isFailure(created)) {
       if (Predicate.isTagged(created.failure.reason, 'AlreadyExists')) {
-        return yield* Effect.fail(yield* heldError(repo, lockDirectory))
+        return yield* Effect.fail(yield* heldError(lockDirectory, wording))
       }
 
       return yield* new CheckoutLockError({
@@ -751,8 +782,13 @@ const holding = <A, E, R, E2, R2>(
     return result
   })
 
-const own = (repo: string, lockDirectory: string, kind: LockHolder) =>
-  acquireCheckoutLock(repo, lockDirectory, kind).pipe(
+const own = (
+  repo: string,
+  lockDirectory: string,
+  kind: LockHolder,
+  wording: LockWording = checkoutLockWording(repo)
+) =>
+  acquireCheckoutLock(repo, lockDirectory, kind, wording).pipe(
     Effect.map((lock): CheckoutHold => ({ kind: 'owned', lock }))
   )
 
@@ -770,15 +806,16 @@ export const withCheckoutLock = <A, E, R>(
 
 /**
  * Runs `use` holding a lock at `lockDirectory` that is not a checkout's (its parent must exist),
- * with the checkout lock's holder, stale, and refusal rules; refusals call it `label`. The
- * factory's repository-wide lock uses it.
+ * with the checkout lock's holder and stale rules, its refusals worded by `wording`. The factory's
+ * repository-wide lock uses it.
  */
 export const withLockAt = <A, E, R>(
   label: string,
   lockDirectory: string,
   kind: LockHolder,
+  wording: LockWording,
   use: Effect.Effect<A, E, R>
-) => holding(own(label, lockDirectory, kind), use)
+) => holding(own(label, lockDirectory, kind, wording), use)
 
 /**
  * `provision db create`: holds the checkout lock, or joins the `provision env` run whose setup it
