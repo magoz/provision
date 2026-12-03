@@ -8,8 +8,11 @@ import {
   type ProcessOptions
 } from '../shared/process.ts'
 
-/** A scripted answer; omitted output fields default to empty. */
-export type ScriptResult = Partial<CapturedProcess>
+/**
+ * A scripted answer; omitted output fields default to empty. `notStarted` makes the command fail
+ * as if it were not installed.
+ */
+export type ScriptResult = Partial<CapturedProcess> & { readonly notStarted?: true }
 
 export interface Invocation {
   readonly mode: 'capture' | 'inherit'
@@ -42,8 +45,16 @@ export const scriptedProcessLayer = (
 
       return Effect.isEffect(result) ? result : Effect.succeed(result)
     }).pipe(
-      Effect.map((result): CapturedProcess => ({ exitCode: 0, stdout: '', stderr: '', ...result })),
-      Effect.catchDefect(() => Effect.succeed({ exitCode: 1, stdout: '', stderr: '' }))
+      Effect.catchDefect(() => Effect.succeed<ScriptResult>({ exitCode: 1 })),
+      Effect.flatMap(result =>
+        result?.notStarted === true
+          ? Effect.fail(new ProcessError({ command: invocation.command, exitCode: undefined }))
+          : Effect.succeed<CapturedProcess>({
+              exitCode: result?.exitCode ?? 0,
+              stdout: result?.stdout ?? '',
+              stderr: result?.stderr ?? ''
+            })
+      )
     )
   }
 

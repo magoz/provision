@@ -11,6 +11,7 @@ import {
   temporaryDirectory,
   testPassphrase
 } from '../testing/temporary.ts'
+import { DevTokenLocation } from '../shared/dev-token.ts'
 import { configCommand } from './config-commands.ts'
 import {
   parseServiceAccountToken,
@@ -114,7 +115,8 @@ const setup = (answer?: string) =>
       Layer.mergeAll(
         fakeCreds(invocations),
         passphraseLayer(passphrase ?? answer),
-        Layer.succeed(RegistryLocation, { file })
+        Layer.succeed(RegistryLocation, { file }),
+        Layer.succeed(DevTokenLocation, { directory })
       )
 
     return { directory, file, invocations, layer }

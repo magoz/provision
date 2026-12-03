@@ -15,6 +15,7 @@ import { RegistryLocationLive } from './factory/registry.ts'
 import { SecretInputLive } from './factory/secret-input.ts'
 import { readPackageInfo } from './package-info.ts'
 import { retireCommand } from './retire/commands.ts'
+import { DevTokenLocationLive } from './shared/dev-token.ts'
 import { ProcessRunnerLive } from './shared/process.ts'
 
 // Private configuration, lease, and env files are protected from their first write.
@@ -53,6 +54,7 @@ const AppLayer = Layer.mergeAll(
   PassphraseLive,
   SecretInputLive,
   ManualStepLive,
+  DevTokenLocationLive,
   ProcessRunnerLive
 ).pipe(Layer.provideMerge(NodeServices.layer))
 
