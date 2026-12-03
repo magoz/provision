@@ -69,8 +69,9 @@ describe('parseRepoConfig', () => {
       expect(config.factory.github.requiredChecks).toEqual(['static', 'test', 'e2e'])
       expect(config.factory.steps).toBeUndefined()
       expect(config.declaresVercelApp).toBe(false)
-      expect(yield* declares({ factory: { github, steps: ['neon', 'github'] } })).toBe(true)
-      expect(yield* declares({ factory: { github, neon: {} } })).toBe(true)
+      expect(yield* declares({ factory: { github, steps: ['neon', 'secrets'] } })).toBe(false)
+      expect(yield* declares({ factory: { steps: ['neon', 'github'] } })).toBe(false)
+      expect(yield* declares({ factory: { steps: ['neon', 'secrets'] } })).toBe(true)
 
       for (const requiredChecks of [[], [''], [' static'], ['static', 'static'], 'static']) {
         expect(

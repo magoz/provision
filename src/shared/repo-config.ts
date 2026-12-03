@@ -83,9 +83,9 @@ export interface RepoConfig {
   /** Checkout-relative application directory (POSIX, normalized); `.` for single-app repos. */
   readonly appDir: string
   /**
-   * Whether `provision.appDir` or `provision.factory` (other than `factory.github` alone, which
-   * configures a Cloudflare app's repository) is declared: explicit evidence that the app is
-   * deployed on Vercel (the factory creates its Vercel project; `appDir` is its Root Directory).
+   * Whether `provision.appDir` or `provision.factory` is declared: explicit evidence that the app is
+   * deployed on Vercel (the factory creates its Vercel project; `appDir` is its Root Directory). A
+   * `factory` with Cloudflare-only declarations (`factory.github` or the `github` step) is not.
    */
   readonly declaresVercelApp: boolean
   /**
@@ -227,11 +227,13 @@ export const parseRepoConfig = (packageJsonText: string) =>
 
     const factory = input.factory
     const selected = factory?.steps
-    // `factory.github` configures a Cloudflare app's repository, so on its own it is no Vercel
-    // evidence; any other `factory` declaration is, as before Cloudflare apps had factory steps.
+    // `factory.github` and the `github` step are for Cloudflare apps only, so a `factory` that
+    // declares either is no Vercel evidence; any other `factory` is, as before Cloudflare apps had
+    // factory steps.
     const factoryDeclaresVercel =
       factory !== undefined &&
-      (factory.github === undefined || factory.steps !== undefined || factory.neon !== undefined)
+      factory.github === undefined &&
+      factory.steps?.includes('github') !== true
 
     return {
       appDir,
