@@ -8,6 +8,9 @@ One CLI to take a web project from an empty GitHub repository to a running local
 - **`provision env`** makes a checkout runnable: installs dependencies, links Vercel, pulls env
   files, creates disposable databases, and runs the repository's setup commands. Cloudflare apps
   (Alchemy or Wrangler) get dependencies and setup only.
+- **`provision retire`** reverses `env` before a worktree is deleted: runs the repository's
+  teardown commands, removes the checkout's labelled Docker containers and volumes, and releases
+  its databases.
 - **`provision db`** manages those disposable Neon databases.
 
 It is built for a host shared with coding agents: agents can run `env` and `db` on their own, while
@@ -21,6 +24,7 @@ anything that touches admin keys needs a passphrase typed by a human in a termin
 - [Factories](#factories)
 - [`provision factory`](#provision-factory)
 - [`provision env`](#provision-env)
+- [`provision retire`](#provision-retire)
 - [`provision db`](#provision-db)
 - [Agents](#agents)
 - [Contract and exit codes](#contract-and-exit-codes)
@@ -77,6 +81,7 @@ Repositories declare their needs in the root `package.json`. Everything is optio
     "appDir": "apps/web", // monorepo app directory; default "."
     "platform": "cloudflare", // "vercel" or "cloudflare"; default: detected (see `provision env`)
     "setup": ["pnpm db:migrate"], // run by `provision env` after provisioning
+    "teardown": ["pnpm env:local down"], // run by `provision retire` before it cleans up
     "factory": {
       "steps": ["vercel", "neon", "ai-gateway", "r2", "resend", "secrets"], // default: all steps
       "neon": { "sandboxParent": "empty-baseline" } // or "existing-branch"
@@ -86,8 +91,9 @@ Repositories declare their needs in the root `package.json`. Everything is optio
 ```
 
 Unknown keys are rejected, and so are the former `worktree.setup` and `provisionEnv` keys (the error
-names their replacement). `setup` commands run from the checkout root through `$SHELL -lc`; keep
-them idempotent (migrations, not seeds), since `provision env` reruns them on every run. A common
+names their replacement). `setup` and `teardown` commands run from the checkout root through
+`$SHELL -lc`; keep them idempotent (migrations, not seeds), since `provision env` reruns setup on
+every run and `provision retire` reruns teardown when it resumes. A common
 setup migrates both databases while ignoring any inherited `DATABASE_URL`:
 
 ```jsonc
@@ -460,7 +466,10 @@ A Cloudflare monorepo app that declares `provision.appDir` must also declare
 Alchemy reading 1Password), and the repository's own `provision.setup` creates its local databases
 (for example a Docker PostgreSQL per checkout). So `env` installs dependencies (a lockfile is
 required) and runs `provision.setup`; it never links or pulls Vercel, writes no env files, and
-ignores `--database` with an informational line (exit 0). `--check-vercel-link` exits 0.
+ignores `--database` with an informational line (exit 0). `--check-vercel-link` exits 0. Label
+what setup creates per checkout (containers, named volumes) with
+`dev.checkout=<absolute canonical checkout path>` so [`provision retire`](#provision-retire)
+removes it.
 
 **Checkouts that are not apps.** For `none` there is nothing to link, pull, or allocate: `env`
 warns, skips steps 4–6 and their path checks, skips the install when there is no lockfile, and
@@ -476,6 +485,72 @@ vercel env add SOME_API_KEY development           # prompts for the value
 vercel env add SOME_FLAG test --value on --yes     # the custom e2e environment
 provision env --skip-install --skip-setup          # refresh .env.local and .env.test
 ```
+
+## `provision retire`
+
+```bash
+provision retire --repo <absolute-worktree-path> [--non-interactive] [--json]
+```
+
+Run it before deleting a linked worktree; it is the reverse of `provision env` for every platform.
+Under the same per-checkout lock as `env`, in this order:
+
+1. runs `package.json` `provision.teardown` from the checkout root (through `$SHELL -lc`, like
+   setup). It runs first, while everything still exists, so the repository can stop its own
+   processes and services cleanly (a dev server, `docker compose down`) before anything is
+   removed from under them;
+2. removes Docker containers (`docker rm --force --volumes`) and then named volumes
+   (`docker volume rm`) labelled `dev.checkout=<checkout>`. The label value must equal the
+   checkout path exactly: a parent, sibling, or nested path never matches. This catches whatever
+   teardown left, and covers repositories without one. When Docker is not installed or the daemon
+   does not answer, Docker is reported `unchecked` and the run continues; once Docker answers, a
+   failed listing or removal fails the run;
+3. releases every `provision db` lease recorded for the checkout (any lease name, not only
+   `default` and `test`), exactly like `provision db release`: the branch is re-verified and
+   deleted, and its URLs are removed from the env file. Leases go last: they are remote, and their
+   TTL bounds them if an earlier step stops the run.
+
+It fails closed. `--repo` is required and must be the absolute, canonical path (no symlinks, `..`,
+or trailing slash) of a linked worktree's root: the repository's primary checkout, a missing or
+non-Git path, and any other spelling are refused before anything changes. Configuration is
+validated first, and the first failed step stops the run. Every step is idempotent, so rerunning
+after a failure resumes, and retiring a clean checkout succeeds with nothing to do. It never
+deletes the checkout or its branch; callers do that after it succeeds.
+
+`--non-interactive` (implied under a coding agent) closes teardown's stdin. With `--json`, stdout
+holds only the result object (progress and teardown output go to stderr), on success and on
+failure:
+
+```json
+{
+  "status": "retired",
+  "checkout": "/home/acme/src/acme-app-feature",
+  "teardown": { "status": "ran", "commands": 1 },
+  "docker": {
+    "status": "checked",
+    "containers": [{ "id": "3f2a…", "name": "acme-app-dev-pg-1a2b3c" }],
+    "volumes": ["acme-app-dev-pg-1a2b3c"]
+  },
+  "leases": {
+    "status": "checked",
+    "released": [
+      { "lease": "default", "status": "released", "branch_name": "agent/…", "branch_id": "br-…" }
+    ]
+  }
+}
+```
+
+| Field             | Values                                                                                                                                                   |
+| ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `status`          | `retired` (delete the checkout now) or `failed` (keep it; `error` says why)                                                                              |
+| `teardown.status` | `ran`, `none` (no `provision.teardown`), `failed`, or `not-run`; `commands` counts the declared commands                                                 |
+| `docker.status`   | `checked`, `unchecked` (Docker unavailable; `reason`), `failed` (`reason`), or `not-run`; `containers` and `volumes` list what was removed               |
+| `leases.status`   | `checked`, `failed` (`reason`), or `not-run`; `released` lists each released lease (`status`: `released`, or `already-gone` when its branch had expired) |
+| `error`           | only when `failed`                                                                                                                                       |
+
+Exit codes: `0` retired (including Docker `unchecked`), `1` usage error (for example no `--repo`),
+`2` refused or failed (one `provision retire: …` line on stderr, plus the result object with
+`--json`).
 
 ## `provision db`
 
@@ -499,7 +574,7 @@ provision db auth logout [--json]
 ```bash
 provision db status --lease default        # exit 1 when there is no lease
 provision db renew --lease test --ttl 7d   # keep a database alive longer
-provision db release --lease default       # before deleting a worktree; also --lease test
+provision db release --lease default       # one lease; `provision retire` releases them all
 provision db gc --dry-run                  # find leftovers
 ```
 
@@ -532,9 +607,9 @@ npx skills add magoz/provision -g         # all projects
 
 The skill is also included in the npm package, under `skills/provision/`.
 
-| Agents may run                                                   | Only a human runs (needs the passphrase)                        |
-| ---------------------------------------------------------------- | --------------------------------------------------------------- |
-| `env`, `db`, `contract`, `config list`, `config op-token status` | `factory`, `config add`, `config verify`, `config op-token set` |
+| Agents may run                                                             | Only a human runs (needs the passphrase)                        |
+| -------------------------------------------------------------------------- | --------------------------------------------------------------- |
+| `env`, `retire`, `db`, `contract`, `config list`, `config op-token status` | `factory`, `config add`, `config verify`, `config op-token set` |
 
 `provision` detects coding agents from the environment variables they set (`AI_AGENT`,
 `CLAUDECODE`, `OPENCODE`, `CODEX_THREAD_ID`, `CURSOR_AGENT`, `GEMINI_CLI`, and others; the same
@@ -554,7 +629,8 @@ signals as `@vercel/detect-agent`). Under an agent:
   }
   ```
 
-- `provision env` never prompts, as with `--non-interactive`.
+- `provision env` never prompts, and `provision retire` gives teardown no terminal input, as with
+  `--non-interactive`.
 
 Detection only shapes the experience. What stops an agent from approving a factory run is the
 passphrase read from the terminal: an agent that hides its variables still cannot type it.
@@ -567,7 +643,7 @@ passphrase read from the terminal: an agent that hides its variables still canno
 {
   "contractVersion": 1,
   "provisionVersion": "0.4.1",
-  "commands": ["contract", "config", "factory", "env", "db"],
+  "commands": ["contract", "config", "factory", "env", "db", "retire"],
   "platforms": ["vercel", "cloudflare", "none"]
 }
 ```
@@ -580,7 +656,7 @@ env` detects (older versions lack the field and only know Vercel apps).
 | ---- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 0    | success                                                                                                                                                                                |
 | 1    | negative result: `db status` without a lease or branch, `db auth status` unauthenticated or invalid, `db gc` with inaccessible leases (unless `--prune-expired`), or a CLI usage error |
-| 2    | expected failure, reported as one `provision <mode>: …` line on stderr                                                                                                                 |
+| 2    | expected failure, reported as one `provision <mode>: …` line on stderr (`retire` also prints its result object with `--json`)                                                          |
 | 3    | `provision env`: Vercel link required (JSON on stderr)                                                                                                                                 |
 | 4    | a coding agent ran a command only a human can approve; nothing changed (JSON with the command to run on stderr)                                                                        |
 
@@ -597,6 +673,8 @@ env` detects (older versions lack the field and only know Vercel apps).
 | `systemd-creds is unavailable`                                      | use `op signin` or `OP_SERVICE_ACCOUNT_TOKEN` instead of a stored token                                     |
 | `env` exits 3                                                       | pass `--source <linked checkout>` or `--vercel-project <name>`                                              |
 | `….vercel/project.json is not git-ignored`                          | add `.vercel` to the app's `.gitignore`, then rerun                                                         |
+| `retire`: `checkout path is not canonical`                          | pass the printed canonical path (`realpath <path>`), without a trailing slash                               |
+| `retire`: `refusing the primary checkout`                           | only linked worktrees are retired; clean up a primary checkout by hand                                      |
 | exit 4 `approval_required` in your own terminal                     | the shell inherited an agent's variables (for example started from an agent session); open a fresh terminal |
 
 ## Development

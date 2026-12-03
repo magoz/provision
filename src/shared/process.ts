@@ -30,6 +30,13 @@ export interface ProcessOptions {
    * (for example `op signin`), while stdout is still captured.
    */
   readonly interactive?: boolean
+  /**
+   * Inherit only: the child's stdout goes to our stderr, so our own stdout stays machine-readable
+   * (`--json`).
+   */
+  readonly stdoutToStderr?: boolean
+  /** Inherit only: the child gets no terminal input, so it cannot wait for an answer. */
+  readonly closeStdin?: boolean
 }
 
 /**
@@ -100,17 +107,32 @@ export const makeProcessRunner = Effect.gen(function* () {
     inherit: (command, args, options = {}) =>
       Effect.scoped(
         Effect.gen(function* () {
+          const toStderr = options.stdoutToStderr === true
           const handle = yield* spawner.spawn(
             ChildProcess.make(command, args, {
               cwd: options.cwd,
               ...(options.env === undefined ? {} : { env: options.env, extendEnv: true }),
-              stdin: 'inherit',
-              stdout: 'inherit',
+              stdin: options.closeStdin === true ? 'ignore' : 'inherit',
+              stdout: toStderr ? 'pipe' : 'inherit',
               stderr: 'inherit'
             })
           )
 
-          return yield* handle.exitCode
+          const [, exitCode] = yield* Effect.all(
+            [
+              toStderr
+                ? Stream.runForEach(handle.stdout, chunk =>
+                    Effect.sync(() => {
+                      process.stderr.write(chunk)
+                    })
+                  )
+                : Effect.void,
+              handle.exitCode
+            ],
+            { concurrency: 2 }
+          )
+
+          return exitCode
         })
       ).pipe(
         Effect.mapError(notStarted(command)),

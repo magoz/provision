@@ -1,9 +1,10 @@
 # provision
 
-One CLI (`provision`) with three modes: `factory` (create provider projects and scoped keys, write
-them to Vercel), `env` (make a checkout runnable), and `db` (disposable Neon databases). Operator-specific
-plans live in the untracked `plans/` directory (never committed: this repository is public); read
-them when present before changing behavior.
+One CLI (`provision`) with four modes: `factory` (create provider projects and scoped keys, write
+them to Vercel), `env` (make a checkout runnable; detects Vercel, Cloudflare, or neither), `retire`
+(the reverse of `env` before a worktree is deleted), and `db` (disposable Neon databases).
+Operator-specific plans live in the untracked `plans/` directory (never committed: this repository
+is public); read them when present before changing behavior.
 
 ## Layout
 
@@ -12,7 +13,8 @@ src/cli.ts          entry point; the only place Effects are run (NodeRuntime.run
 src/contract.ts     public machine-readable contract (`provision contract`)
 src/shared/         modules used by more than one mode (repo config, …)
 src/factory/        factory mode (admin credentials live only here)
-src/env/            env mode
+src/env/            env mode (platform.ts: Vercel / Cloudflare / none detection)
+src/retire/         retire mode (teardown, dev.checkout-labelled Docker resources, leases)
 src/db/             db mode
 skills/provision/   agent skill shipped with the package (`npx skills add magoz/provision`)
 ```
@@ -27,7 +29,10 @@ skills/provision/   agent skill shipped with the package (`npx skills add magoz/
 - Parse unknown input (files, JSON, provider responses, CLI output) at the boundary with Effect
   Schema. Model expected failures as `Data.TaggedError` in the error channel; never catch defects.
 - Export Effects from modules; run them only in `src/cli.ts`.
-- `env`, `db`, and `shared` never import `factory` (enforced by `credential-boundary.test.ts`).
+- `env`, `retire`, `db`, and `shared` never import `factory` (enforced by
+  `credential-boundary.test.ts`).
+- External tools (`git`, `vercel`, `docker`, the user's shell) run only through `ProcessRunner`
+  (`src/shared/process.ts`), so tests script them.
 - Never print, log, or pass secrets as process arguments; use `Redacted` for secret values.
 - The repository is public: no operator, company, factory, vault, or private repository names in
   code, tests, or docs. Use `acme` / `example.test` placeholders.

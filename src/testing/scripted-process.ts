@@ -19,6 +19,8 @@ export interface Invocation {
   readonly input: string | undefined
   readonly env: Readonly<Record<string, string>> | undefined
   readonly interactive: boolean
+  readonly stdoutToStderr: boolean
+  readonly closeStdin: boolean
 }
 
 /**
@@ -58,7 +60,9 @@ export const scriptedProcessLayer = (
       cwd: options.cwd,
       input: options.input,
       env: options.env,
-      interactive: options.interactive === true
+      interactive: options.interactive === true,
+      stdoutToStderr: options.stdoutToStderr === true,
+      closeStdin: options.closeStdin === true
     })
 
   return Layer.effect(

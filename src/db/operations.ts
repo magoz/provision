@@ -338,6 +338,17 @@ export const createLease = (options: CreateLeaseOptions) =>
     )
   })
 
+/** What `releaseLease` did; also the `provision db release` report. */
+export type ReleaseResult =
+  | { readonly status: 'none'; readonly lease: string; readonly worktree: string }
+  | {
+      readonly status: 'released' | 'already-gone'
+      readonly lease: string
+      readonly branch_name: string
+      readonly branch_id: string
+      readonly env_keys_removed: 'yes' | 'no'
+    }
+
 export interface ReleaseLeaseOptions {
   readonly worktree: Option.Option<string>
   readonly leaseName: string
@@ -357,7 +368,9 @@ export const releaseLease = (options: ReleaseLeaseOptions) =>
         const lease = yield* readLease(workspace.root, name)
 
         if (Option.isNone(lease)) {
-          return { status: 'none', lease: name, worktree: workspace.root } satisfies LeaseReport
+          const none: ReleaseResult = { status: 'none', lease: name, worktree: workspace.root }
+
+          return none
         }
 
         const config = yield* loadConfig(lease.value.configEnvFile)
@@ -370,13 +383,15 @@ export const releaseLease = (options: ReleaseLeaseOptions) =>
 
         yield* removeLease(workspace.root, lease.value.leaseName)
 
-        return {
+        const released: ReleaseResult = {
           status: deleted ? 'released' : 'already-gone',
           lease: lease.value.leaseName,
           branch_name: lease.value.branchName,
           branch_id: lease.value.branchId,
           env_keys_removed: options.keepEnv ? 'no' : 'yes'
-        } satisfies LeaseReport
+        }
+
+        return released
       })
     )
   })

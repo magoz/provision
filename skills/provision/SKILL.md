@@ -1,24 +1,26 @@
 ---
 name: provision
-description: Use the provision CLI to make a checkout or worktree runnable (dependencies, Vercel link, env files, setup commands), manage disposable Neon databases for local checkouts, and prepare provision factory runs that create a project's provider resources. Use when a checkout needs env files or databases, when a repository's package.json has a "provision" key, or when the user mentions provision, factories, sandbox databases, or provisioning a new project.
+description: Use the provision CLI to make a checkout or worktree runnable (dependencies, Vercel link, env files, setup commands), clean up a worktree before deleting it (provision retire), manage disposable Neon databases for local checkouts, and prepare provision factory runs that create a project's provider resources. Use when a checkout needs env files or databases, when a repository's package.json has a "provision" key, or when the user mentions provision, factories, sandbox databases, or provisioning a new project.
 ---
 
 # provision
 
-`provision` has three modes:
+`provision` has these modes:
 
 - `provision env`: make a checkout runnable.
+- `provision retire`: clean up a linked worktree before it is deleted (the reverse of `env`).
 - `provision db`: manage disposable Neon database branches for local checkouts.
 - `provision factory`: create a project's provider resources and write scoped keys to Vercel.
 
 Run `provision <mode> --help` for every flag. The repository's root `package.json` `provision` key
-configures it (`appDir`, `platform`, `setup`, `factory.steps`).
+configures it (`appDir`, `platform`, `setup`, `teardown`, `factory.steps`).
 
 ## What you may run, and what only the human may run
 
 | Command                                                           | Who                              |
 | ----------------------------------------------------------------- | -------------------------------- |
-| `provision env …`, `provision db …`, `provision contract`         | you                              |
+| `provision env …`, `provision retire …`, `provision db …`         | you                              |
+| `provision contract`                                              | you                              |
 | `provision config list`, `provision config op-token status`       | you                              |
 | `provision factory …`, `provision config add/verify/op-token set` | **the human, in their terminal** |
 
@@ -75,6 +77,25 @@ env files keep whatever database Vercel provides; prefer `--database` for anythi
 - Never print `.env*` files or connection strings; they hold secrets. Check for a key with
   `grep -c '^KEY=' .env.local` instead of reading values.
 
+## Before deleting a worktree
+
+```bash
+provision retire --repo "$(realpath <worktree>)" --non-interactive --json
+```
+
+It runs `package.json` `provision.teardown`, removes Docker containers and named volumes labelled
+`dev.checkout=<worktree path>` (exact match), and releases every `provision db` lease recorded for
+the worktree. It never deletes the worktree or its branch. Delete them only when it exits 0 with
+`"status": "retired"`. `docker.status: "unchecked"` (Docker down) still counts as retired; mention
+it, since labelled containers may remain.
+
+- **Exit 2** (`"status": "failed"`, `error` says why): keep the worktree. Fix the cause and rerun;
+  it resumes. The primary checkout, relative paths, symlinked paths, and subdirectories are
+  refused before anything changes.
+- For a Cloudflare app, label every container and named volume the repository's setup creates
+  with `dev.checkout=<absolute canonical checkout path>`, or declare `provision.teardown`, so
+  `retire` cleans it up.
+
 ## Add or change an environment variable
 
 Vercel is the source of truth. `provision env` rewrites `.env.local` and `.env.test` from Vercel on
@@ -118,9 +139,10 @@ provision db release --worktree <checkout> --lease test
 provision db list --json
 ```
 
-Release both leases before deleting a worktree. Branches expire on their own after their TTL;
-`provision db gc --dry-run` lists stale ones. A database whose TTL ran out is gone: rerun
-`provision env --repo <checkout> --database`, which recreates both leases and reruns setup.
+`provision retire` releases every lease of a worktree before it is deleted. Branches expire on
+their own after their TTL; `provision db gc --dry-run` lists stale ones. A database whose TTL ran
+out is gone: rerun `provision env --repo <checkout> --database`, which recreates both leases and
+reruns setup.
 
 ## Provision a new project (human runs it)
 
@@ -227,11 +249,12 @@ explicit request), `abort`. Data (databases, buckets, teams) is never deleted or
   encrypted data.
 - Delete provider resources (Neon projects, R2 buckets, Upstash teams, Vercel projects) to "start
   over"; `provision` reuses what exists.
-- Delete a worktree before `provision db release` for both leases.
+- Delete a worktree before `provision retire` succeeded for it.
 - Edit `~/.config/provision/` or the lease files under `~/.local/state/pi/sandbox-db/` by hand.
 
 ## Exit codes
 
 `0` success; `1` negative result (for example no lease) or usage error; `2` failure, explained in
-one `provision <mode>: …` line on stderr; `3` `env` needs a Vercel link (JSON on stderr); `4` a
-human must run this command (JSON with `next` on stderr).
+one `provision <mode>: …` line on stderr (`retire --json` also prints its result on stdout); `3`
+`env` needs a Vercel link (JSON on stderr); `4` a human must run this command (JSON with `next` on
+stderr).

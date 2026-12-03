@@ -9,7 +9,7 @@ import { platforms } from './env/platform.ts'
  */
 export const contractVersion = 1
 
-export const contractCommands = ['contract', 'config', 'factory', 'env', 'db'] as const
+export const contractCommands = ['contract', 'config', 'factory', 'env', 'db', 'retire'] as const
 
 export interface Contract {
   readonly contractVersion: number

@@ -2,11 +2,11 @@ import { readdirSync, readFileSync } from 'node:fs'
 import { dirname, join, relative, resolve, sep } from 'node:path'
 import { describe, expect, it } from '@effect/vitest'
 
-// Factory admin credentials must stay out of the per-checkout commands: `env`, `db`, and the
-// shared modules they use never import factory code, directly or via a relative path.
+// Factory admin credentials must stay out of the per-checkout commands: `env`, `db`, `retire`,
+// and the shared modules they use never import factory code, directly or via a relative path.
 const sourceRoot = import.meta.dirname
 const factoryRoot = join(sourceRoot, 'factory')
-const guardedRoots = ['env', 'db', 'shared'].map(name => join(sourceRoot, name))
+const guardedRoots = ['env', 'db', 'retire', 'shared'].map(name => join(sourceRoot, name))
 
 const sourceFiles = (directory: string): ReadonlyArray<string> =>
   readdirSync(directory, { recursive: true, encoding: 'utf8' })
