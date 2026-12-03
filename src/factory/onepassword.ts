@@ -188,6 +188,9 @@ export const describeSections = (fields: ItemFields) =>
     }
   })
 
+/** A lower-case host name such as `mail.example.com`. */
+const sendingDomainPattern = /^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/
+
 export const decodeCredentials = (fields: ItemFields) =>
   Effect.gen(function* () {
     const partial = describeSections(fields).filter(entry => entry.status === 'partial')
@@ -229,13 +232,22 @@ export const decodeCredentials = (fields: ItemFields) =>
     const upstashEmail = text('upstash.email')
     const upstashKey = field('upstash.api_key')
     const resendKey = field('resend.api_key')
-    const sendingDomain = text('resend.sending_domain')
+    const sendingDomain = text('resend.sending_domain')?.toLowerCase()
     const receiverUrl = text('report_receiver.url')
     const receiverKey = field('report_receiver.factory_key')
     const deployOpToken = text('deploy.op_service_account_token')
     const deployCloudflareToken = field('deploy.cloudflare_api_token')
     const devVault = text('deploy.dev_vault')
     const prodVault = text('deploy.prod_vault')
+    // A bare domain: `AUTH_EMAIL_FROM` becomes `"<sender> <noreply@<domain>>"`, so an address or a
+    // whole sender here would compose into nonsense (and fail Resend's domain check confusingly).
+    if (sendingDomain !== undefined && !sendingDomainPattern.test(sendingDomain)) {
+      return yield* new CredentialsError({
+        message:
+          'resend.sending_domain must be a bare domain such as mail.example.com, not an address or a sender name (AUTH_EMAIL_FROM is composed from it as noreply@<domain>)'
+      })
+    }
+
     const deployToken =
       deployOpToken === undefined ? undefined : readServiceAccountToken(deployOpToken)
 

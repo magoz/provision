@@ -1,7 +1,7 @@
 import { readFile, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from '@effect/vitest'
-import { Effect, Layer, Redacted } from 'effect'
+import { Console, Effect, Layer, Redacted } from 'effect'
 import { Command } from 'effect/cli'
 import { scriptedProcessLayer, type Invocation } from '../testing/scripted-process.ts'
 import { passphraseLayer, temporaryDirectory } from '../testing/temporary.ts'
@@ -60,6 +60,23 @@ describe('decodeCredentials', () => {
         Effect.flip
       )
       expect(slug.message).toContain('team_*')
+    })
+  )
+
+  it.effect('accepts only a bare resend.sending_domain, naming the field', () =>
+    Effect.gen(function* () {
+      const domain = yield* decodeCredentials(
+        fields({ ...base, 'resend.api_key': 'key', 'resend.sending_domain': 'Mail.Example.test' })
+      )
+      expect(domain.resend?.sendingDomain).toBe('mail.example.test')
+
+      for (const invalid of ['M <noreply@example.test>', 'noreply@example.test', 'localhost']) {
+        const error = yield* decodeCredentials(
+          fields({ ...base, 'resend.api_key': 'key', 'resend.sending_domain': invalid })
+        ).pipe(Effect.flip)
+        expect(error.message).toContain('resend.sending_domain must be a bare domain')
+        expect(error.message).not.toContain(invalid)
+      }
     })
   )
 
@@ -429,6 +446,64 @@ describe('provision config add', () => {
 
       expect(process.exitCode).toBe(2)
       expect(yield* registry).toBeUndefined()
+    })
+  )
+
+  it.live('reports the deploy section in verify --json, absent or complete', () =>
+    Effect.gen(function* () {
+      const { onePassword, run } = yield* setup({ vault: true, item: base })
+      yield* run(...add)
+      expect(process.exitCode).toBeUndefined()
+
+      const verify = Effect.gen(function* () {
+        const lines: Array<string> = []
+        const console = yield* Console.Console
+        yield* run('verify', 'acme', '--json').pipe(
+          Effect.provideService(Console.Console, {
+            ...console,
+            log: (...values: ReadonlyArray<unknown>) => {
+              lines.push(values.map(String).join(' '))
+            }
+          })
+        )
+        const parsed: unknown = JSON.parse(lines.join('\n'))
+
+        return parsed
+      })
+
+      expect(yield* verify).toMatchObject([
+        {
+          factory: 'acme',
+          ok: true,
+          sections: expect.arrayContaining([
+            {
+              section: 'deploy',
+              status: 'absent',
+              missing: [
+                'op_service_account_token',
+                'cloudflare_api_token',
+                'dev_vault',
+                'prod_vault'
+              ]
+            }
+          ])
+        }
+      ])
+
+      onePassword.state.item = {
+        ...onePassword.state.item,
+        'deploy.op_service_account_token': `ops_${'d'.repeat(40)}`,
+        'deploy.cloudflare_api_token': 'cf-deploy',
+        'deploy.dev_vault': 'acme-dev',
+        'deploy.prod_vault': 'acme-prod'
+      }
+
+      expect(yield* verify).toMatchObject([
+        {
+          ok: true,
+          sections: expect.arrayContaining([{ section: 'deploy', status: 'complete', missing: [] }])
+        }
+      ])
     })
   )
 
