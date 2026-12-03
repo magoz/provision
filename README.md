@@ -383,12 +383,14 @@ Writes use the factory's own 1Password credential, which needs write access to b
 goes through `op`'s stdin, as `op` documents (`op item edit <item>` with piped input,
 `op item create --vault <vault> -`), never its arguments; one run writes one item at a time, reading
 it fresh first, and reads it back after every write to check each written field holds its value
-with its type (concealed for secrets; compared in memory, never printed). A write `op` refused
-(non-zero exit) is a failure: a key created for it is revoked. A write `op` reported as done but
-that cannot be read back, or does not show the values, is **uncertain**: the item may hold the new
-values or the old ones, so the step fails, keeps both the new key and the previous one (on a
-rotation), and names both (never their values) in `manual:` lines for you to delete the one the item
-does not hold. Failures never repeat `op`'s output, of a write or of a revealed read, since it could
+with its type (concealed for secrets; compared in memory, never printed). A failed `op` write (a
+non-zero exit, or a run whose outcome is lost: a timeout, a broken stream) is not taken as a
+refusal: `op` may have committed first, so the item is read back. Only when it shows none of the
+values (or `op` is not installed) is the write refused, and a key created for it revoked. When it
+shows any of them, when the read-back fails, or when a write `op` reported as done does not read
+back as written, the write is **uncertain**: the item may hold the new values or the old ones, so
+the step fails, keeps both the new key and the previous one (on a rotation), and names both (never
+their values) in `manual:` lines for you to delete the one the item does not hold. Failures never repeat `op`'s output, of a write or of a revealed read, since it could
 echo values: they say the exit status, a fixed diagnosis (a vault the credential cannot see, `op`
 not signed in), and what the credential needs.
 

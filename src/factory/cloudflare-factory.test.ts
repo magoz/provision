@@ -623,7 +623,7 @@ describe('provision factory for a Cloudflare app', () => {
 
       expect(process.exitCode).toBe(2)
       expect(printed).toContain(
-        "cannot create 1Password item acme-dev/acme-app-dev (op exit 1; op's output is not shown because it may echo values); the factory's service account needs read and write access to vault acme-dev"
+        "cannot create 1Password item acme-dev/acme-app-dev (op exited 1, and reading it back shows none of the values; op's output is not shown because it may echo values); the factory's service account needs read and write access to vault acme-dev"
       )
       expect(printed).toContain('provision config op-token set --factory acme')
       // Every op call, delivery writes included, uses the factory's own token.
@@ -729,7 +729,7 @@ describe('provision factory for a Cloudflare app', () => {
 
       expect(process.exitCode).toBe(2)
       expect(printed).toContain(
-        'reading it back does not show RESEND_API_KEY as written; it may hold the new values or the old ones'
+        'reading it back does not show RESEND_API_KEY as written, so 1Password item acme-prod/acme-app-prod may hold the new RESEND_API_KEY or the old ones'
       )
       // Neither key is deleted: the item may hold either.
       const [old, fresh] = world.resend.keys
@@ -754,7 +754,7 @@ describe('provision factory for a Cloudflare app', () => {
 
         expect(process.exitCode).toBe(2)
         expect(printed).toContain(
-          'but reading it back failed; it may hold the new values or the old ones'
+          'but reading it back failed, so 1Password item acme-prod/acme-app-prod may hold the new RESEND_API_KEY'
         )
         expect(world.resend.keys).toHaveLength(2)
         // The edit committed: the item holds the new key, whose value never reaches the output.
@@ -763,6 +763,49 @@ describe('provision factory for a Cloudflare app', () => {
         expect(printed).not.toContain(written)
         expect(printed).not.toContain('Something went wrong')
       })
+  )
+
+  it.live('keeps both keys when op fails after committing an edit', () =>
+    Effect.gen(function* () {
+      const { world, output } = yield* setup()
+      world.resend.keys.push({ id: 're-old', name: 'acme-app-prod' })
+      addOpItem(world, 'acme-prod', 'acme-app-prod', { RESEND_API_KEY: 're_old' })
+      world.onepassword.failAfterWrite = true
+
+      const printed = yield* output('--only', 'resend', '--on-existing', 'overwrite')
+
+      expect(process.exitCode).toBe(2)
+      expect(printed).toContain(
+        'op could not be run to completion writing RESEND_API_KEY, but the item shows RESEND_API_KEY as written (it may have committed before failing)'
+      )
+      // The item holds the new key: neither key is revoked.
+      const [old, fresh] = world.resend.keys
+      expect(old?.id).toBe('re-old')
+      expect(prod(world)['RESEND_API_KEY']?.value).toBe(`re_${fresh?.id ?? 'missing'}`)
+      expect(printed).toContain(`manual: kept the new Resend key acme-app-prod (id ${fresh?.id})`)
+      expect(printed).toContain(
+        'manual: kept the previous Resend key acme-app-prod (id re-old) too'
+      )
+    })
+  )
+
+  it.live('revokes the new key when op exits non-zero and the item is unchanged', () =>
+    Effect.gen(function* () {
+      const { world, output } = yield* setup()
+      world.resend.keys.push({ id: 're-old', name: 'acme-app-prod' })
+      addOpItem(world, 'acme-prod', 'acme-app-prod', { RESEND_API_KEY: 're_old' })
+      world.onepassword.readOnly = true
+
+      const printed = yield* output('--only', 'resend', '--on-existing', 'overwrite')
+
+      expect(process.exitCode).toBe(2)
+      expect(printed).toContain(
+        'cannot write 1Password item acme-prod/acme-app-prod (op exited 1, and reading it back shows none of the values'
+      )
+      expect(world.resend.keys.map(key => key.id)).toEqual(['re-old'])
+      expect(prod(world)['RESEND_API_KEY']?.value).toBe('re_old')
+      expect(printed).not.toContain('manual: kept')
+    })
   )
 
   it.live('fails as uncertain when a secret comes back stored as text', () =>
@@ -823,7 +866,7 @@ describe('provision factory for a Cloudflare app', () => {
       )
 
       expect(process.exitCode).toBe(2)
-      expect(printed).toContain('op exit 1; op')
+      expect(printed).toContain('op exited 1, and reading it back shows none of the values')
       expect(printed).toContain(
         "setting GitHub secret OP_SERVICE_ACCOUNT_TOKEN failed (gh exit 1; gh's output is not shown because it may echo the value)"
       )

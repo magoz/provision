@@ -119,6 +119,8 @@ export interface FakeWorld {
     failReadsAfterWrite: boolean
     /** When set, written fields are stored as text, whatever type they were sent with. */
     textOnWrite: boolean
+    /** When set, a write is applied and then `op` fails before its outcome can be read. */
+    failAfterWrite: boolean
   }
   readonly github: {
     readonly environments: Map<string, FakeGitHubEnvironment>
@@ -158,7 +160,8 @@ export const makeWorld = (): FakeWorld => ({
     echoInput: false,
     dropWrites: false,
     failReadsAfterWrite: false,
-    textOnWrite: false
+    textOnWrite: false,
+    failAfterWrite: false
   },
   github: {
     environments: new Map(),
@@ -521,7 +524,7 @@ const onePassword = (world: FakeWorld, invocation: Invocation): ScriptResult => 
 
     if (!world.onepassword.dropWrites) world.onepassword.items.push({ vault, item })
 
-    return ok(showOpItem(item, vault))
+    return world.onepassword.failAfterWrite ? { fails: 'failed' } : ok(showOpItem(item, vault))
   }
 
   if (verb === 'edit' && found !== undefined) {
@@ -530,7 +533,7 @@ const onePassword = (world: FakeWorld, invocation: Invocation): ScriptResult => 
 
     if (!world.onepassword.dropWrites) found.item = item
 
-    return ok(showOpItem(item, vault))
+    return world.onepassword.failAfterWrite ? { fails: 'failed' } : ok(showOpItem(item, vault))
   }
 
   return opError(`unexpected op ${invocation.args.join(' ')}`)

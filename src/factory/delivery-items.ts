@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto'
-import { Console, Data, Effect, Option, Redacted, Schema, type Semaphore } from 'effect'
+import { Console, Data, Effect, Option, Redacted, Result, Schema, type Semaphore } from 'effect'
 import { envKeyPattern } from '../shared/env-file.ts'
 import { capture } from '../shared/process.ts'
 import { factoryError } from './context.ts'
@@ -161,10 +161,10 @@ const writeFailure = (
   writer: ItemWriter,
   action: 'create' | 'write',
   location: ItemLocation,
-  exitCode: number
+  failure: string
 ) =>
   factoryError(
-    `cannot ${action} ${describeItem(location)} (op exit ${exitCode}; op's output is not shown because it may echo values); ${accessHint(writer, location.vault, true)}`
+    `cannot ${action} ${describeItem(location)} (op ${failure}, and reading it back shows none of the values; op's output is not shown because it may echo values); ${accessHint(writer, location.vault, true)}`
   )
 
 const notStarted = () => factoryError('1Password CLI (op) could not be started')
@@ -318,10 +318,44 @@ const mergeItem = (location: ItemLocation, item: OpItem, values: ReadonlyArray<I
     } satisfies OpItem
   })
 
+/** Whether the item's fields hold `value` exactly, with the type it must have. */
+const holds = (fields: ReadonlyMap<string, ReadonlyArray<OpField>>, value: ItemValue) => {
+  const [field, ...others] = fields.get(value.key) ?? []
+
+  return (
+    field !== undefined &&
+    others.length === 0 &&
+    field.value === Redacted.value(value.value) &&
+    (value.concealed ? field.type === 'CONCEALED' : usableTypes.has(field.type ?? ''))
+  )
+}
+
 /**
- * Reads the item back and checks every written field holds its value, with the type it must have
- * (concealed for secrets; compared in memory, never printed). `op` reported the write as done, so
- * a failed read or a mismatch is an {@link UncertainWriteError}: the item may hold either value.
+ * Reads the item back: which of `values` it holds (compared in memory, never printed); `None`
+ * when it cannot be read (a revealed read: its failure is never shown either).
+ */
+const readBack = (writer: ItemWriter, location: ItemLocation, values: ReadonlyArray<ItemValue>) =>
+  readItemJson(writer, location).pipe(
+    Effect.flatMap(json =>
+      Option.match(json, {
+        onNone: () => Effect.succeed(new Map<string, ReadonlyArray<OpField>>()),
+        onSome: text => parseItem(location, text).pipe(Effect.map(variableFields))
+      })
+    ),
+    Effect.map(fields => Option.some(values.filter(value => holds(fields, value)))),
+    Effect.orElseSucceed(() => Option.none<ReadonlyArray<ItemValue>>())
+  )
+
+const keysOf = (values: ReadonlyArray<ItemValue>) => values.map(value => value.key).join(', ')
+
+const uncertain = (location: ItemLocation, values: ReadonlyArray<ItemValue>, what: string) =>
+  new UncertainWriteError({
+    message: `${what}, so ${describeItem(location)} may hold the new ${keysOf(values)} or the old ones: check it in 1Password`
+  })
+
+/**
+ * After `op` reported the write as done: the item must show every value with its type. A failed
+ * read or a mismatch is an {@link UncertainWriteError}: the item may hold either value.
  */
 const verifyWritten = (
   writer: ItemWriter,
@@ -329,38 +363,98 @@ const verifyWritten = (
   values: ReadonlyArray<ItemValue>
 ) =>
   Effect.gen(function* () {
-    const uncertain = (what: string) =>
-      new UncertainWriteError({
-        message: `op reported writing ${values.map(value => value.key).join(', ')} to ${describeItem(location)}, but ${what}; it may hold the new values or the old ones: check the item in 1Password`
-      })
-    const json = yield* readItemJson(writer, location).pipe(
-      Effect.mapError(() => uncertain('reading it back failed'))
-    )
-    const item = Option.isNone(json)
-      ? Option.none<OpItem>()
-      : Option.some(
-          yield* parseItem(location, json.value).pipe(
-            Effect.mapError(() => uncertain('it read back in an unexpected shape'))
-          )
-        )
-    const fields = Option.match(item, {
-      onNone: () => new Map<string, Array<OpField>>(),
-      onSome: variableFields
-    })
-    const lost = values.filter(value => {
-      const [field, ...others] = fields.get(value.key) ?? []
+    const shown = yield* readBack(writer, location, values)
 
-      return (
-        field === undefined ||
-        others.length > 0 ||
-        field.value !== Redacted.value(value.value) ||
-        (value.concealed ? field.type !== 'CONCEALED' : !usableTypes.has(field.type ?? ''))
+    if (Option.isNone(shown)) {
+      return yield* uncertain(
+        location,
+        values,
+        `op reported writing ${keysOf(values)}, but reading it back failed`
       )
-    })
+    }
+
+    const lost = values.filter(value => !shown.value.includes(value))
 
     if (lost.length > 0) {
       return yield* uncertain(
-        `reading it back does not show ${lost.map(value => value.key).join(', ')} as written`
+        location,
+        values,
+        `op reported writing ${keysOf(values)}, but reading it back does not show ${keysOf(lost)} as written`
+      )
+    }
+  })
+
+/**
+ * After `op` failed (a non-zero exit, or a run whose outcome could not be read: a timeout, a lost
+ * response, a stream failure): `op` may still have committed. The item is read back: no written
+ * value in it is a refusal (what depends on the write may be undone); any of them, or a read-back
+ * that fails, is an {@link UncertainWriteError}. `op`'s own output is never shown.
+ */
+const settleFailedWrite = (
+  writer: ItemWriter,
+  action: 'create' | 'write',
+  location: ItemLocation,
+  values: ReadonlyArray<ItemValue>,
+  failure: string
+) =>
+  Effect.gen(function* () {
+    const shown = yield* readBack(writer, location, values)
+
+    if (Option.isNone(shown)) {
+      return yield* uncertain(
+        location,
+        values,
+        `op ${failure} writing ${keysOf(values)}, and reading the item back failed`
+      )
+    }
+
+    if (shown.value.length > 0) {
+      return yield* uncertain(
+        location,
+        values,
+        `op ${failure} writing ${keysOf(values)}, but the item shows ${keysOf(shown.value)} as written (it may have committed before failing)`
+      )
+    }
+
+    return yield* writeFailure(writer, action, location, failure)
+  })
+
+/**
+ * Runs one `op` write: a missing `op` is a refusal before anything was written; any other failure
+ * is settled by reading the item back (see {@link settleFailedWrite}).
+ */
+const runWrite = (
+  writer: ItemWriter,
+  action: 'create' | 'write',
+  location: ItemLocation,
+  values: ReadonlyArray<ItemValue>,
+  args: ReadonlyArray<string>,
+  input: string
+) =>
+  Effect.gen(function* () {
+    const result = yield* Effect.result(
+      capture('op', opArgs(writer, args), opOptions(writer, input))
+    )
+
+    if (Result.isFailure(result)) {
+      if (result.failure.failure.kind === 'not-found') return yield* notStarted()
+
+      return yield* settleFailedWrite(
+        writer,
+        action,
+        location,
+        values,
+        'could not be run to completion'
+      )
+    }
+
+    if (result.success.exitCode !== 0) {
+      return yield* settleFailedWrite(
+        writer,
+        action,
+        location,
+        values,
+        `exited ${result.success.exitCode}`
       )
     }
   })
@@ -387,29 +481,28 @@ export const writeDeliveryItem = (
           sections: [{ id: sectionId, label: sectionLabel }],
           fields: values.map(value => newField(value, sectionId))
         }
-        const created = yield* capture(
-          'op',
-          opArgs(writer, ['item', 'create', '--vault', location.vault, '-']),
-          opOptions(writer, JSON.stringify(template))
-        ).pipe(Effect.mapError(notStarted))
 
-        if (created.exitCode !== 0) {
-          return yield* writeFailure(writer, 'create', location, created.exitCode)
-        }
-
+        yield* runWrite(
+          writer,
+          'create',
+          location,
+          values,
+          ['item', 'create', '--vault', location.vault, '-'],
+          JSON.stringify(template)
+        )
         yield* Console.log(`  created ${describeItem(location)}`)
       } else {
         const item = yield* parseItem(location, json.value)
         const merged = yield* mergeItem(location, item, values)
-        const edited = yield* capture(
-          'op',
-          opArgs(writer, ['item', 'edit', item.id, '--vault', location.vault]),
-          opOptions(writer, JSON.stringify(merged))
-        ).pipe(Effect.mapError(notStarted))
 
-        if (edited.exitCode !== 0) {
-          return yield* writeFailure(writer, 'write', location, edited.exitCode)
-        }
+        yield* runWrite(
+          writer,
+          'write',
+          location,
+          values,
+          ['item', 'edit', item.id, '--vault', location.vault],
+          JSON.stringify(merged)
+        )
       }
 
       yield* verifyWritten(writer, location, values)
