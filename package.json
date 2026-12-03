@@ -1,6 +1,6 @@
 {
   "name": "@magoz/provision",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Provision projects (factory), local checkouts (env, with development values from 1Password), their retirement (retire), and disposable databases (db).",
   "license": "MIT",
   "repository": {
