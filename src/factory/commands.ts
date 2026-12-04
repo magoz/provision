@@ -35,7 +35,8 @@ import { neonStep } from './steps/neon.ts'
 import { r2Step } from './steps/r2.ts'
 import { reportsStep } from './steps/reports.ts'
 import { resendStep } from './steps/resend.ts'
-import { parseSecretSpecs, secretsStep } from './steps/secrets.ts'
+import { parseSecretSpecs, secretsStep, specKeys } from './steps/secrets.ts'
+import { sharedStep } from './steps/shared.ts'
 import { upstashStep } from './steps/upstash.ts'
 import { vercelStep } from './steps/vercel.ts'
 
@@ -47,6 +48,7 @@ const steps = {
   upstash: upstashStep,
   resend: resendStep,
   reports: reportsStep,
+  shared: sharedStep,
   secrets: secretsStep,
   domain: domainStep,
   github: githubStep
@@ -290,6 +292,17 @@ export const runFactory = (options: FactoryOptions) =>
     }
 
     const secrets = yield* parseSecretSpecs(options.secret)
+    const sharedSecrets = secrets
+      .flatMap(specKeys)
+      .filter(key => repoConfig.factory.sharedEnv.includes(key))
+
+    // Both would write the variable's production value; refused even when `--only` leaves the
+    // shared step out, since the repository declares that value shared.
+    if (sharedSecrets.length > 0) {
+      return yield* factoryError(
+        `--secret names variables package.json "provision.factory.sharedEnv" declares as shared: ${sharedSecrets.join(', ')}`
+      )
+    }
 
     // Everything from here reads and writes provider state: a run that changes it holds the
     // checkout lock (as env and retire do) and the repository's factory lock, so two factory runs
@@ -307,6 +320,7 @@ export const runFactory = (options: FactoryOptions) =>
         platform: detected.kind,
         steps: selected,
         secrets,
+        sharedEnv: repoConfig.factory.sharedEnv,
         senderKnown:
           emailFrom !== undefined || factory.credentials.resend?.sendingDomain !== undefined
       })

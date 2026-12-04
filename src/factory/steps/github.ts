@@ -1,4 +1,5 @@
 import { Console, Effect, Option, Predicate, Redacted, Result, Schema } from 'effect'
+import { deploySecretKeys } from '../../shared/step-variables.ts'
 import { decide, factoryError, mutate, type FactoryContext, type FactoryError } from '../context.ts'
 import {
   createBranchPolicy,
@@ -534,10 +535,12 @@ export const githubStep = (context: FactoryContext) =>
       Effect.gen(function* () {
         if (!(yield* ensureEnvironment(context))) return
 
+        const [opToken, cloudflareToken, cloudflareAccount] = deploySecretKeys
+
         yield* ensureSecrets(context, [
-          { name: 'OP_SERVICE_ACCOUNT_TOKEN', value: platform.deploy.opServiceAccountToken },
-          { name: 'CLOUDFLARE_API_TOKEN', value: platform.deploy.cloudflareApiToken },
-          { name: 'CLOUDFLARE_ACCOUNT_ID', value: Redacted.make(cloudflare.accountId) }
+          { name: opToken, value: platform.deploy.opServiceAccountToken },
+          { name: cloudflareToken, value: platform.deploy.cloudflareApiToken },
+          { name: cloudflareAccount, value: Redacted.make(cloudflare.accountId) }
         ])
       })
     )

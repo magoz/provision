@@ -18,6 +18,9 @@ const failureMessage = (text: string) =>
 const declares = (provision: Record<string, unknown>) =>
   parseRepoConfig(packageJson({ provision })).pipe(Effect.map(config => config.declaresVercelApp))
 
+const sharedEnv = (value: unknown) =>
+  failureMessage(packageJson({ provision: { factory: { sharedEnv: value } } }))
+
 describe('parseRepoConfig', () => {
   it.effect('uses defaults without a provision key', () =>
     Effect.gen(function* () {
@@ -47,7 +50,8 @@ describe('parseRepoConfig', () => {
         factory: {
           steps: ['neon', 'secrets'],
           neon: { sandboxParent: 'existing-branch' },
-          github: { requiredChecks: undefined }
+          github: { requiredChecks: undefined },
+          sharedEnv: []
         }
       })
     })
@@ -106,6 +110,78 @@ describe('parseRepoConfig', () => {
       yield* failureMessage(packageJson({ provision: { factory: { steps: ['vercel', 'aws'] } } }))
       yield* failureMessage(packageJson({ provision: { factory: { steps: ['neon', 'neon'] } } }))
       yield* failureMessage(packageJson({ provision: { factory: { steps: [] } } }))
+    })
+  )
+
+  it.effect('reads the shared environment variable names', () =>
+    Effect.gen(function* () {
+      const config = yield* parseRepoConfig(
+        packageJson({
+          provision: { factory: { sharedEnv: ['ACME_CLIENT_ID', 'ACME_CLIENT_SECRET'] } }
+        })
+      )
+
+      expect(config.factory.sharedEnv).toEqual(['ACME_CLIENT_ID', 'ACME_CLIENT_SECRET'])
+      // Undeclared steps: the platform's, `shared` among them.
+      expect(config.factory.steps).toBeUndefined()
+
+      const listed = yield* parseRepoConfig(
+        packageJson({
+          provision: { factory: { steps: ['vercel', 'shared'], sharedEnv: ['ACME_CLIENT_ID'] } }
+        })
+      )
+      expect(listed.factory.steps).toEqual(['vercel', 'shared'])
+    })
+  )
+
+  it.effect('rejects invalid, duplicate, and empty shared environment variable names', () =>
+    Effect.gen(function* () {
+      expect(yield* sharedEnv(['acme_client_id'])).toContain('provision')
+      expect(yield* sharedEnv(['ACME-CLIENT-ID'])).toContain('provision')
+      expect(yield* sharedEnv(['1ACME'])).toContain('provision')
+      expect(yield* sharedEnv(['ACME_CLIENT_ID', 'ACME_CLIENT_ID'])).toContain('provision')
+      expect(yield* sharedEnv([])).toContain('provision')
+      expect(yield* sharedEnv('ACME_CLIENT_ID')).toContain('provision')
+    })
+  )
+
+  it.effect('rejects names another factory step writes', () =>
+    Effect.gen(function* () {
+      for (const name of [
+        'ALLOW_E2E_DATABASE_RESET',
+        'SANDBOX_DB_NEON_API_KEY',
+        'DATABASE_URL',
+        'DATABASE_URL_UNPOOLED',
+        'BASELINE_DATABASE_URL',
+        'SANDBOX_DB_OTHER',
+        'PGHOST',
+        'POSTGRES_URL',
+        'AI_GATEWAY_API_KEY',
+        'R2_SECRET_ACCESS_KEY',
+        'QSTASH_TOKEN',
+        'RESEND_API_KEY',
+        'REPORT_RECEIVER_TOKEN',
+        'AUTH_EMAIL_FROM',
+        'OP_SERVICE_ACCOUNT_TOKEN',
+        'CLOUDFLARE_API_TOKEN',
+        'CLOUDFLARE_ACCOUNT_ID'
+      ]) {
+        const message = yield* sharedEnv(['ACME_CLIENT_ID', name])
+        expect(message).toContain(`other factory steps write: ${name}`)
+        expect(message).not.toContain('ACME_CLIENT_ID')
+      }
+    })
+  )
+
+  it.effect('requires the shared step when the steps are listed', () =>
+    Effect.gen(function* () {
+      const message = yield* failureMessage(
+        packageJson({
+          provision: { factory: { steps: ['vercel', 'secrets'], sharedEnv: ['ACME_CLIENT_ID'] } }
+        })
+      )
+
+      expect(message).toContain('"shared"')
     })
   )
 

@@ -1,4 +1,5 @@
 import { Effect, Option } from 'effect'
+import { resendVariableKey as variableKey } from '../../shared/step-variables.ts'
 import { factoryError, type FactoryContext } from '../context.ts'
 import {
   delivery,
@@ -8,8 +9,6 @@ import {
 } from '../destination.ts'
 import { createSendingKey, deleteApiKey, findApiKey } from '../providers/resend.ts'
 import { afterFailedWrite, ensureScopedKey } from '../scoped-key.ts'
-
-const variableKey = 'RESEND_API_KEY'
 
 /**
  * One sending-only key per destination (not restricted to a domain). A Cloudflare app gets only

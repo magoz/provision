@@ -1,4 +1,5 @@
 import { Console, Effect, Option } from 'effect'
+import { aiGatewayVariableKey as variableKey } from '../../shared/step-variables.ts'
 import {
   decide,
   envGroups,
@@ -19,8 +20,6 @@ import {
   listGatewayKeys,
   type GatewayKey
 } from '../vercel-api.ts'
-
-const variableKey = 'AI_GATEWAY_API_KEY'
 
 /** The id of the key named `name`; two keys share a name only while a rotation is unfinished. */
 const keyIdNamed = (keys: ReadonlyArray<GatewayKey>, name: string) => {

@@ -1,11 +1,12 @@
 import { posix } from 'node:path'
 import { Data, Effect, FileSystem, Path, Predicate, Schema } from 'effect'
+import { isStepVariable } from './step-variables.ts'
 
 /**
  * Factory steps in execution order. `--only` and `provision.factory.steps` select a subset of the
  * app's platform's steps (see `src/factory/platform.ts`): `github` is for Cloudflare apps only,
- * `vercel`, `r2`, and `domain` for Vercel apps only, and the rest (`ai-gateway` included) for
- * both.
+ * `vercel`, `r2`, and `domain` for Vercel apps only, and the rest (`ai-gateway` and `shared`
+ * included) for both.
  */
 export const factorySteps = [
   'vercel',
@@ -15,6 +16,7 @@ export const factorySteps = [
   'upstash',
   'resend',
   'reports',
+  'shared',
   'secrets',
   'domain',
   'github'
@@ -79,6 +81,9 @@ export const parseItemReference = (reference: string): ItemReference | undefined
     : undefined
 }
 
+/** An environment variable name as `provision` writes it: upper case, digits, underscores. */
+export const envVariableName = /^[A-Z][A-Z0-9_]*$/
+
 /** Repository-declared provisioning settings, from the root `package.json` `provision` key. */
 export interface RepoConfig {
   /** Checkout-relative application directory (POSIX, normalized); `.` for single-app repos. */
@@ -112,6 +117,12 @@ export interface RepoConfig {
        */
       readonly requiredChecks: ReadonlyArray<string> | undefined
     }
+    /**
+     * Variables whose Production value is the same for every project of the factory (for example
+     * an OAuth app the operator shares), copied by the `shared` step from the factory item field
+     * labelled with each name. Empty when undeclared.
+     */
+    readonly sharedEnv: ReadonlyArray<string>
   }
 }
 
@@ -120,6 +131,8 @@ export class RepoConfigError extends Data.TaggedError('RepoConfigError')<{
 }> {}
 
 const ShellCommand = Schema.Trimmed.check(Schema.isNonEmpty())
+
+const SharedEnvName = Schema.String.check(Schema.isPattern(envVariableName))
 
 const ProvisionInput = Schema.Struct({
   appDir: Schema.optionalKey(Schema.NonEmptyString),
@@ -143,7 +156,8 @@ const ProvisionInput = Schema.Struct({
             Schema.NonEmptyArray(Schema.Trimmed.check(Schema.isNonEmpty())).check(Schema.isUnique())
           )
         })
-      )
+      ),
+      sharedEnv: Schema.optionalKey(Schema.NonEmptyArray(SharedEnvName).check(Schema.isUnique()))
     })
   )
 })
@@ -183,7 +197,8 @@ export const defaultRepoConfig: RepoConfig = {
   factory: {
     steps: undefined,
     neon: { sandboxParent: undefined },
-    github: { requiredChecks: undefined }
+    github: { requiredChecks: undefined },
+    sharedEnv: []
   }
 }
 
@@ -236,6 +251,21 @@ export const parseRepoConfig = (packageJsonText: string) =>
       factory.github === undefined &&
       factory.steps?.includes('github') !== true
 
+    const sharedEnv = factory?.sharedEnv ?? []
+    const owned = sharedEnv.filter(isStepVariable)
+
+    if (owned.length > 0) {
+      return yield* configError(
+        `package.json "provision.factory.sharedEnv" names variables other factory steps write: ${owned.join(', ')}`
+      )
+    }
+
+    if (sharedEnv.length > 0 && selected !== undefined && !selected.includes('shared')) {
+      return yield* configError(
+        'package.json "provision.factory.sharedEnv" needs "shared" in "provision.factory.steps"'
+      )
+    }
+
     return {
       appDir,
       declaresVercelApp: input.appDir !== undefined || factoryDeclaresVercel,
@@ -247,7 +277,8 @@ export const parseRepoConfig = (packageJsonText: string) =>
         steps:
           selected === undefined ? undefined : factorySteps.filter(step => selected.includes(step)),
         neon: { sandboxParent: factory?.neon?.sandboxParent },
-        github: { requiredChecks: factory?.github?.requiredChecks }
+        github: { requiredChecks: factory?.github?.requiredChecks },
+        sharedEnv
       }
     } satisfies RepoConfig
   })

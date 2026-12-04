@@ -1,15 +1,9 @@
 import { Console, Effect, Option, Redacted } from 'effect'
+import { qstashVariableKeys } from '../../shared/step-variables.ts'
 import { decide, factoryError, mutate, withTerminal, type FactoryContext } from '../context.ts'
 import { held, stepDestinations, type Destination } from '../destination.ts'
 import { SecretInput } from '../secret-input.ts'
 import { createTeam, findTeam } from '../providers/upstash.ts'
-
-export const qstashVariableKeys = [
-  'QSTASH_URL',
-  'QSTASH_TOKEN',
-  'QSTASH_CURRENT_SIGNING_KEY',
-  'QSTASH_NEXT_SIGNING_KEY'
-] as const
 
 /**
  * Retained `<repo>-dev` and `<repo>-prod` teams (QStash has one tenancy per team, so separate

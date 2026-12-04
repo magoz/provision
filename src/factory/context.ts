@@ -30,7 +30,8 @@ export type OnExisting = (typeof onExistingPolicies)[number]
  *   deleted or replaced, only reused;
  * - `key`: a scoped credential; overwriting rotates it;
  * - `secret`: a generated app secret; overwriting invalidates what depends on it;
- * - `setting`: a plain value (for example the sender address); overwriting just replaces it.
+ * - `setting`: a value the factory supplies (the sender address, a shared value from its item);
+ *   overwriting just replaces it.
  */
 export type ResourceKind = 'data' | 'key' | 'secret' | 'setting'
 
