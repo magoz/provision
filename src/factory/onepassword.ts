@@ -100,8 +100,19 @@ export const describeOpError = (kind: OpErrorKind) => {
   }
 }
 
-/** Item fields keyed `section.label` (or `label` without a section); values stay redacted. */
-export type ItemFields = ReadonlyMap<string, Redacted.Redacted<string>>
+/**
+ * One non-empty item field. 1Password matches labels and section names case-insensitively, so
+ * both are lower case here.
+ */
+export interface ItemField {
+  /** `undefined` for a field outside any named section. */
+  readonly section: string | undefined
+  readonly label: string
+  readonly value: Redacted.Redacted<string>
+}
+
+/** An item's non-empty fields in item order; values stay redacted. */
+export type ItemFields = ReadonlyArray<ItemField>
 
 /**
  * Reads one factory item as `op` JSON (values revealed; never printed). A failing `op` call
@@ -158,7 +169,7 @@ export const parseItemFields = (json: string) =>
       )
     )
 
-    const fields = new Map<string, Redacted.Redacted<string>>()
+    const fields: Array<ItemField> = []
 
     for (const field of item.fields ?? []) {
       const label = field.label?.trim()
@@ -166,8 +177,12 @@ export const parseItemFields = (json: string) =>
 
       if (label === undefined || label === '' || value === undefined || value === '') continue
       const section = field.section?.label?.trim()
-      const key = section === undefined || section === '' ? label : `${section}.${label}`
-      fields.set(key.toLowerCase(), Redacted.make(value))
+
+      fields.push({
+        section: section === undefined || section === '' ? undefined : section.toLowerCase(),
+        label: label.toLowerCase(),
+        value: Redacted.make(value)
+      })
     }
 
     return fields satisfies ItemFields
@@ -211,6 +226,11 @@ export interface FactoryCredentials {
         readonly prodVault: string
       }
     | undefined
+  /**
+   * Fields outside the provider sections ({@link credentialSections}): where the `shared` step
+   * looks up the variables a repository declares ({@link findSharedValue}).
+   */
+  readonly customFields: ItemFields
 }
 
 interface SectionSpec {
@@ -232,10 +252,27 @@ export const credentialSections: ReadonlyArray<SectionSpec> = [
   }
 ]
 
+const providerSections: ReadonlySet<string> = new Set(credentialSections.map(spec => spec.section))
+
+/** Provider fields keyed `section.label`; a later duplicate wins. */
+const providerFields = (fields: ItemFields) => {
+  const keyed = new Map<string, Redacted.Redacted<string>>()
+
+  for (const field of fields) {
+    if (field.section !== undefined && providerSections.has(field.section)) {
+      keyed.set(`${field.section}.${field.label}`, field.value)
+    }
+  }
+
+  return keyed
+}
+
 /** Which sections are complete, partial, or absent: reported by `provision config verify`. */
-export const describeSections = (fields: ItemFields) =>
-  credentialSections.map(spec => {
-    const present = spec.required.filter(name => fields.has(`${spec.section}.${name}`))
+export const describeSections = (fields: ItemFields) => {
+  const keyed = providerFields(fields)
+
+  return credentialSections.map(spec => {
+    const present = spec.required.filter(name => keyed.has(`${spec.section}.${name}`))
 
     return {
       section: spec.section,
@@ -248,6 +285,40 @@ export const describeSections = (fields: ItemFields) =>
       missing: spec.required.filter(name => !present.includes(name))
     }
   })
+}
+
+/** Where a declared shared variable's value is in the factory item ({@link findSharedValue}). */
+export type SharedValue =
+  | { readonly kind: 'found'; readonly name: string; readonly value: Redacted.Redacted<string> }
+  /** Two or more fields carry the label: the sections they are in, without values. */
+  | { readonly kind: 'ambiguous'; readonly name: string; readonly sections: ReadonlyArray<string> }
+  | { readonly kind: 'missing'; readonly name: string }
+
+/** How a section is named in messages; fields outside any named section have none. */
+const sectionName = (section: string | undefined) => section ?? '(no section)'
+
+/**
+ * The value of variable `name`: the one custom field labelled with it, compared case-insensitively
+ * (labels are lower case), in whichever section. Provider sections are never in `customFields`, so
+ * a provider credential cannot become a project's variable.
+ */
+export const findSharedValue = (customFields: ItemFields, name: string): SharedValue => {
+  const label = name.toLowerCase()
+  const matches = customFields.filter(field => field.label === label)
+  const [match] = matches
+
+  if (match === undefined) return { kind: 'missing', name }
+
+  if (matches.length > 1) {
+    return {
+      kind: 'ambiguous',
+      name,
+      sections: [...new Set(matches.map(field => sectionName(field.section)))]
+    }
+  }
+
+  return { kind: 'found', name, value: match.value }
+}
 
 /**
  * `resend.sending_domain`: a bare domain, or something else (an address, a whole sender), which
@@ -279,7 +350,8 @@ export const decodeCredentials = (fields: ItemFields) =>
       })
     }
 
-    const field = (key: string) => fields.get(key)
+    const keyed = providerFields(fields)
+    const field = (key: string) => keyed.get(key)
     const text = (key: string) => {
       const value = field(key)
 
@@ -364,6 +436,9 @@ export const decodeCredentials = (fields: ItemFields) =>
               devVault,
               prodVault
             }
-          : undefined
+          : undefined,
+      customFields: fields.filter(
+        entry => entry.section === undefined || !providerSections.has(entry.section)
+      )
     } satisfies FactoryCredentials
   })

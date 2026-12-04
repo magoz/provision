@@ -1,6 +1,6 @@
 import { readFile, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from '@effect/vitest'
+import { afterEach, assert, describe, expect, it } from '@effect/vitest'
 import { Console, Effect, Layer, Redacted } from 'effect'
 import { Command } from 'effect/cli'
 import { scriptedProcessLayer, type Invocation } from '../testing/scripted-process.ts'
@@ -12,12 +12,21 @@ import {
   credentialWarnings,
   decodeCredentials,
   describeOpError,
-  opErrorMessage
+  describeSections,
+  findSharedValue,
+  opErrorMessage,
+  parseItemFields,
+  type ItemFields
 } from './onepassword.ts'
 import { RegistryLocation } from './registry.ts'
 
-const fields = (entries: Record<string, string>) =>
-  new Map(Object.entries(entries).map(([key, value]) => [key, Redacted.make(value)]))
+/** Item fields from `section.label` keys (lower case, as {@link parseItemFields} returns them). */
+const fields = (entries: Record<string, string>): ItemFields =>
+  Object.entries(entries).map(([key, value]) => {
+    const [section, label] = key.split('.')
+
+    return { section, label: label ?? '', value: Redacted.make(value) }
+  })
 
 const base = { 'github.owner': 'acme', 'vercel.team_id': 'team_acme' }
 
@@ -121,6 +130,145 @@ describe('decodeCredentials', () => {
         fields({ ...base, ...deploy, 'deploy.dev_vault': 'acme/dev' })
       ).pipe(Effect.flip)
       expect(vault.message).toContain('deploy.dev_vault')
+    })
+  )
+})
+
+/** `op item get --format json` output; a field without `section` sits outside any section. */
+const opItemJson = (
+  entries: ReadonlyArray<{
+    readonly section?: string
+    readonly label: string
+    readonly value: string
+  }>
+) =>
+  JSON.stringify({
+    fields: entries.map(({ section, label, value }) =>
+      section === undefined ? { label, value } : { label, value, section: { label: section } }
+    )
+  })
+
+const revealed = (lookup: ReturnType<typeof findSharedValue>) =>
+  lookup.kind === 'found' ? Redacted.value(lookup.value) : lookup
+
+describe('shared values', () => {
+  it.effect('finds a variable by label in any section, case-insensitively', () =>
+    Effect.gen(function* () {
+      const { customFields } = yield* decodeCredentials(
+        yield* parseItemFields(
+          opItemJson([
+            { section: 'github', label: 'owner', value: 'acme' },
+            { section: 'vercel', label: 'team_id', value: 'team_acme' },
+            { section: 'Acme OAuth', label: 'Acme_Client_Id', value: 'acme-client-id-value' },
+            { section: 'acme-webhooks', label: 'ACME_WEBHOOK_SECRET', value: 'acme-webhook-value' },
+            { label: 'ACME_NOTE_KEY', value: 'acme-note-value' }
+          ])
+        )
+      )
+
+      const found = findSharedValue(customFields, 'ACME_CLIENT_ID')
+      assert(found.kind === 'found', 'ACME_CLIENT_ID is found')
+      expect(Redacted.isRedacted(found.value)).toBe(true)
+      expect(Redacted.value(found.value)).toBe('acme-client-id-value')
+      expect(revealed(findSharedValue(customFields, 'ACME_WEBHOOK_SECRET'))).toBe(
+        'acme-webhook-value'
+      )
+      // A field outside any section counts too.
+      expect(revealed(findSharedValue(customFields, 'ACME_NOTE_KEY'))).toBe('acme-note-value')
+      expect(findSharedValue(customFields, 'ACME_OTHER')).toEqual({
+        kind: 'missing',
+        name: 'ACME_OTHER'
+      })
+    })
+  )
+
+  it.effect('never reads provider sections', () =>
+    Effect.gen(function* () {
+      const { customFields } = yield* decodeCredentials(
+        fields({
+          ...base,
+          'neon.api_key': 'neon-admin',
+          'neon.org_id': 'org-acme',
+          'resend.api_key': 'resend-admin',
+          'resend.acme_client_id': 'in-a-provider-section',
+          'report_receiver.url': 'https://receiver.example.test',
+          'report_receiver.factory_key': 'receiver-key',
+          'cloudflare.api_token': 'cloudflare-admin',
+          'cloudflare.account_id': 'acme-account',
+          'deploy.op_service_account_token': `ops_${'d'.repeat(40)}`,
+          'deploy.cloudflare_api_token': 'cloudflare-deploy',
+          'deploy.dev_vault': 'acme-dev',
+          'deploy.prod_vault': 'acme-prod',
+          'deploy.acme_deploy_hook': 'in-a-provider-section'
+        })
+      )
+
+      expect(customFields).toEqual([])
+
+      for (const name of [
+        'API_KEY',
+        'OWNER',
+        'TEAM_ID',
+        'FACTORY_KEY',
+        'ACME_CLIENT_ID',
+        'API_TOKEN',
+        'OP_SERVICE_ACCOUNT_TOKEN',
+        'CLOUDFLARE_API_TOKEN',
+        'PROD_VAULT',
+        'ACME_DEPLOY_HOOK'
+      ]) {
+        expect(findSharedValue(customFields, name)).toEqual({ kind: 'missing', name })
+      }
+    })
+  )
+
+  it.effect('names the sections of a label used more than once, without values', () =>
+    Effect.gen(function* () {
+      const { customFields } = yield* decodeCredentials(
+        fields({
+          ...base,
+          'acme_oauth.acme_client_id': 'first-value',
+          'acme_login.acme_client_id': 'second-value',
+          'acme_oauth.acme_client_secret': 'acme-client-secret-value',
+          'resend.api_key': 'resend-admin',
+          'resend.acme_client_secret': 'in-a-provider-section'
+        })
+      )
+
+      expect(findSharedValue(customFields, 'ACME_CLIENT_ID')).toEqual({
+        kind: 'ambiguous',
+        name: 'ACME_CLIENT_ID',
+        sections: ['acme_oauth', 'acme_login']
+      })
+      // A provider section's field never makes a label ambiguous.
+      expect(revealed(findSharedValue(customFields, 'ACME_CLIENT_SECRET'))).toBe(
+        'acme-client-secret-value'
+      )
+    })
+  )
+
+  it.effect('leaves custom sections out of the section report', () =>
+    Effect.gen(function* () {
+      const sections = describeSections(
+        yield* parseItemFields(
+          opItemJson([
+            { section: 'GitHub', label: 'Owner', value: 'acme' },
+            { section: 'acme_oauth', label: 'ACME_CLIENT_ID', value: 'acme-client-id-value' }
+          ])
+        )
+      )
+
+      expect(sections.map(section => section.section)).toEqual([
+        'github',
+        'vercel',
+        'neon',
+        'cloudflare',
+        'upstash',
+        'resend',
+        'report_receiver',
+        'deploy'
+      ])
+      expect(sections[0]).toEqual({ section: 'github', status: 'complete', missing: [] })
     })
   )
 })
@@ -566,6 +714,56 @@ describe('provision config add', () => {
 
       expect(invocations).toEqual([])
       expect(yield* registry).toBeUndefined()
+    })
+  )
+
+  it.live('reports only provider sections, never custom fields or their values', () =>
+    Effect.gen(function* () {
+      const { run } = yield* setup({
+        vault: true,
+        item: {
+          ...base,
+          'acme_oauth.ACME_CLIENT_ID': 'acme-client-id-value',
+          'acme_webhooks.ACME_WEBHOOK_SECRET': 'acme-webhook-value'
+        }
+      })
+      const lines: Array<string> = []
+      const output = (...args: ReadonlyArray<string>) =>
+        Effect.gen(function* () {
+          const console = yield* Console.Console
+          yield* run(...args).pipe(
+            Effect.provideService(Console.Console, {
+              ...console,
+              log: (...values: ReadonlyArray<unknown>) => {
+                lines.push(values.map(String).join(' '))
+              }
+            })
+          )
+        })
+
+      yield* output(...add)
+      expect(process.exitCode).toBeUndefined()
+      yield* output('verify', 'acme')
+      expect(process.exitCode).toBeUndefined()
+      yield* output('verify', 'acme', '--json')
+      expect(process.exitCode).toBeUndefined()
+
+      const verified = JSON.parse(lines.at(-1) ?? '[]')
+      expect(verified[0].sections.map((section: { section: string }) => section.section)).toEqual([
+        'github',
+        'vercel',
+        'neon',
+        'cloudflare',
+        'upstash',
+        'resend',
+        'report_receiver',
+        'deploy'
+      ])
+
+      const printed = lines.join('\n')
+      for (const hidden of ['acme_oauth', 'ACME_', 'acme-client-id-value', 'acme-webhook-value']) {
+        expect(printed.toLowerCase()).not.toContain(hidden.toLowerCase())
+      }
     })
   )
 

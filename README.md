@@ -91,8 +91,9 @@ Repositories declare their needs in the root `package.json`. Everything is optio
     "setup": ["pnpm db:migrate"], // run by `provision env` after provisioning
     "teardown": ["pnpm env:local down"], // run by `provision retire` before it cleans up
     "factory": {
-      "steps": ["vercel", "neon", "ai-gateway", "r2", "resend", "secrets"], // default: every Vercel step
-      "neon": { "sandboxParent": "empty-baseline" } // or "existing-branch"
+      "steps": ["vercel", "neon", "ai-gateway", "r2", "resend", "shared", "secrets"], // default: every Vercel step
+      "neon": { "sandboxParent": "empty-baseline" }, // or "existing-branch"
+      "sharedEnv": ["ACME_CLIENT_ID", "ACME_CLIENT_SECRET"] // from the factory item; default: none
     }
   }
 }
@@ -118,7 +119,16 @@ A Cloudflare app (Alchemy or Wrangler):
 Unknown keys are rejected, and so are the former `worktree.setup` and `provisionEnv` keys (the error
 names their replacement). `factory.github.requiredChecks` (unique, non-empty names: the CI job
 names) are the status checks the `github` step's ruleset requires on `main`; see
-[Cloudflare apps](#cloudflare-apps). `setup` and `teardown` commands run from the checkout root
+[Cloudflare apps](#cloudflare-apps). `factory.sharedEnv` names the variables whose production
+value is the same for every project of the factory, such as the credentials of an OAuth app the
+operator shares across its products; the `shared` step copies each from the factory item field
+labelled with its name (see [Shared values](#shared-values)). Names are upper case (`A-Z`, `0-9`,
+`_`, starting with a letter) and unique; a `factory.steps` list that leaves out `shared` is
+rejected, and so is a name another step writes (`ALLOW_E2E_DATABASE_RESET`, `SANDBOX_DB_*`,
+`AI_GATEWAY_API_KEY`, `R2_*`, `QSTASH_*`, `RESEND_API_KEY`, `REPORT_RECEIVER_*`, `AUTH_EMAIL_FROM`,
+the `github` step's `OP_SERVICE_ACCOUNT_TOKEN`, `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`) or
+that the `neon` step owns (`DATABASE_URL*`, `BASELINE_DATABASE_URL`, `PG*`, `POSTGRES_*`).
+`setup` and `teardown` commands run from the checkout root
 through `$SHELL -lc`; keep them idempotent (migrations, not seeds), since `provision env` reruns setup on
 every run and `provision retire` reruns teardown when it resumes. `env` names the 1Password item
 (`op://<vault>/<item>`, names or IDs) whose fields `provision env` writes into `.env.local`; see
@@ -135,9 +145,9 @@ setup migrates both databases while ignoring any inherited `DATABASE_URL`:
 ## Factories
 
 A **factory** is one set of operator accounts: a GitHub owner, a Vercel team, a Neon organization,
-a Cloudflare account, an Upstash account, a Resend account, and optionally a report receiver. Its
-admin credentials live in **one 1Password item** (by default `provision`, in vault
-`provision-<name>`). The CLI only records where that item is, in
+a Cloudflare account, an Upstash account, a Resend account, and optionally a report receiver and
+values shared by all its projects. Its admin credentials live in **one 1Password item** (by
+default `provision`, in vault `provision-<name>`). The CLI only records where that item is, in
 `${XDG_CONFIG_HOME:-~/.config}/provision/config.json`.
 
 A checkout picks its factory by GitHub owner: `acme/acme-app` uses the factory whose
@@ -186,7 +196,8 @@ factory       acme
 ### Item fields
 
 Fields are `section.label` in the item. A section counts only when all of its required fields are
-filled; `github` and `vercel` are required, the others enable the steps that use them.
+filled; `github` and `vercel` are required, the others enable the steps that use them. Any other
+section holds [shared values](#shared-values).
 
 | Section           | Fields                                                                        | Used by                                  |
 | ----------------- | ----------------------------------------------------------------------------- | ---------------------------------------- |
@@ -198,6 +209,7 @@ filled; `github` and `vercel` are required, the others enable the steps that use
 | `resend`          | `api_key`; optional `sending_domain`                                          | `resend`, `secrets`                      |
 | `report_receiver` | `url`, `factory_key`                                                          | `reports`                                |
 | `deploy`          | `op_service_account_token`, `cloudflare_api_token`, `dev_vault`, `prod_vault` | every step of a Cloudflare app, `github` |
+| any other         | one per shared variable (`ACME_…`)                                            | `shared`                                 |
 
 Where to get each value:
 
@@ -234,6 +246,31 @@ Where to get each value:
   `cloudflare.account_id`. The `github` step copies both into every Cloudflare app's GitHub
   `production` environment. They are deploy credentials, not the factory's own: the factory never
   uses them itself.
+
+#### Shared values
+
+Production values every project of the factory shares, for example the OAuth app the operator uses
+for all its products, are fields too: one field per variable, **labelled with the variable's name**
+and holding its production value, in any section but the provider ones above (or outside any
+section). Name the sections as you like, for example one per service. `config add` creates none of
+them, since you choose them: in the 1Password app, edit the item, add a section, and add the fields
+(a password field keeps a value hidden in the app; `provision` treats every value as a secret
+regardless). For example:
+
+| Section        | Field label           | Value                        |
+| -------------- | --------------------- | ---------------------------- |
+| `acme_oauth`   | `ACME_CLIENT_ID`      | the OAuth app's client ID    |
+| `acme_oauth`   | `ACME_CLIENT_SECRET`  | the OAuth app's secret       |
+| `acme_billing` | `ACME_WEBHOOK_SECRET` | the billing webhook's secret |
+
+1Password compares labels without case, and so does `provision`: `acme_client_id` is the value of
+`ACME_CLIENT_ID`. A project gets only the variables its repository lists in
+`provision.factory.sharedEnv`; the `shared` step reads no other field. Fields in a provider section
+(`github`, `vercel`, `neon`, `cloudflare`, `upstash`, `resend`, `report_receiver`, `deploy`) are
+never copied, whatever their label, so a provider or deploy credential cannot reach a project. A
+label in more than one section is ambiguous: the step names the sections and writes nothing for
+that variable until you keep one. `config add` and `config verify` report only the provider
+sections.
 
 ### Passphrase and 1Password authentication
 
@@ -276,7 +313,7 @@ Revoke immediately if the host may be compromised.
 provision factory [--checkout <repo>] [--domain <production-host>]
                   [--sender-name <name>] [--email-from <address>]
                   [--factory <name>]
-                  [--only vercel,neon,ai-gateway,r2,upstash,resend,reports,secrets,domain,github]
+                  [--only vercel,neon,ai-gateway,r2,upstash,resend,reports,shared,secrets,domain,github]
                   [--on-existing ask|reuse|overwrite|abort] [--neon-parent-branch <id>]
                   [--secret NAME[=base64-<bytes>|hex-<bytes>|vapid]]... [--import-from vercel]
                   [--dry-run]
@@ -287,11 +324,10 @@ narrowed by `--only`) for the checkout's GitHub repository `<owner>/<repo>`. Res
 `<repo>` (Vercel project), `<repo>-dev` (pre-production), and `<repo>-prod` (production).
 
 The platform is detected as for [`provision env`](#provision-env). A **Cloudflare app** runs
-`neon`, `ai-gateway`, `upstash`, `resend`, `reports`, `secrets`, and `github`, and writes 1Password
-items instead
-of Vercel (see [Cloudflare apps](#cloudflare-apps)); everything else, including a repository with no
-evidence yet, is a **Vercel app** and runs every step but `github`. `--domain` is required only for
-`r2` and `domain`.
+`neon`, `ai-gateway`, `upstash`, `resend`, `reports`, `shared`, `secrets`, and `github`, and writes
+1Password items instead of Vercel (see [Cloudflare apps](#cloudflare-apps)); everything else,
+including a repository with no evidence yet, is a **Vercel app** and runs every step but `github`.
+`--domain` is required only for `r2` and `domain`.
 
 | Step         | Creates                                                                                                                                                                                 | Vercel env vars                                                                                   |
 | ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
@@ -302,6 +338,7 @@ evidence yet, is a **Vercel app** and runs every step but `github`. `--domain` i
 | `upstash`    | `<repo>-dev`/`-prod` teams                                                                                                                                                              | `QSTASH_*`, pasted by you (see [Manual follow-ups](#manual-follow-ups))                           |
 | `resend`     | sending-only keys (any verified domain)                                                                                                                                                 | `RESEND_API_KEY`                                                                                  |
 | `reports`    | report tokens from the factory's receiver                                                                                                                                               | `REPORT_RECEIVER_URL`, `REPORT_RECEIVER_TOKEN`                                                    |
+| `shared`     | nothing: copies the factory item's values of the variables the repository lists in `sharedEnv`                                                                                          | those variables, Production only (Sensitive)                                                      |
 | `secrets`    | the secrets named with `--secret` (generated, never shown)                                                                                                                              | those, plus `AUTH_EMAIL_FROM` when a sender is known                                              |
 | `domain`     | attaches `--domain` to the project                                                                                                                                                      | —                                                                                                 |
 | `github`     | Cloudflare apps only: see [Cloudflare apps](#cloudflare-apps)                                                                                                                           | —                                                                                                 |
@@ -324,6 +361,16 @@ evidence yet, is a **Vercel app** and runs every step but `github`. `--domain` i
   team would collide with this one's development key. Repositories that declare no
   `provision.factory.steps` get this step too; apps that do not use AI Gateway should list their
   steps.
+- **Shared values.** The `shared` step writes each variable in `provision.factory.sharedEnv` with
+  its value from the factory item ([Shared values](#shared-values)) to Production only, as
+  Sensitive (a Cloudflare app: to its production item, concealed). They are production credentials
+  shared by the factory's products; Development, Preview, and `test` are left alone, since
+  pre-production uses its own settings (for example a separate OAuth app with local callback
+  URLs): add those with `vercel env add` (a Cloudflare app: to its development item). A variable
+  the item lacks, or labels in more than one section, does not fail the run: it prints a `manual:`
+  line, and the other variables are still written. An existing production value follows
+  `--on-existing` like a generated secret (`reuse` keeps it, `overwrite` replaces it with the
+  factory's). A repository without `sharedEnv` skips the step.
 - **`--domain`** is the production host (Vercel apps). The `r2` step allows browser uploads to the
   production bucket only from `https://<domain>`; the development bucket accepts any origin.
 - **`--email-from`** sets `AUTH_EMAIL_FROM` (`"<sender-name> <address>"`), defaulting to
@@ -350,7 +397,8 @@ evidence yet, is a **Vercel app** and runs every step but `github`. `--domain` i
   `provision env`. Vercel apps take them too.
 - **Overlaps.** Before anything is read, a run where two producers would write the same variable
   to the same place (for example `--secret RESEND_API_KEY` with the `resend` step, `--secret
-  DATABASE_URL` with `neon`, or `--secret AUTH_EMAIL_FROM` with a sender) is refused.
+  DATABASE_URL` with `neon`, or `--secret AUTH_EMAIL_FROM` with a sender) is refused. A `--secret`
+  that writes a `sharedEnv` name is refused even when `--only` leaves `shared` out.
 
 ### Cloudflare apps
 
@@ -417,6 +465,7 @@ credential needs.
 | `upstash`    | `<repo>-dev`/`-prod` teams                                                                 | `QSTASH_*`, pasted by you                        | `QSTASH_*`, pasted by you                                               |
 | `resend`     | sending-only key `<repo>-prod` (local development sends no email)                          | —                                                | `RESEND_API_KEY`                                                        |
 | `reports`    | report tokens                                                                              | `REPORT_RECEIVER_*`                              | `REPORT_RECEIVER_*`                                                     |
+| `shared`     | nothing: copies the factory item's `sharedEnv` values                                      | —                                                | those variables (concealed)                                             |
 | `secrets`    | the `--secret` values, separate per item                                                   | those                                            | those, plus `AUTH_EMAIL_FROM` (text)                                    |
 | `github`     | see below                                                                                  | —                                                | —                                                                       |
 
@@ -518,7 +567,9 @@ write.
 - **The steps keep what the import decided.** A variable imported (or kept) in this run is never
   generated, replaced, or rotated by a step, whatever `--on-existing` says, so `--secret BETTER_AUTH_SECRET`
   keeps the live value. A variable Vercel could not return is never generated or rotated in this
-  run: `secrets` skips it, and `resend`, `reports`, and `ai-gateway` leave the key alone. Half of
+  run: `secrets` and `shared` skip it, and `resend`, `reports`, and `ai-gateway` leave the key
+  alone (a shared value is Sensitive in Vercel when a factory run wrote it: rerun `--only shared`
+  without `--import-from` to copy it from the factory item instead of by hand). Half of
   a set imported (a VAPID pair, a report URL without its token, some `QSTASH_*`) is a `manual:` line
   naming the rest, never completed with generated values. Rerun without `--import-from` once the
   values are copied, or to rotate a key on purpose.
@@ -547,7 +598,8 @@ provision factory --checkout ~/src/acme-app --domain app.acme.com \
 ```
 
 Reading the output: `would …` is a dry-run plan; `exists:` and `reusing …` mean nothing changed;
-`skipped:` means the factory lacks that provider; `manual:` is a follow-up you do by hand. A final
+`skipped:` means the factory lacks that provider (for `shared`: the repository declares no
+`sharedEnv`); `manual:` is a follow-up you do by hand. A final
 `next:` appears only when the run wrote Development or `test` variables (a Cloudflare app's
 development item): `provision env --database` after a new sandbox profile, otherwise an env-file
 refresh (`--skip-install --skip-setup`).
@@ -572,6 +624,9 @@ refresh (`--skip-install --skip-setup`).
 | `reuse`     | reused                          | reused                                            | reused                                                |
 | `overwrite` | reused (never replaced)         | rotated: new key, Vercel updated, old key deleted | regenerated (invalidates sessions and encrypted data) |
 | `abort`     | run fails                       | run fails                                         | run fails                                             |
+
+Plain settings (`AUTH_EMAIL_FROM`) and shared values behave like generated secrets: `reuse` keeps
+the existing value, `overwrite` replaces it with the one `provision` has, and `abort` fails.
 
 Under every policy but `abort`, a reused Vercel project's Root Directory and regions are still
 corrected to what the repository and `provision` expect.
@@ -649,6 +704,16 @@ provision factory --checkout ~/src/acme-app --domain app.acme.com --only reports
   Neon before rerunning. Rerun `--only neon` after changing the integration's settings or rotating
   `<repo>-dev`'s role password, which makes Neon write its variables again. Apps should migrate in
   every build that has a database, previews included. Keep `vercel-dev` once connected.
+
+- **Shared values.** A variable listed in `sharedEnv` that the factory item lacks prints
+  `manual: add a field labelled <NAME> (any section but a provider's) to factory <factory>'s
+  1Password item, then rerun --only shared`; one labelled in several sections prints
+  `manual: <NAME> labels more than one field of factory <factory>'s 1Password item (sections …);
+  keep one, then rerun --only shared`. Fix the item (see [Shared values](#shared-values)), then:
+
+  ```bash
+  provision factory --checkout ~/src/acme-app --only shared --on-existing reuse
+  ```
 
 - **Branch name.** A reused `<repo>-dev` project whose default branch has another name (Neon's
   default is `production`) gets it renamed to `baseline`; its id and data are unchanged.
@@ -1152,6 +1217,10 @@ detects (older versions lack the field and only know Vercel apps), and `retireRe
 | Message                                                             | Fix                                                                                                                 |
 | ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
 | `vercel.team_id must be an immutable team_* identifier`             | use the team ID (`team_…`), not the slug or URL                                                                     |
+| `manual: add a field labelled <NAME>` in the `shared` step          | add the field in a non-provider section (a provider section's field is never copied), then rerun                    |
+| `manual: <NAME> labels more than one field …`                       | delete or relabel the fields in all but one of the sections named, then rerun `--only shared`                       |
+| `…sharedEnv" names variables other factory steps write`             | drop the name from `sharedEnv`: its step writes it                                                                  |
+| `--secret names variables … declares as shared`                     | drop the `--secret` (the `shared` step writes it) or remove the name from `sharedEnv`                               |
 | `partial: also fill <field>` in `config add`                        | fill the missing fields, or clear the whole section if the factory does not use it                                  |
 | `Resend domain … must be verified in the factory's Resend account`  | verify the domain in Resend, or pass `--email-from` with an already verified domain                                 |
 | `factory … serves GitHub owner …, not …`                            | the checkout's `origin` belongs to another owner; pass `--factory` or fix the remote                                |

@@ -1,5 +1,6 @@
 import { Console, Effect, Option, Redacted } from 'effect'
 import { defaultDatabaseUrlKeys, sandboxProfileKeys } from '../../shared/sandbox-profile.ts'
+import { baselineDatabaseUrlKey } from '../../shared/step-variables.ts'
 import {
   decide,
   envGroups,
@@ -530,7 +531,7 @@ const cloudflareNeon = (context: FactoryContext, admin: NeonAdmin, platform: Clo
         project: context.names.development,
         branch: 'baseline',
         options: { renameDefault: true },
-        key: 'BASELINE_DATABASE_URL',
+        key: baselineDatabaseUrlKey,
         destination: itemDestination(context, platform, 'development')
       },
       {

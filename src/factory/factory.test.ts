@@ -11,11 +11,13 @@ import {
   type FakeVercelProject,
   type FakeWorld
 } from '../testing/fake-factory.ts'
+import { isStepVariable } from '../shared/step-variables.ts'
 import { scriptedProcessLayer, type Invocation } from '../testing/scripted-process.ts'
 import { passphraseLayer, temporaryDirectory } from '../testing/temporary.ts'
 import { factoryCommand } from './commands.ts'
 import { ManualStep } from './manual-step.ts'
 import { platformSteps, selectSteps } from './platform.ts'
+import { overlappingOutputs } from './outputs.ts'
 import { RegistryLocation } from './registry.ts'
 import { parseEnvBlock, SecretInput } from './secret-input.ts'
 
@@ -367,6 +369,18 @@ describe('provision factory', () => {
       ]
 
       for (const secret of secrets) expect(argv).not.toContain(secret)
+
+      // Every fixed variable a step writes is listed, so `sharedEnv` can refuse it.
+      const generated = [
+        'BETTER_AUTH_SECRET',
+        'CRON_SECRET',
+        'VAPID_PUBLIC_KEY',
+        'VAPID_PRIVATE_KEY'
+      ]
+      const unlisted = records(world)
+        .map(record => record.key)
+        .filter(key => !generated.includes(key) && !isStepVariable(key))
+      expect(unlisted).toEqual([])
     })
   )
 
@@ -1238,8 +1252,12 @@ const addManualSetup = (
   ])
 }
 
+/** The block a step printed. */
+const stepBlock = (printed: string, step: string) =>
+  printed.split(`[${step}]\n`)[1]?.split('\n\n')[0] ?? ''
+
 /** The `[ai-gateway]` block a run printed. */
-const block = (printed: string) => printed.split('[ai-gateway]\n')[1]?.split('\n\n')[0] ?? ''
+const block = (printed: string) => stepBlock(printed, 'ai-gateway')
 
 const expectNoSecret = (
   printed: string,
@@ -1553,6 +1571,322 @@ describe('provision factory ai-gateway', () => {
   )
 })
 
+// Sections are named freely; labels match variable names case-insensitively.
+const sharedValues = {
+  'acme_oauth.ACME_CLIENT_ID': 'acme-client-id-value',
+  'Acme Login.acme_client_secret': 'acme-client-secret-value'
+}
+
+const sharedFields = { ...itemFields, ...sharedValues }
+
+/** Declares `provision.factory.sharedEnv` in the checkout's package.json. */
+const declareSharedEnv = (repo: string, sharedEnv: ReadonlyArray<string>) =>
+  Effect.promise(() =>
+    writeFile(
+      join(repo, 'package.json'),
+      JSON.stringify({ name: 'acme-app', provision: { factory: { sharedEnv } } })
+    )
+  )
+
+/** The `[shared]` block a run printed. */
+const sharedBlock = (printed: string) => stepBlock(printed, 'shared')
+
+const expectNoSharedValue = (printed: string, invocations: ReadonlyArray<Invocation>) => {
+  const argv = JSON.stringify(invocations.map(invocation => invocation.args))
+
+  for (const value of Object.values(sharedValues)) {
+    expect(printed).not.toContain(value)
+    expect(argv).not.toContain(value)
+  }
+}
+
+describe('provision factory shared', () => {
+  it.live(
+    'writes the declared variables to Production only, Sensitive, without printing them',
+    () =>
+      Effect.gen(function* () {
+        const { repo, world, invocations, run, output } = yield* setup({
+          ...sharedFields,
+          'acme_oauth.ACME_OTHER': 'acme-other-value'
+        })
+        yield* declareSharedEnv(repo, ['ACME_CLIENT_ID', 'ACME_CLIENT_SECRET'])
+        yield* run('--on-existing', 'abort', '--only', 'vercel')
+        const before = world.mutations.length
+
+        const printed = yield* output('--on-existing', 'abort', '--only', 'shared')
+
+        expect(process.exitCode).toBeUndefined()
+        expect(sharedBlock(printed).split('\n')).toEqual([
+          '  write ACME_CLIENT_ID to Vercel (Production)',
+          '  write ACME_CLIENT_SECRET to Vercel (Production)'
+        ])
+        expect(
+          records(world)
+            .filter(record => record.key.startsWith('ACME_'))
+            .map(({ key, value, type, target, customEnvironmentIds }) => ({
+              key,
+              value,
+              type,
+              target,
+              customEnvironmentIds
+            }))
+        ).toEqual([
+          {
+            key: 'ACME_CLIENT_ID',
+            value: 'acme-client-id-value',
+            type: 'sensitive',
+            target: ['production'],
+            customEnvironmentIds: []
+          },
+          {
+            key: 'ACME_CLIENT_SECRET',
+            value: 'acme-client-secret-value',
+            type: 'sensitive',
+            target: ['production'],
+            customEnvironmentIds: []
+          }
+        ])
+        expect(world.mutations.slice(before)).toHaveLength(2)
+        // Production only: local env files have nothing new to pull.
+        expect(next(printed)).toBeUndefined()
+        expectNoSharedValue(printed, invocations)
+
+        // An undeclared field is never written.
+        expect(records(world).filter(record => record.key === 'ACME_OTHER')).toEqual([])
+      })
+  )
+
+  it.live('asks for a missing value by hand and still writes the others', () =>
+    Effect.gen(function* () {
+      const { repo, world, invocations, run, output } = yield* setup(sharedFields)
+      yield* declareSharedEnv(repo, ['ACME_CLIENT_ID', 'ACME_WEBHOOK_SECRET'])
+      yield* run('--on-existing', 'abort', '--only', 'vercel')
+
+      const printed = yield* output('--on-existing', 'abort', '--only', 'shared')
+
+      expect(process.exitCode).toBeUndefined()
+      expect(sharedBlock(printed).split('\n')).toEqual([
+        "  manual: add a field labelled ACME_WEBHOOK_SECRET (any section but a provider's) to factory acme's 1Password item, then rerun --only shared",
+        '  write ACME_CLIENT_ID to Vercel (Production)'
+      ])
+      expect(recordFor(world, 'ACME_CLIENT_ID', 'production')).toHaveLength(1)
+      expect(records(world).filter(record => record.key === 'ACME_WEBHOOK_SECRET')).toEqual([])
+      expectNoSharedValue(printed, invocations)
+    })
+  )
+
+  it.live('asks for every value by hand when the factory item has none', () =>
+    Effect.gen(function* () {
+      const { repo, world, run, output } = yield* setup()
+      yield* declareSharedEnv(repo, ['ACME_CLIENT_ID', 'ACME_CLIENT_SECRET'])
+      yield* run('--on-existing', 'abort', '--only', 'vercel')
+      const before = world.mutations.length
+
+      const printed = yield* output('--on-existing', 'abort', '--only', 'shared')
+
+      expect(process.exitCode).toBeUndefined()
+      expect(sharedBlock(printed).split('\n')).toEqual([
+        "  manual: add a field labelled ACME_CLIENT_ID (any section but a provider's) to factory acme's 1Password item, then rerun --only shared",
+        "  manual: add a field labelled ACME_CLIENT_SECRET (any section but a provider's) to factory acme's 1Password item, then rerun --only shared"
+      ])
+      expect(world.mutations.slice(before)).toEqual([])
+    })
+  )
+
+  it.live('replaces an existing variable only as --on-existing says', () =>
+    Effect.gen(function* () {
+      const { repo, world, invocations, run, output } = yield* setup(sharedFields)
+      yield* declareSharedEnv(repo, ['ACME_CLIENT_ID'])
+      yield* run('--on-existing', 'abort', '--only', 'vercel')
+      addRecords(world, [
+        { key: 'ACME_CLIENT_ID', target: ['production'], value: 'by-hand', type: 'sensitive' }
+      ])
+      const before = world.mutations.length
+
+      const planned = yield* output('--dry-run', '--only', 'shared')
+      expect(process.exitCode).toBeUndefined()
+      expect(sharedBlock(planned).split('\n')).toEqual([
+        '  exists: ACME_CLIENT_ID (Production) (on-existing=ask)'
+      ])
+
+      // Kept silently, as the secrets step keeps its secrets.
+      const reused = yield* output('--on-existing', 'reuse', '--only', 'shared')
+      expect(process.exitCode).toBeUndefined()
+      expect(reused).toContain('[shared]')
+      expect(reused).not.toContain('write ACME_CLIENT_ID')
+
+      // Tests have no terminal, so ask cannot prompt.
+      for (const policy of ['abort', 'ask']) {
+        process.exitCode = undefined
+        const refused = yield* output('--on-existing', policy, '--only', 'shared')
+        expect(process.exitCode).toBe(2)
+        expect(refused).toContain('ACME_CLIENT_ID (Production) already exists')
+      }
+
+      expect(world.mutations.slice(before)).toEqual([])
+      expect(recordFor(world, 'ACME_CLIENT_ID', 'production')[0]?.value).toBe('by-hand')
+
+      process.exitCode = undefined
+      const replaced = yield* output('--on-existing', 'overwrite', '--only', 'shared')
+      expect(process.exitCode).toBeUndefined()
+      expect(sharedBlock(replaced).split('\n')).toEqual([
+        '  write ACME_CLIENT_ID to Vercel (Production)'
+      ])
+      expect(recordFor(world, 'ACME_CLIENT_ID', 'production')).toEqual([
+        expect.objectContaining({
+          value: 'acme-client-id-value',
+          type: 'sensitive',
+          target: ['production']
+        })
+      ])
+      expectNoSharedValue([planned, reused, replaced].join('\n'), invocations)
+    })
+  )
+
+  it.live('only plans in a dry run', () =>
+    Effect.gen(function* () {
+      const { repo, world, invocations, run, output } = yield* setup(sharedFields)
+      yield* declareSharedEnv(repo, ['ACME_CLIENT_ID', 'ACME_CLIENT_SECRET', 'ACME_WEBHOOK_SECRET'])
+
+      const fresh = yield* output('--dry-run', '--only', 'vercel,shared')
+      expect(process.exitCode).toBeUndefined()
+      expect(sharedBlock(fresh).split('\n')).toEqual([
+        "  manual: add a field labelled ACME_WEBHOOK_SECRET (any section but a provider's) to factory acme's 1Password item, then rerun --only shared",
+        '  would write ACME_CLIENT_ID, ACME_CLIENT_SECRET to Vercel (Production) after the vercel step creates the project'
+      ])
+      expect(world.mutations).toEqual([])
+
+      yield* run('--on-existing', 'abort', '--only', 'vercel')
+      const before = world.mutations.length
+      const planned = yield* output('--dry-run', '--only', 'shared')
+
+      expect(world.mutations.slice(before)).toEqual([])
+      expect(sharedBlock(planned).split('\n')).toEqual([
+        "  manual: add a field labelled ACME_WEBHOOK_SECRET (any section but a provider's) to factory acme's 1Password item, then rerun --only shared",
+        '  would write ACME_CLIENT_ID to Vercel (Production)',
+        '  would write ACME_CLIENT_SECRET to Vercel (Production)'
+      ])
+      expectNoSharedValue([fresh, planned].join('\n'), invocations)
+    })
+  )
+
+  it.live('asks to resolve a label in more than one section and still writes the others', () =>
+    Effect.gen(function* () {
+      const { repo, world, invocations, run, output } = yield* setup({
+        ...sharedFields,
+        'acme_login.ACME_CLIENT_ID': 'acme-other-client-id-value'
+      })
+      yield* declareSharedEnv(repo, ['ACME_CLIENT_ID', 'ACME_CLIENT_SECRET'])
+      yield* run('--on-existing', 'abort', '--only', 'vercel')
+
+      const printed = yield* output('--on-existing', 'abort', '--only', 'shared')
+
+      expect(process.exitCode).toBeUndefined()
+      expect(sharedBlock(printed).split('\n')).toEqual([
+        "  manual: ACME_CLIENT_ID labels more than one field of factory acme's 1Password item (sections acme_oauth, acme_login); keep one, then rerun --only shared",
+        '  write ACME_CLIENT_SECRET to Vercel (Production)'
+      ])
+      expect(records(world).filter(record => record.key === 'ACME_CLIENT_ID')).toEqual([])
+      expect(recordFor(world, 'ACME_CLIENT_SECRET', 'production')).toHaveLength(1)
+      expect(printed).not.toContain('acme-other-client-id-value')
+      expectNoSharedValue(printed, invocations)
+    })
+  )
+
+  it.live('never copies a provider credential', () =>
+    Effect.gen(function* () {
+      const { repo, world, invocations, run, output } = yield* setup({
+        ...itemFields,
+        'resend.ACME_CLIENT_ID': 'in-a-provider-section'
+      })
+      yield* declareSharedEnv(repo, ['ACME_CLIENT_ID', 'API_KEY', 'FACTORY_KEY'])
+      yield* run('--on-existing', 'abort', '--only', 'vercel')
+      const before = world.mutations.length
+
+      const printed = yield* output('--on-existing', 'abort', '--only', 'shared')
+
+      expect(process.exitCode).toBeUndefined()
+      expect(sharedBlock(printed).split('\n')).toEqual([
+        "  manual: add a field labelled ACME_CLIENT_ID (any section but a provider's) to factory acme's 1Password item, then rerun --only shared",
+        "  manual: add a field labelled API_KEY (any section but a provider's) to factory acme's 1Password item, then rerun --only shared",
+        "  manual: add a field labelled FACTORY_KEY (any section but a provider's) to factory acme's 1Password item, then rerun --only shared"
+      ])
+      expect(world.mutations.slice(before)).toEqual([])
+
+      const argv = JSON.stringify(invocations.map(invocation => invocation.args))
+      for (const value of ['in-a-provider-section', 'resend-admin', 'receiver-key']) {
+        expect(printed).not.toContain(value)
+        expect(argv).not.toContain(value)
+      }
+    })
+  )
+
+  it.live('refuses a --secret that names a shared variable before doing anything', () =>
+    Effect.gen(function* () {
+      const { repo, world, invocations, output } = yield* setup(sharedFields)
+      yield* declareSharedEnv(repo, ['ACME_CLIENT_ID', 'ACME_PUSH_PRIVATE_KEY'])
+
+      const named = yield* output('--secret', 'CRON_SECRET', '--secret', 'ACME_CLIENT_ID')
+      expect(process.exitCode).toBe(2)
+      expect(named).toContain(
+        '--secret names variables package.json "provision.factory.sharedEnv" declares as shared: ACME_CLIENT_ID'
+      )
+
+      process.exitCode = undefined
+      const pair = yield* output('--secret', 'ACME_PUSH=vapid')
+      expect(process.exitCode).toBe(2)
+      expect(pair).toContain('declares as shared: ACME_PUSH_PRIVATE_KEY')
+
+      expect(world.mutations).toEqual([])
+      expect(invocations.filter(invocation => invocation.command !== 'git')).toEqual([])
+    })
+  )
+
+  it.live('refuses a sharedEnv name another step writes before doing anything', () =>
+    Effect.gen(function* () {
+      const { repo, world, invocations, output } = yield* setup(sharedFields)
+      yield* declareSharedEnv(repo, ['ACME_CLIENT_ID', 'RESEND_API_KEY'])
+
+      const printed = yield* output('--dry-run')
+
+      expect(process.exitCode).toBe(2)
+      expect(printed).toContain('other factory steps write: RESEND_API_KEY')
+      expect(world.mutations).toEqual([])
+      expect(invocations.filter(invocation => invocation.command !== 'git')).toEqual([])
+    })
+  )
+
+  it.live('skips a repository that declares no sharedEnv', () =>
+    Effect.gen(function* () {
+      const { world, run, output } = yield* setup(sharedFields)
+      yield* run('--on-existing', 'abort', '--only', 'vercel')
+      const before = world.mutations.length
+
+      const printed = yield* output('--on-existing', 'abort', '--only', 'shared')
+
+      expect(process.exitCode).toBeUndefined()
+      expect(sharedBlock(printed).split('\n')).toEqual([
+        '  skipped: the repository declares no provision.factory.sharedEnv'
+      ])
+      expect(world.mutations.slice(before)).toEqual([])
+    })
+  )
+})
+
+describe('overlappingOutputs', () => {
+  it('names a --secret that writes a shared variable to production', () => {
+    expect(
+      overlappingOutputs({
+        platform: 'vercel',
+        steps: ['shared', 'secrets'],
+        secrets: [{ name: 'ACME_CLIENT_ID', format: { kind: 'base64', bytes: 32 } }],
+        sharedEnv: ['ACME_CLIENT_ID', 'ACME_CLIENT_SECRET'],
+        senderKnown: false
+      })
+    ).toEqual(['ACME_CLIENT_ID (production) from shared and --secret ACME_CLIENT_ID'])
+  })
+})
+
 describe('selectSteps', () => {
   const all = ['vercel', 'neon', 'r2', 'secrets'] as const
 
@@ -1589,6 +1923,7 @@ describe('selectSteps', () => {
         'upstash',
         'resend',
         'reports',
+        'shared',
         'secrets',
         'github'
       ])

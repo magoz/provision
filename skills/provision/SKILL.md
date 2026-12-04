@@ -15,7 +15,7 @@ description: Use the provision CLI to make a checkout or worktree runnable (depe
 
 Run `provision <mode> --help` for every flag. The repository's root `package.json` `provision` key
 configures it (`appDir`, `platform`, `env`, `setup`, `teardown`, `factory.steps`,
-`factory.github.requiredChecks`).
+`factory.sharedEnv`, `factory.github.requiredChecks`).
 
 ## What you may run, and what only the human may run
 
@@ -176,8 +176,9 @@ Sensitive values.
   `INTEGRATION_CREDENTIAL_ENCRYPTION_KEY`, `CRON_SECRET`, `VAPID_*`, `AUTH_EMAIL_FROM`,
   `AI_PROVIDER_USAGE_ALERT_THRESHOLDS`, `ALLOW_E2E_DATABASE_RESET`; for Cloudflare apps also
   `BASELINE_DATABASE_URL` and the GitHub `production` secrets `OP_SERVICE_ACCOUNT_TOKEN`,
-  `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`): don't edit them by hand. Have the human rerun the step, e.g.
-  `--only resend --on-existing overwrite` to rotate a key.
+  `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`; and the production value of each
+  `provision.factory.sharedEnv` variable): don't edit them by hand. Have the human rerun the step,
+  e.g. `--only resend --on-existing overwrite` to rotate a key.
 - Deployments only see variables added before they were built; redeploy to pick up a change.
 
 ## Disposable databases
@@ -235,8 +236,9 @@ Don't assume a template: read the code, then compare with Vercel.
    | `RESEND_API_KEY`                                                       | `resend` step                                                                                                                                                                          |
    | `AUTH_EMAIL_FROM`                                                      | `--email-from` (domain verified in the factory's Resend)                                                                                                                               |
    | `REPORT_RECEIVER_*`                                                    | `reports` step (factories with a receiver)                                                                                                                                             |
+   | a value the same for every project of the factory (a shared OAuth app) | `shared` step, production only: list it in `provision.factory.sharedEnv` (see below); pre-production values still need `vercel env add`                                                |
    | a random secret the app generates itself (auth, cron, encryption keys) | `--secret NAME[=FORMAT]`                                                                                                                                                               |
-   | a third-party key (OAuth apps, data APIs)                              | the human, with `vercel env add`                                                                                                                                                       |
+   | a third-party key for this project alone (OAuth apps, data APIs)       | the human, with `vercel env add`                                                                                                                                                       |
    | plain config (URLs, limits, flags)                                     | you, with `vercel env add … --value … --yes`                                                                                                                                           |
 
    `--secret` formats: `NAME` (32 random bytes, base64), `NAME=base64-<bytes>`,
@@ -244,11 +246,35 @@ Don't assume a template: read the code, then compare with Vercel.
    Match the format the code or docs expect (a key decoded as 32 bytes of base64 needs
    `base64-32`).
 
-4. **Pick the steps** with `--only`: `vercel` always, plus the steps whose variables the code reads,
-   plus `domain` when the production host is known. Leave out steps the app doesn't use. The
-   `vercel` step also puts the project's functions and sandboxes in Frankfurt (`fra1`), moving an
-   existing project there; tell the human to redeploy Production (and any long-lived Preview) for
-   running deployments to follow.
+   **Shared settings** (`provision.factory.sharedEnv`): a variable the code reads whose
+   production value is the same for every project of the factory, typically the credentials of
+   an OAuth app or API account the operator shares across its products (`ACME_CLIENT_ID`,
+   `ACME_CLIENT_SECRET`). Not shared: anything per project (keys a step mints, generated
+   secrets, URLs with the project's domain) and anything the human set up for this project alone.
+   Ask the human when unsure. List the names in the root `package.json` and commit it:
+
+   ```jsonc
+   "provision": { "factory": { "sharedEnv": ["ACME_CLIENT_ID", "ACME_CLIENT_SECRET"] } }
+   ```
+
+   Never list a variable a step writes (`DATABASE_URL*`, `BASELINE_DATABASE_URL`, `PG*`,
+   `POSTGRES_*`, `SANDBOX_DB_*`, `AI_GATEWAY_API_KEY`, `R2_*`, `QSTASH_*`, `RESEND_API_KEY`,
+   `REPORT_RECEIVER_*`, `AUTH_EMAIL_FROM`, `ALLOW_E2E_DATABASE_RESET`, the `github` step's
+   `OP_SERVICE_ACCOUNT_TOKEN`, `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`) or pass a shared
+   name with `--secret`: both are refused. If the repository lists `factory.steps`, add `shared`
+   to it. Each value is the field of the factory's 1Password item labelled with the variable's
+   name (any case), in any section but a provider's (`github`, `vercel`, `neon`, `cloudflare`,
+   `upstash`, `resend`, `report_receiver`, `deploy`); the human names the sections freely. The
+   step prints a `manual:` line for a value that is missing, or labelled in more than one section;
+   relay it to the human, who fixes the item. Values go to production only (Vercel Production,
+   Sensitive; a Cloudflare app's production item, concealed); pre-production values are added
+   separately (`vercel env add`, or the development item).
+
+4. **Pick the steps** with `--only`: `vercel` always, plus the steps whose variables the code reads
+   (`shared` when the repository declares `sharedEnv`), plus `domain` when the production host is
+   known. Leave out steps the app doesn't use. The `vercel` step also puts the project's functions
+   and sandboxes in Frankfurt (`fra1`), moving an existing project there; tell the human to
+   redeploy Production (and any long-lived Preview) for running deployments to follow.
 5. **Check conflicts** before handing over: a step stops if one Vercel record of its variable spans
    pre-production and production (`… has a record that also targets environments outside …`).
    `AI_GATEWAY_API_KEY` splits differently: Production with Preview is fine, but one record
@@ -261,7 +287,7 @@ the commands, in order:
 ```bash
 # 1. Plan: reads providers, changes nothing
 provision factory --checkout <checkout> --domain <production-host> \
-  --only vercel,neon,ai-gateway,resend,secrets,domain \
+  --only vercel,neon,ai-gateway,resend,shared,secrets,domain \
   --sender-name <App name> --email-from login@<verified-domain> \
   --secret BETTER_AUTH_SECRET --secret CRON_SECRET=hex-32 --dry-run
 
@@ -277,9 +303,10 @@ Keep `--only` and the `--secret` flags identical across the three runs. Afterwar
 third-party keys and plain settings from step 3 still need `vercel env add`.
 
 Reading the output: each step prints one block. `would …` is a dry-run plan, `exists:` /
-`reusing …` means nothing changed, `skipped:` means the factory lacks that provider, and
-`manual: …` is a follow-up the human must do by hand. Relay `manual:` lines to the human. A final
-`next:` line (only when Development or `test` variables changed) is the local command to run.
+`reusing …` means nothing changed, `skipped:` means the factory lacks that provider (for
+`shared`: the repository declares no `sharedEnv`), and `manual: …` is a follow-up the human must
+do by hand. Relay `manual:` lines to the human. A final `next:` line (only when Development or
+`test` variables changed) is the local command to run.
 
 QStash credentials are pasted by the human when `provision factory` asks for them (hidden input,
 written straight to Vercel). If they skipped it, give them
@@ -298,19 +325,20 @@ Preview deployment` line.
 Root Directory and regions are still corrected), `overwrite`
 (rotate keys and regenerate secrets: invalidates sessions and encrypted data; only on the human's
 explicit request), `abort`. Data (databases, buckets, teams) is never deleted or replaced.
-`--only <steps>` reruns a subset, e.g. `--only reports` after the factory gains a report receiver.
+`--only <steps>` reruns a subset, e.g. `--only reports` after the factory gains a report receiver,
+or `--only shared --on-existing reuse` after the human adds a shared value's field.
 
 ### Cloudflare apps
 
 The factory detects a Cloudflare app like `provision env` does (`platform:` line). It runs `neon`,
-`ai-gateway`, `upstash`, `resend`, `reports`, `secrets`, and `github` (no `--domain` needed);
-`vercel`, `r2` (apps use Alchemy's R2 binding), and `domain` fail, since Alchemy owns everything
-on Cloudflare. Values go to 1Password items instead of Vercel: `<dev_vault>/<repo>-dev` (what
-`provision env` pulls: `BASELINE_DATABASE_URL`, `AI_GATEWAY_API_KEY` of `<repo>-dev`, development
-secrets, QStash, reports) and `<prod_vault>/<repo>-prod` (what Alchemy deploys with:
+`ai-gateway`, `upstash`, `resend`, `reports`, `shared`, `secrets`, and `github` (no `--domain`
+needed); `vercel`, `r2` (apps use Alchemy's R2 binding), and `domain` fail, since Alchemy owns
+everything on Cloudflare. Values go to 1Password items instead of Vercel: `<dev_vault>/<repo>-dev`
+(what `provision env` pulls: `BASELINE_DATABASE_URL`, `AI_GATEWAY_API_KEY` of `<repo>-dev`,
+development secrets, QStash, reports) and `<prod_vault>/<repo>-prod` (what Alchemy deploys with:
 `DATABASE_URL` (Neon's direct URL), `AI_GATEWAY_API_KEY` of `<repo>`, `RESEND_API_KEY`,
-`AUTH_EMAIL_FROM`, production secrets, QStash, reports). The vaults come from the factory item's
-`deploy` section.
+`AUTH_EMAIL_FROM`, production secrets, `sharedEnv` values, QStash, reports). The vaults come from
+the factory item's `deploy` section.
 
 - Read the code as above, but compare with the two items (the human checks field names in
   1Password; you never read them) instead of `vercel env ls`. Third-party keys and plain settings

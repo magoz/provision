@@ -1,4 +1,5 @@
 import { Console, Effect, Option, Redacted } from 'effect'
+import { databaseVariable, resetConsentKey } from '../shared/step-variables.ts'
 import {
   decide,
   factoryError,
@@ -24,13 +25,6 @@ export const importSources = ['vercel'] as const
 export type ImportSource = (typeof importSources)[number]
 
 /**
- * Database variables: the `neon` step writes a Cloudflare app's own (`DATABASE_URL`,
- * `BASELINE_DATABASE_URL`, direct URLs); Vercel's are pooled or Vercel-only.
- */
-const databaseVariable =
-  /^((BASELINE_)?DATABASE_URL(_UNPOOLED)?|PG[A-Z_]*|POSTGRES_[A-Z_]*|SANDBOX_DB_[A-Z_]*)$/
-
-/**
  * Why a Production or Development variable is not imported, or `undefined` when it is. Everything
  * else is imported, integration variables included, so no app value is dropped silently; each
  * skipped name is listed with its reason.
@@ -40,7 +34,7 @@ export const skipReason = (key: string) =>
     ? 'Vercel system variables'
     : databaseVariable.test(key)
       ? "database variables, owned by the neon step: it writes the Cloudflare app's own direct URLs"
-      : key === 'ALLOW_E2E_DATABASE_RESET'
+      : key === resetConsentKey
         ? 'the end-to-end reset consent, never a deployed or local value'
         : undefined
 

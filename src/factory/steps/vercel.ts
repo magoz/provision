@@ -1,6 +1,7 @@
 import { join } from 'node:path'
 import { Console, Effect, Option, Redacted, Schema } from 'effect'
 import { readPrivately } from '../../shared/private-file.ts'
+import { resetConsentKey } from '../../shared/step-variables.ts'
 import { ensureLinkIgnored, writeProjectLink } from '../../shared/vercel-link.ts'
 import {
   decide,
@@ -23,9 +24,6 @@ import {
   vercelRegion
 } from '../vercel-api.ts'
 import { findProject } from '../context.ts'
-
-/** Destructive E2E reset consent, present only in the custom `test` environment. */
-const resetConsentKey = 'ALLOW_E2E_DATABASE_RESET'
 
 const LinkedProject = Schema.fromJsonString(Schema.Struct({ projectId: Schema.String }))
 

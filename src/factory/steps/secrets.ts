@@ -1,5 +1,7 @@
 import { generateKeyPairSync, randomBytes } from 'node:crypto'
 import { Console, Effect, Option, Redacted } from 'effect'
+import { envVariableName } from '../../shared/repo-config.ts'
+import { senderVariableKey } from '../../shared/step-variables.ts'
 import { factoryError, type EnvEntry, type FactoryContext } from '../context.ts'
 import { sendingDomainProblem } from '../onepassword.ts'
 import {
@@ -43,8 +45,6 @@ export interface SecretSpec {
   readonly format: SecretFormat
 }
 
-const secretName = /^[A-Z][A-Z0-9_]*$/
-
 export const parseSecretSpecs = (values: ReadonlyArray<string>) =>
   Effect.gen(function* () {
     const specs: Array<SecretSpec> = []
@@ -54,7 +54,7 @@ export const parseSecretSpecs = (values: ReadonlyArray<string>) =>
       const sized = /^(base64|hex)-(\d+)$/.exec(format)
       const bytes = Number(sized?.[2])
 
-      if (!secretName.test(name) || rest.length > 0) {
+      if (!envVariableName.test(name) || rest.length > 0) {
         return yield* factoryError(
           `--secret ${value}: expected NAME[=FORMAT] with an upper-case NAME, e.g. BETTER_AUTH_SECRET=base64-32`
         )
@@ -82,6 +82,7 @@ export const parseSecretSpecs = (values: ReadonlyArray<string>) =>
     return specs
   })
 
+/** The variables one `--secret` writes (`vapid` writes a pair). */
 export const specKeys = (spec: SecretSpec) =>
   spec.format.kind === 'vapid'
     ? [`${spec.name}_PUBLIC_KEY`, `${spec.name}_PRIVATE_KEY`]
@@ -152,7 +153,7 @@ export const secretsStep = (context: FactoryContext) =>
 
       return [
         {
-          key: 'AUTH_EMAIL_FROM',
+          key: senderVariableKey,
           value: Redacted.make(`${context.senderName} <${address}>`),
           type: 'plain'
         } satisfies EnvEntry
@@ -178,13 +179,19 @@ export const secretsStep = (context: FactoryContext) =>
             destinations.value.groups.all
           )
         : production
-    const senderKey = 'AUTH_EMAIL_FROM'
 
     // Decided first, and checked before any secret is written: a sender that fails stops the
     // step before it changes anything. One the destination keeps needs no Resend domain at all.
     const writeSender =
       Option.isSome(sender) &&
-      (yield* willWrite(context, senderDestination, 'setting', senderKey, [senderKey], [senderKey]))
+      (yield* willWrite(
+        context,
+        senderDestination,
+        'setting',
+        senderVariableKey,
+        [senderVariableKey],
+        [senderVariableKey]
+      ))
     const senderValues = writeSender ? yield* senderEntries : []
 
     for (const spec of context.secrets) {

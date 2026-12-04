@@ -13,6 +13,7 @@ import {
   type FakeGitHubEnvironment,
   type FakeWorld
 } from '../testing/fake-factory.ts'
+import { isStepVariable } from '../shared/step-variables.ts'
 import { scriptedProcessLayer, type Invocation } from '../testing/scripted-process.ts'
 import { passphraseLayer, temporaryDirectory } from '../testing/temporary.ts'
 import { factoryCommand } from './commands.ts'
@@ -329,7 +330,7 @@ describe('provision factory for a Cloudflare app', () => {
         'platform: cloudflare (alchemy.run.ts); values go to 1Password item acme-dev/acme-app-dev and 1Password item acme-prod/acme-app-prod'
       )
       expect(printed).toContain(
-        'steps: neon, ai-gateway, upstash, resend, reports, secrets, github'
+        'steps: neon, ai-gateway, upstash, resend, reports, shared, secrets, github'
       )
 
       // Alchemy owns Cloudflare, and there is no Vercel project: only AI Gateway keys.
@@ -401,6 +402,12 @@ describe('provision factory for a Cloudflare app', () => {
       expect(development['BETTER_AUTH_SECRET']?.value).not.toBe(
         production['BETTER_AUTH_SECRET']?.value
       )
+      // Every fixed variable a step writes is listed, so `sharedEnv` can refuse it.
+      expect(
+        [...Object.keys(development), ...Object.keys(production)].filter(
+          key => key !== 'BETTER_AUTH_SECRET' && !isStepVariable(key)
+        )
+      ).toEqual([])
       expect(world.onepassword.items.map(entry => entry.item.category)).toEqual([
         'SERVER',
         'SERVER'
@@ -417,6 +424,9 @@ describe('provision factory for a Cloudflare app', () => {
         CLOUDFLARE_API_TOKEN: 'cf-deploy-token',
         CLOUDFLARE_ACCOUNT_ID: 'cf-account'
       })
+      expect([...(environment?.secrets.keys() ?? [])].filter(key => !isStepVariable(key))).toEqual(
+        []
+      )
       expect(world.github.rulesets.map(ruleset => ruleset.body)).toEqual([
         rulesetBody(['static', 'test', 'e2e'])
       ])
@@ -1269,6 +1279,141 @@ const environment = (
 
   return created
 }
+
+/** A Cloudflare app that declares shared variables, and a factory item that holds them. */
+const sharedSetup = (sharedEnv: ReadonlyArray<string>) =>
+  setup({
+    fields: {
+      ...factoryFields,
+      'acme_oauth.ACME_CLIENT_ID': 'acme-client-id-value',
+      'acme_login.acme_client_secret': 'acme-client-secret-value'
+    },
+    provision: {
+      env: devReference,
+      factory: { sharedEnv, github: { requiredChecks: ['static'] } }
+    }
+  })
+
+const sharedSecrets = ['acme-client-id-value', 'acme-client-secret-value']
+
+describe('provision factory for a Cloudflare app: shared values', () => {
+  it.live('writes them to the production item only, concealed, without printing them', () =>
+    Effect.gen(function* () {
+      const { world, invocations, output } = yield* sharedSetup([
+        'ACME_CLIENT_ID',
+        'ACME_CLIENT_SECRET',
+        'ACME_WEBHOOK_SECRET'
+      ])
+
+      const printed = yield* output('--only', 'shared', '--on-existing', 'abort')
+
+      expect(process.exitCode).toBeUndefined()
+      expect(printed).toContain(
+        "manual: add a field labelled ACME_WEBHOOK_SECRET (any section but a provider's) to factory acme's 1Password item, then rerun --only shared"
+      )
+      expect(printed).toContain('write ACME_CLIENT_ID to 1Password item acme-prod/acme-app-prod')
+      expect(printed).toContain(
+        'write ACME_CLIENT_SECRET to 1Password item acme-prod/acme-app-prod'
+      )
+      expect(prod(world)['ACME_CLIENT_ID']).toEqual({
+        value: 'acme-client-id-value',
+        type: 'CONCEALED'
+      })
+      expect(prod(world)['ACME_CLIENT_SECRET']).toEqual({
+        value: 'acme-client-secret-value',
+        type: 'CONCEALED'
+      })
+      expect(prod(world)['ACME_WEBHOOK_SECRET']).toBeUndefined()
+      // Production only: no development item, nothing for provision env to pull.
+      expect(dev(world)).toEqual({})
+      expect(printed).not.toContain('next:')
+
+      const argv = JSON.stringify(invocations.map(invocation => invocation.args))
+      for (const value of sharedSecrets) {
+        expect(argv).not.toContain(value)
+        expect(printed).not.toContain(value)
+      }
+    })
+  )
+
+  it.live('replaces a field the item has only as --on-existing says', () =>
+    Effect.gen(function* () {
+      const { world, output } = yield* sharedSetup(['ACME_CLIENT_ID'])
+      addOpItem(world, 'acme-prod', 'acme-app-prod', { ACME_CLIENT_ID: 'by-hand' })
+
+      const planned = yield* output('--only', 'shared', '--dry-run')
+      expect(planned).toContain(
+        'exists: ACME_CLIENT_ID (1Password item acme-prod/acme-app-prod) (on-existing=ask)'
+      )
+
+      yield* output('--only', 'shared', '--on-existing', 'reuse')
+      expect(process.exitCode).toBeUndefined()
+      expect(prod(world)['ACME_CLIENT_ID']?.value).toBe('by-hand')
+
+      const refused = yield* output('--only', 'shared', '--on-existing', 'abort')
+      expect(process.exitCode).toBe(2)
+      expect(refused).toContain('already exists (--on-existing=abort)')
+      expect(prod(world)['ACME_CLIENT_ID']?.value).toBe('by-hand')
+
+      process.exitCode = undefined
+      yield* output('--only', 'shared', '--on-existing', 'overwrite')
+      expect(process.exitCode).toBeUndefined()
+      expect(prod(world)['ACME_CLIENT_ID']).toEqual({
+        value: 'acme-client-id-value',
+        type: 'CONCEALED'
+      })
+    })
+  )
+
+  it.live('leaves a value an import could not read to a run without the import', () =>
+    Effect.gen(function* () {
+      const { world, output } = yield* sharedSetup(['ACME_CLIENT_ID'])
+      vercelProject(world)
+      world.vercel.envs
+        .get('prj_live')
+        ?.push(vercelRecord('ACME_CLIENT_ID', 'live-client-id', 'sensitive', ['production']))
+
+      const imported = yield* output(
+        '--import-from',
+        'vercel',
+        '--only',
+        'shared',
+        '--on-existing',
+        'reuse'
+      )
+      expect(process.exitCode).toBeUndefined()
+      expect(imported).toContain('skipped ACME_CLIENT_ID in 1Password item acme-prod/acme-app-prod')
+      expect(prod(world)['ACME_CLIENT_ID']).toBeUndefined()
+
+      yield* output('--only', 'shared', '--on-existing', 'reuse')
+      expect(process.exitCode).toBeUndefined()
+      expect(prod(world)['ACME_CLIENT_ID']).toEqual({
+        value: 'acme-client-id-value',
+        type: 'CONCEALED'
+      })
+    })
+  )
+
+  it.live('never writes a value into a text field', () =>
+    Effect.gen(function* () {
+      const { world, output } = yield* sharedSetup(['ACME_CLIENT_ID'])
+      addOpItem(world, 'acme-prod', 'acme-app-prod', { ACME_CLIENT_ID: 'by-hand' })
+      const field = world.onepassword.items[0]?.item.fields.find(
+        entry => entry.label === 'ACME_CLIENT_ID'
+      )
+
+      if (field !== undefined) field.type = 'STRING'
+
+      const printed = yield* output('--only', 'shared', '--on-existing', 'overwrite')
+
+      expect(process.exitCode).toBeUndefined()
+      expect(printed).toContain(
+        'manual: 1Password item acme-prod/acme-app-prod: field ACME_CLIENT_ID is text, but its value is a secret; change the field to concealed by hand'
+      )
+      expect(prod(world)['ACME_CLIENT_ID']).toEqual({ value: 'by-hand', type: 'STRING' })
+    })
+  )
+})
 
 describe('provision factory for a Cloudflare app: what it never does', () => {
   it.live('keeps an existing AUTH_EMAIL_FROM without checking the sender domain', () =>

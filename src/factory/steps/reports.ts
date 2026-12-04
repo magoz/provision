@@ -1,4 +1,5 @@
 import { Console, Effect, Option, Redacted } from 'effect'
+import { reportVariableKeys } from '../../shared/step-variables.ts'
 import type { FactoryContext } from '../context.ts'
 import { delivery, stepDestinations, wouldRunAfterVercel } from '../destination.ts'
 import {
@@ -7,8 +8,6 @@ import {
   revokeReportToken
 } from '../providers/report-receiver.ts'
 import { afterFailedWrite, ensureScopedKey } from '../scoped-key.ts'
-
-export const reportVariableKeys = ['REPORT_RECEIVER_URL', 'REPORT_RECEIVER_TOKEN'] as const
 
 /**
  * One report token per destination from the factory's report receiver (its factory API).

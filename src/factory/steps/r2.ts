@@ -1,4 +1,5 @@
 import { Console, Effect, Option, Redacted } from 'effect'
+import { r2VariableKeys } from '../../shared/step-variables.ts'
 import {
   decide,
   envGroups,
@@ -24,13 +25,6 @@ import {
 } from '../providers/cloudflare.ts'
 import { ensureScopedKey } from '../scoped-key.ts'
 import { listEnvRecords, type EnvRecord } from '../vercel-api.ts'
-
-export const r2VariableKeys = [
-  'R2_API_URL',
-  'R2_ACCESS_KEY_ID',
-  'R2_SECRET_ACCESS_KEY',
-  'R2_BUCKET_NAME'
-] as const
 
 interface BucketTarget {
   readonly bucket: string

@@ -1,11 +1,18 @@
 import type { FactoryStep } from '../shared/repo-config.ts'
 import { defaultDatabaseUrlKeys, sandboxProfileKeys } from '../shared/sandbox-profile.ts'
+import {
+  aiGatewayVariableKey,
+  baselineDatabaseUrlKey,
+  qstashVariableKeys,
+  r2VariableKeys,
+  reportVariableKeys,
+  resendVariableKey,
+  resetConsentKey,
+  senderVariableKey
+} from '../shared/step-variables.ts'
 import { factoryError } from './context.ts'
 import type { FactoryPlatform } from './platform.ts'
-import { r2VariableKeys } from './steps/r2.ts'
-import { reportVariableKeys } from './steps/reports.ts'
 import { specKeys, type SecretSpec } from './steps/secrets.ts'
-import { qstashVariableKeys } from './steps/upstash.ts'
 
 /**
  * Which variables each selected producer writes, per side: pre-production (Vercel Development,
@@ -34,20 +41,24 @@ export interface OutputPlan {
   readonly platform: FactoryPlatform['kind']
   readonly steps: ReadonlyArray<FactoryStep>
   readonly secrets: ReadonlyArray<SecretSpec>
+  /** `provision.factory.sharedEnv`: what the `shared` step writes to production. */
+  readonly sharedEnv: ReadonlyArray<string>
   /** Whether `AUTH_EMAIL_FROM` has a sender (`--email-from` or `resend.sending_domain`). */
   readonly senderKnown: boolean
 }
+
+const sender = `the sender (${senderVariableKey})`
 
 const stepOutputs = (plan: OutputPlan, step: FactoryStep): ReadonlyArray<Output> => {
   const cloudflare = plan.platform === 'cloudflare'
 
   switch (step) {
     case 'vercel':
-      return on(step, 'pre-production', ['ALLOW_E2E_DATABASE_RESET'])
+      return on(step, 'pre-production', [resetConsentKey])
     case 'neon':
       return cloudflare
         ? [
-            ...on(step, 'pre-production', ['BASELINE_DATABASE_URL']),
+            ...on(step, 'pre-production', [baselineDatabaseUrlKey]),
             ...on(step, 'production', ['DATABASE_URL'])
           ]
         : [
@@ -55,25 +66,27 @@ const stepOutputs = (plan: OutputPlan, step: FactoryStep): ReadonlyArray<Output>
             ...on(step, 'production', defaultDatabaseUrlKeys)
           ]
     case 'ai-gateway':
-      return both(step, ['AI_GATEWAY_API_KEY'])
+      return both(step, [aiGatewayVariableKey])
     case 'r2':
       return both(step, r2VariableKeys)
     case 'upstash':
       return both(step, qstashVariableKeys)
     case 'resend':
       return cloudflare
-        ? on(step, 'production', ['RESEND_API_KEY'])
-        : both(step, ['RESEND_API_KEY'])
+        ? on(step, 'production', [resendVariableKey])
+        : both(step, [resendVariableKey])
     case 'reports':
       return both(step, reportVariableKeys)
+    case 'shared':
+      return on(step, 'production', plan.sharedEnv)
     case 'secrets':
       return [
         ...plan.secrets.flatMap(spec => both(`--secret ${spec.name}`, specKeys(spec))),
         ...(!plan.senderKnown
           ? []
           : cloudflare
-            ? on('the sender (AUTH_EMAIL_FROM)', 'production', ['AUTH_EMAIL_FROM'])
-            : both('the sender (AUTH_EMAIL_FROM)', ['AUTH_EMAIL_FROM']))
+            ? on(sender, 'production', [senderVariableKey])
+            : both(sender, [senderVariableKey]))
       ]
     case 'domain':
     case 'github':
