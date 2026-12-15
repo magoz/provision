@@ -157,6 +157,18 @@ describe('decodeCredentials', () => {
           'cf-deploy'
         )
 
+        expect(credentialWarnings(withToken)).toEqual([])
+
+        const reused = yield* decodeCredentials(
+          fields({ ...base, ...deploy, 'deploy.infra_cloudflare_api_token': 'cf-deploy' })
+        )
+        const [warning, ...others] = credentialWarnings(reused)
+        expect(others).toEqual([])
+        expect(warning).toContain(
+          'deploy.infra_cloudflare_api_token is the same token as deploy.cloudflare_api_token'
+        )
+        expect(warning).not.toContain('cf-deploy')
+
         // Alone, it neither completes the section nor makes it partial.
         const alone = yield* decodeCredentials(
           fields({ ...base, 'deploy.infra_cloudflare_api_token': 'cf-infra' })
@@ -719,9 +731,30 @@ describe('provision config add', () => {
           ok: true,
           sections: expect.arrayContaining([
             { section: 'deploy', status: 'complete', missing: [], missingOptional: [] }
-          ])
+          ]),
+          warnings: []
         }
       ])
+
+      // The deploy token in its place: a warning naming the fields, never the value.
+      onePassword.state.item = {
+        ...onePassword.state.item,
+        'deploy.infra_cloudflare_api_token': 'cf-deploy'
+      }
+      const reused = yield* verify
+      expect(reused).toMatchObject([
+        {
+          ok: true,
+          warnings: [
+            expect.stringContaining(
+              'deploy.infra_cloudflare_api_token is the same token as deploy.cloudflare_api_token'
+            )
+          ]
+        }
+      ])
+      expect(JSON.stringify(reused)).not.toContain('cf-deploy')
+      expect(process.exitCode).toBe(1)
+      process.exitCode = undefined
     })
   )
 

@@ -13,6 +13,7 @@ import {
   withTerminal,
   type CloudflarePlatform,
   type FactoryContext,
+  type FactoryError,
   type OnExisting
 } from './context.ts'
 import {
@@ -29,7 +30,7 @@ import { refuseOverlaps } from './outputs.ts'
 import { withRepositoryLock } from './repository-lock.ts'
 import { importFromVercel, importSources, type ImportSource } from './vercel-import.ts'
 import { aiGatewayStep } from './steps/ai-gateway.ts'
-import { cloudflareInfraStep } from './steps/cloudflare-infra.ts'
+import { cloudflareInfraStep, infraRun } from './steps/cloudflare-infra.ts'
 import { domainStep } from './steps/domain.ts'
 import { githubStep } from './steps/github.ts'
 import { neonStep } from './steps/neon.ts'
@@ -410,6 +411,16 @@ export const runFactory = (options: FactoryOptions) =>
           `  steps: ${selected.join(', ')}`
       )
 
+      // Everything the infra step needs is checked before any step (or the import) changes
+      // anything, so a run never stops at it after the steps before it have.
+      if (selected.includes('cloudflare-infra')) {
+        yield* infraRun(base).pipe(
+          Effect.mapError(error =>
+            factoryError(`cloudflare-infra cannot run, so no step ran: ${error.message}`)
+          )
+        )
+      }
+
       // An import runs before the steps, so they find (and keep) what it brought over.
       const context: FactoryContext =
         platform.kind === 'cloudflare' && Option.isSome(options.importFrom)
@@ -424,15 +435,44 @@ export const runFactory = (options: FactoryOptions) =>
       // Every other step needs the Vercel project, so `vercel` runs alone first.
       if (selected.includes('vercel')) yield* runStep('vercel', context)
 
-      // A failing phase lets the next ones run, as a failing step lets the others finish.
-      const results = yield* Effect.forEach(
-        stepPhases(selected.filter(step => step !== 'vercel')),
-        phase =>
-          Effect.forEach(phase, step => runStep(step, context).pipe(Effect.result), {
-            concurrency: 'unbounded'
-          })
-      ).pipe(Effect.map(phases => phases.flat()))
-      const failed = results.flatMap(result => (Result.isFailure(result) ? [result.failure] : []))
+      // A failing phase lets the next ones run, as a failing step lets the others finish, except a
+      // streaming step: `cloudflare-infra` needs what the steps before it create.
+      const failures: Array<{
+        readonly step: FactoryStep
+        readonly error: Effect.Error<StepEffect> | FactoryError
+      }> = []
+
+      for (const phase of stepPhases(selected.filter(step => step !== 'vercel'))) {
+        if (failures.length > 0 && phase.some(step => streamingSteps.includes(step))) {
+          const earlier = failures.map(failure => failure.step).join(', ')
+
+          for (const step of phase) {
+            const error = factoryError(
+              `${step} skipped: it needs the steps before it, and ${earlier} failed; fix that, then rerun`
+            )
+            yield* Console.log(`\n[${step}]\n  ${error.message}`)
+            failures.push({ step, error })
+          }
+
+          continue
+        }
+
+        const results = yield* Effect.forEach(
+          phase,
+          step =>
+            runStep(step, context).pipe(
+              Effect.result,
+              Effect.map(result => ({ step, result }))
+            ),
+          { concurrency: 'unbounded' }
+        )
+
+        for (const { step, result } of results) {
+          if (Result.isFailure(result)) failures.push({ step, error: result.failure })
+        }
+      }
+
+      const failed = failures.map(failure => failure.error)
 
       if (failed.length === 1 && failed[0] !== undefined) return yield* failed[0]
       if (failed.length > 1) {

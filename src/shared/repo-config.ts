@@ -142,6 +142,13 @@ export class RepoConfigError extends Data.TaggedError('RepoConfigError')<{
 
 const ShellCommand = Schema.Trimmed.check(Schema.isNonEmpty())
 
+/**
+ * Shell syntax that would make `provision.factory.infra` more than one simple command (a list, a
+ * pipe, a comment, a substitution, a redirection), so the ` --dry-run` a dry run appends might not
+ * reach the command that deploys.
+ */
+const compoundCommand = /[;&|#`<>\r\n]|\$\(/
+
 const SharedEnvName = Schema.String.check(Schema.isPattern(envVariableName))
 
 export const DevAccountName = Schema.String.check(
@@ -290,6 +297,12 @@ export const parseRepoConfig = (packageJsonText: string) =>
     }
 
     const infra = factory?.infra
+
+    if (infra !== undefined && compoundCommand.test(infra)) {
+      return yield* configError(
+        'package.json "provision.factory.infra" must be one simple command, without ;, &, |, #, `, $(, <, >, or line breaks: a dry run appends --dry-run as its last argument, which must reach the command'
+      )
+    }
 
     if (selected?.includes('cloudflare-infra') === true && infra === undefined) {
       return yield* configError(

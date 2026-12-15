@@ -346,9 +346,23 @@ export type SendingDomain =
 export const sendingDomainProblem =
   'resend.sending_domain must be a bare domain such as mail.example.com, not an address or a sender name (AUTH_EMAIL_FROM is composed from it as noreply@<domain>)'
 
+export const infraTokenProblem =
+  "deploy.infra_cloudflare_api_token is the same token as deploy.cloudflare_api_token, which every app's CI holds; give the cloudflare-infra step a token of its own (the step refuses this one)"
+
 /** Problems in a decoded item that only matter where the value is used (names, never values). */
-export const credentialWarnings = (credentials: FactoryCredentials) =>
-  credentials.resend?.sendingDomain?.kind === 'invalid' ? [sendingDomainProblem] : []
+export const credentialWarnings = (credentials: FactoryCredentials) => {
+  const deploy = credentials.deploy
+  const infraToken = deploy?.infraCloudflareApiToken
+
+  return [
+    ...(credentials.resend?.sendingDomain?.kind === 'invalid' ? [sendingDomainProblem] : []),
+    ...(deploy !== undefined &&
+    infraToken !== undefined &&
+    Redacted.value(infraToken) === Redacted.value(deploy.cloudflareApiToken)
+      ? [infraTokenProblem]
+      : [])
+  ]
+}
 
 /** A lower-case host name such as `mail.example.com`. */
 const sendingDomainPattern = /^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/

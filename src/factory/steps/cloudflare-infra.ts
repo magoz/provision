@@ -1,7 +1,8 @@
-import { Console, Effect, FileSystem, Path, Redacted } from 'effect'
+import { Console, Effect, FileSystem, Option, Path, Redacted } from 'effect'
 import { inherit, type ProcessError } from '../../shared/process.ts'
 import { serviceAccountTokenVariable } from '../../shared/service-account.ts'
 import { factoryError, type FactoryContext } from '../context.ts'
+import { describeItem, readDeliveryItem } from '../delivery-items.ts'
 
 /**
  * The shell the command runs in: POSIX `sh -c`, never the operator's login shell, whose profile
@@ -11,15 +12,41 @@ export const infraShell = '/bin/sh'
 
 /**
  * Inherited variables the command never sees: they are removed from its environment before the
- * factory's values are set, so it never deploys with what the operator's shell holds
- * (`ALCHEMY_PROFILE` would make Alchemy prefer a stored login over the token).
+ * factory's values are set, so it never deploys or reaches 1Password with what the operator's
+ * shell holds: other Cloudflare credentials (a global API key and its email, the legacy
+ * `CF_API_TOKEN`), a 1Password Connect server, and `ALCHEMY_PROFILE` (which would make Alchemy
+ * prefer a stored login over the token).
  */
 export const infraClearedVariables = [
   'CLOUDFLARE_API_TOKEN',
   'CLOUDFLARE_ACCOUNT_ID',
+  'CLOUDFLARE_API_KEY',
+  'CLOUDFLARE_EMAIL',
+  'CLOUDFLARE_ACCOUNT_EMAIL',
+  'CF_API_TOKEN',
   serviceAccountTokenVariable,
+  'OP_CONNECT_HOST',
+  'OP_CONNECT_TOKEN',
   'ALCHEMY_PROFILE'
 ] as const
+
+/**
+ * Whether a `NODE_DEBUG` value turns on Node's `child_process` debug log, which prints every
+ * spawn's options, its environment included: a comma-separated list of sections, compared
+ * case-insensitively, `*` matching anything (as Node's `debuglog` reads it). Entries are trimmed,
+ * which Node does not do, so a doubtful value counts as on.
+ */
+export const nodeDebugLogsChildProcess = (value: string | undefined) =>
+  (value ?? '')
+    .split(',')
+    .map(entry => entry.trim())
+    .filter(entry => entry !== '')
+    .some(entry =>
+      new RegExp(
+        `^${entry.replace(/[|\\{}()[\]^$+?.]/g, '\\$&').replaceAll('*', '.*')}$`,
+        'i'
+      ).test('child_process')
+    )
 
 /** One run of the app's infrastructure command; values stay redacted until the child gets them. */
 export interface InfraRun {
@@ -37,10 +64,12 @@ const rerun = 'then rerun --only cloudflare-infra'
  * What the `cloudflare-infra` step runs, or why it cannot: the repository's command, from the
  * checkout root, with the factory's Cloudflare infrastructure token and account and its own
  * 1Password service-account token (the one that writes the delivery items, so the command can
- * write the keys it mints into them). Refused before anything runs: a Vercel app, a repository
- * without `provision.factory.infra`, a factory item without the token (or with the deploy token in
- * its place), a run that does not use the factory's stored token, and a checkout without
- * `node_modules`.
+ * write the keys it mints into them). Refused: a Vercel app, a repository without
+ * `provision.factory.infra`, a factory item without a cloudflare section or the token (or with the
+ * deploy token in its place), a run that does not use the factory's stored token, a checkout
+ * without `node_modules`, and Node's `child_process` debug log (`NODE_DEBUG`), which would print
+ * the values. `provision factory` checks this before any step runs (so no step changes anything
+ * when the infra step would refuse), and the step again.
  */
 export const infraRun = (context: FactoryContext) =>
   Effect.gen(function* () {
@@ -73,13 +102,13 @@ export const infraRun = (context: FactoryContext) =>
 
     if (token === undefined) {
       return yield* factoryError(
-        `factory ${factory}'s item has no deploy.infra_cloudflare_api_token (a Cloudflare token that may manage the account's API tokens; never deploy.cloudflare_api_token); fill it, check it with provision config verify ${factory}, ${rerun}`
+        `factory ${factory}'s item has no deploy.infra_cloudflare_api_token (a Cloudflare token that may manage the account's API tokens; never deploy.cloudflare_api_token); fill it, check it with provision config verify ${factory}, then rerun`
       )
     }
 
     if (Redacted.value(token) === Redacted.value(platform.deploy.cloudflareApiToken)) {
       return yield* factoryError(
-        `factory ${factory}'s deploy.infra_cloudflare_api_token is its deploy token (deploy.cloudflare_api_token, which every app's CI holds); give the cloudflare-infra step a token of its own, ${rerun}`
+        `factory ${factory}'s deploy.infra_cloudflare_api_token is its deploy token (deploy.cloudflare_api_token, which every app's CI holds); give the cloudflare-infra step a token of its own, then rerun`
       )
     }
 
@@ -88,8 +117,8 @@ export const infraRun = (context: FactoryContext) =>
     if (auth.kind !== 'credential') {
       return yield* factoryError(
         auth.kind === 'environment'
-          ? `the cloudflare-infra step gives the command factory ${factory}'s stored 1Password service-account token, but this run uses OP_SERVICE_ACCOUNT_TOKEN from the environment; unset it, ${rerun}`
-          : `the cloudflare-infra step gives the command factory ${factory}'s stored 1Password service-account token, and none is stored; store one that writes the delivery vaults with provision config op-token set --factory ${factory}, ${rerun}`
+          ? `the cloudflare-infra step gives the command factory ${factory}'s stored 1Password service-account token, but this run uses OP_SERVICE_ACCOUNT_TOKEN from the environment; unset it, then rerun`
+          : `the cloudflare-infra step gives the command factory ${factory}'s stored 1Password service-account token, and none is stored; store one that writes the delivery vaults with provision config op-token set --factory ${factory}, then rerun`
       )
     }
 
@@ -100,7 +129,13 @@ export const infraRun = (context: FactoryContext) =>
 
     if (!installed) {
       return yield* factoryError(
-        `${root} has no node_modules: install its dependencies first (provision env --repo ${root}, or pnpm install), ${rerun}`
+        `${root} has no node_modules: install its dependencies first (provision env --repo ${root}, or pnpm install), then rerun`
+      )
+    }
+
+    if (nodeDebugLogsChildProcess(process.env['NODE_DEBUG'])) {
+      return yield* factoryError(
+        "NODE_DEBUG turns on Node's child_process debug log, which would print the cloudflare-infra command's environment (its tokens); unset NODE_DEBUG (or leave child_process out of it), then rerun"
       )
     }
 
@@ -137,6 +172,20 @@ const describeFailure = (command: string, error: ProcessError) => {
 export const cloudflareInfraStep = (context: FactoryContext) =>
   Effect.gen(function* () {
     const run = yield* infraRun(context)
+
+    // The command writes into both items; the steps before it create them. A dry run plans
+    // without them.
+    if (!context.dryRun && context.platform.kind === 'cloudflare') {
+      const { writer, items } = context.platform
+
+      for (const target of [items.development, items.production]) {
+        if (Option.isNone(yield* readDeliveryItem(writer, target.location))) {
+          return yield* factoryError(
+            `${describeItem(target.location)} does not exist, and the infrastructure command writes into it: run the full provision factory first (its earlier steps create the items), ${rerun}`
+          )
+        }
+      }
+    }
 
     yield* Console.log(
       `  ${context.dryRun ? 'planning' : 'running'}: ${run.command} (in ${run.cwd}, with CLOUDFLARE_API_TOKEN from deploy.infra_cloudflare_api_token, CLOUDFLARE_ACCOUNT_ID from cloudflare.account_id, and the factory's ${serviceAccountTokenVariable})`

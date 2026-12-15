@@ -121,6 +121,33 @@ describe('parseRepoConfig', () => {
     })
   )
 
+  it.effect('takes factory.infra only as one simple command, so --dry-run reaches it', () =>
+    Effect.gen(function* () {
+      for (const infra of [
+        'pnpm cf:infra; pnpm deploy',
+        'pnpm cf:infra && pnpm deploy',
+        'pnpm cf:infra & pnpm deploy',
+        'pnpm cf:infra | tee log',
+        'pnpm cf:infra #',
+        'pnpm cf:infra\npnpm deploy',
+        'pnpm cf:infra\rpnpm deploy',
+        'pnpm `echo cf:infra`',
+        'pnpm $(echo cf:infra)',
+        'pnpm cf:infra > log',
+        'pnpm cf:infra < input'
+      ]) {
+        expect(yield* failureMessage(packageJson({ provision: { factory: { infra } } }))).toBe(
+          'package.json "provision.factory.infra" must be one simple command, without ;, &, |, #, `, $(, <, >, or line breaks: a dry run appends --dry-run as its last argument, which must reach the command'
+        )
+      }
+
+      for (const infra of ['pnpm cf:infra', 'pnpm --filter infra run deploy', 'env A=1 pnpm x']) {
+        const config = yield* parseRepoConfig(packageJson({ provision: { factory: { infra } } }))
+        expect(config.factory.infra).toBe(infra)
+      }
+    })
+  )
+
   it.effect('requires factory.infra for the cloudflare-infra step, and the step for it', () =>
     Effect.gen(function* () {
       expect(
