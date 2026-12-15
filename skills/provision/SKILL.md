@@ -15,7 +15,7 @@ description: Use the provision CLI to make a checkout or worktree runnable (depe
 
 Run `provision <mode> --help` for every flag. The repository's root `package.json` `provision` key
 configures it (`appDir`, `platform`, `env`, `setup`, `teardown`, `factory.steps`,
-`factory.sharedEnv`, `factory.github.requiredChecks`).
+`factory.sharedEnv`, `factory.github.requiredChecks`, `factory.infra`).
 
 ## What you may run, and what only the human may run
 
@@ -62,7 +62,7 @@ env files keep whatever database Vercel provides; prefer `--database` for anythi
 
 - **Platform**: the summary's `platform:` line says how the app was classified: `vercel`,
   `cloudflare`, or `none`. Vercel evidence (`provision.appDir`/`factory`, unless `factory` has
-  `github` config or step; `vercel.json`; a Vercel link in any checkout) wins over Cloudflare marker files at the app root (`alchemy.run.ts`,
+  `github` or `infra` config, or the `github` or `cloudflare-infra` step; `vercel.json`; a Vercel link in any checkout) wins over Cloudflare marker files at the app root (`alchemy.run.ts`,
   `wrangler.toml`/`.json`/`.jsonc`), except an untracked `vercel.json`, which yields to a marker;
   `package.json` `provision.platform` overrides both. A
   `notice:` naming both means the app is mid-migration: ask the human which platform it deploys
@@ -336,8 +336,8 @@ or `--only shared --on-existing reuse` after the human adds a shared value's fie
 ### Cloudflare apps
 
 The factory detects a Cloudflare app like `provision env` does (`platform:` line). It runs `neon`,
-`ai-gateway`, `upstash`, `resend`, `reports`, `shared`, `secrets`, and `github` (no `--domain`
-needed); `vercel`, `r2` (apps use Alchemy's R2 binding), and `domain` fail, since Alchemy owns
+`ai-gateway`, `upstash`, `resend`, `reports`, `shared`, `secrets`, `cloudflare-infra` (only when
+`package.json` declares `provision.factory.infra`), and `github` (no `--domain` needed); `vercel`, `r2` (apps use Alchemy's R2 binding), and `domain` fail, since Alchemy owns
 everything on Cloudflare. Values go to 1Password items instead of Vercel: `<dev_vault>/<repo>-dev`
 (what `provision env` pulls: `BASELINE_DATABASE_URL`, `AI_GATEWAY_API_KEY` of `<repo>-dev`,
 development secrets, QStash, reports) and `<prod_vault>/<repo>-prod` (what Alchemy deploys with:
@@ -358,6 +358,13 @@ the factory item's `deploy` section.
   deploy secrets are withheld` names what to change (by hand, or `--on-existing overwrite`, which
   keeps reviewers and wait timers but never removes other branch policies). A `manual:` line about
   rulesets (HTTP 403) means the plan lacks them: relay what to set by hand.
+- `cloudflare-infra` runs the app's own idempotent infrastructure command
+  (`provision.factory.infra`, e.g. `"pnpm cf:infra"`: R2 buckets and bucket-scoped tokens) from the
+  checkout root, alone after the other steps and before `github`, its output streamed (`--dry-run`
+  appends ` --dry-run`). It needs the factory item's optional `deploy.infra_cloudflare_api_token`,
+  the factory's stored service-account token (not an exported `OP_SERVICE_ACCOUNT_TOKEN`), and an
+  installed checkout (`node_modules`; run `provision env` first). On a non-zero exit, read what the
+  command printed, fix it, and have the human rerun `--only cloudflare-infra`.
 - `two producers would write the same variable` (for example `--secret RESEND_API_KEY` with the
   `resend` step): drop the `--secret`. `resend.sending_domain must be a bare domain`: the human
   fixes the factory item field (`mail.acme.com`, not an address).
