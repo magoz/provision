@@ -62,11 +62,11 @@ env files keep whatever database Vercel provides; prefer `--database` for anythi
 
 - **Platform**: the summary's `platform:` line says how the app was classified: `vercel`,
   `cloudflare`, or `none`. Vercel evidence (`provision.appDir`/`factory`, unless `factory` has
-  `github` or `infra` config, or the `github` or `cloudflare-infra` step; `vercel.json`; a Vercel link in any checkout) wins over Cloudflare marker files at the app root (`alchemy.run.ts`,
+  `github` or `infra` config, or the `github` or `cloudflare-infra` step; `vercel.json`; a Vercel
+  link in any checkout) wins over Cloudflare marker files at the app root (`alchemy.run.ts`,
   `wrangler.toml`/`.json`/`.jsonc`), except an untracked `vercel.json`, which yields to a marker;
-  `package.json` `provision.platform` overrides both. A
-  `notice:` naming both means the app is mid-migration: ask the human which platform it deploys
-  to before suggesting `"platform"`.
+  `package.json` `provision.platform` overrides both. A `notice:` naming both means the app is
+  mid-migration: ask the human which platform it deploys to before suggesting `"platform"`.
 - **Cloudflare app**: dependencies, development values (`provision.env`, below), and
   `provision.setup`. No Vercel link or pull, no Neon leases: `--database` is ignored
   (informational line, exit 0) because deployed secrets come from the deploy tooling and
@@ -337,13 +337,14 @@ or `--only shared --on-existing reuse` after the human adds a shared value's fie
 
 The factory detects a Cloudflare app like `provision env` does (`platform:` line). It runs `neon`,
 `ai-gateway`, `upstash`, `resend`, `reports`, `shared`, `secrets`, `cloudflare-infra` (only when
-`package.json` declares `provision.factory.infra`), and `github` (no `--domain` needed); `vercel`, `r2` (apps use Alchemy's R2 binding), and `domain` fail, since Alchemy owns
-everything on Cloudflare. Values go to 1Password items instead of Vercel: `<dev_vault>/<repo>-dev`
-(what `provision env` pulls: `BASELINE_DATABASE_URL`, `AI_GATEWAY_API_KEY` of `<repo>-dev`,
-development secrets, QStash, reports) and `<prod_vault>/<repo>-prod` (what Alchemy deploys with:
-`DATABASE_URL` (Neon's direct URL), `AI_GATEWAY_API_KEY` of `<repo>`, `RESEND_API_KEY`,
-`AUTH_EMAIL_FROM`, production secrets, `sharedEnv` values, QStash, reports). The vaults come from
-the factory item's `deploy` section.
+`package.json` declares `provision.factory.infra`), and `github` (no `--domain` needed); `vercel`,
+`r2` (apps use Alchemy's R2 binding), and `domain` fail, since Alchemy owns everything on
+Cloudflare. Values go to 1Password items instead of Vercel: `<dev_vault>/<repo>-dev` (what
+`provision env` pulls: `BASELINE_DATABASE_URL`, `AI_GATEWAY_API_KEY` of `<repo>-dev`, development
+secrets, QStash, reports) and `<prod_vault>/<repo>-prod` (what Alchemy deploys with: `DATABASE_URL`
+(Neon's direct URL), `AI_GATEWAY_API_KEY` of `<repo>`, `RESEND_API_KEY`, `AUTH_EMAIL_FROM`,
+production secrets, `sharedEnv` values, QStash, reports). The vaults come from the factory item's
+`deploy` section.
 
 - Read the code as above, but compare with the two items (the human checks field names in
   1Password; you never read them) instead of `vercel env ls`. Third-party keys and plain settings
@@ -361,10 +362,18 @@ the factory item's `deploy` section.
 - `cloudflare-infra` runs the app's own idempotent infrastructure command
   (`provision.factory.infra`, e.g. `"pnpm cf:infra"`: R2 buckets and bucket-scoped tokens) from the
   checkout root, alone after the other steps and before `github`, its output streamed (`--dry-run`
-  appends ` --dry-run`). It needs the factory item's optional `deploy.infra_cloudflare_api_token`,
-  the factory's stored service-account token (not an exported `OP_SERVICE_ACCOUNT_TOKEN`), and an
-  installed checkout (`node_modules`; run `provision env` first). On a non-zero exit, read what the
-  command printed, fix it, and have the human rerun `--only cloudflare-infra`.
+  appends ` --dry-run` as the last argument, so `infra` must be one simple command: no `;`, `&`,
+  `|`, `#`, backticks, `$(`, `<`, `>`, or line breaks). It needs the factory item's optional
+  `deploy.infra_cloudflare_api_token`: an account-owned Cloudflare token that may manage the
+  account's API tokens (Account API Tokens Edit, plus Workers R2 Storage Edit and whatever the
+  stack needs), never the CI deploy token `deploy.cloudflare_api_token` (the step refuses it,
+  `config verify` warns). It also needs the factory's stored service-account token (not an exported
+  `OP_SERVICE_ACCOUNT_TOKEN`), an installed checkout (`node_modules`; run `provision env` first),
+  and no `NODE_DEBUG` selecting `child_process`; all checked before any step runs. A real run
+  also needs both items to exist (the earlier steps create them), and the step is skipped when an
+  earlier step failed. On a non-zero exit, read what the command printed, fix it, and have the
+  human rerun `--only cloudflare-infra`. The command gets the factory's service-account token:
+  suggest `infra` only in repositories trusted with the factory's admin keys.
 - `two producers would write the same variable` (for example `--secret RESEND_API_KEY` with the
   `resend` step): drop the `--secret`. `resend.sending_domain must be a bare domain`: the human
   fixes the factory item field (`mail.acme.com`, not an address).

@@ -209,7 +209,7 @@ section holds [shared values](#shared-values).
 | `github`          | `owner`                                                                                                              | factory selection, checks                                                                   |
 | `vercel`          | `team_id` (`team_…`)                                                                                                 | every step                                                                                  |
 | `neon`            | `api_key`, `org_id`                                                                                                  | `neon`                                                                                      |
-| `cloudflare`      | `api_token`, `account_id`                                                                                            | `r2`; `github` (`account_id`)                                                               |
+| `cloudflare`      | `api_token`, `account_id`                                                                                            | `r2`; `github`, `cloudflare-infra` (`account_id`)                                           |
 | `upstash`         | `email`, `api_key`                                                                                                   | `upstash`                                                                                   |
 | `resend`          | `api_key`; optional `sending_domain`                                                                                 | `resend`, `secrets`                                                                         |
 | `report_receiver` | `url`, `factory_key`                                                                                                 | `reports`                                                                                   |
@@ -407,8 +407,9 @@ yet, is a **Vercel app** and runs every step but `cloudflare-infra` and `github`
 - **Order.** `vercel` runs first; the other steps then run concurrently. Each step prints one block
   when it finishes, and a failing step lets the others finish before the run fails.
   `cloudflare-infra` runs alone, with its output streamed as it comes: it starts once the steps
-  before it (in the order `--only` lists them) have finished, so the items they create exist and
-  none of them writes an item while its command may, and `github` starts after it.
+  before it have finished, so the items they create exist and none of them writes an item while
+  its command may, and `github` starts after it. If one of those steps failed, it is skipped (and
+  fails, naming the step).
 - **Locks.** A run that changes anything (not a dry run) holds two locks from before its first read
   until its last write, rotations included: the checkout's lock (the one `provision env` and
   `retire` use; see [Stale lock](#provision-retire)) and a lock for the GitHub repository, under
@@ -553,23 +554,40 @@ Some Cloudflare resources are the app's own infrastructure rather than its deplo
 bucket-scoped R2 API tokens, for example, whose keys the app reads at runtime. The app's repository
 owns them in its own stack (an Alchemy "infra" stack) behind one idempotent command, declared as
 `provision.factory.infra` (for example `"pnpm cf:infra"`). The `cloudflare-infra` step runs it
-unattended, so `provision factory` provisions the whole product:
+unattended, so `provision factory` provisions the whole product. Apps that declare
+`factory.infra` need `provision` 0.13.0 or later: older versions reject the unknown key (in
+`provision env` too).
+
+**Trust.** The factory's service-account token handed to the command can read the factory vault
+(its admin keys) and write every product's items, so declare `infra` only in repositories you
+trust with the factory's admin keys.
 
 - **How.** `/bin/sh -c '<infra>'` from the checkout root (`--checkout`), never your login shell,
   whose profile could set the variables below back. Its stdin is closed and its output streams to
-  the terminal under `[cloudflare-infra]`. `--dry-run` runs `<infra> --dry-run`, so the command
-  plans instead of deploying. A non-zero exit fails the step (`… exited with N (its output is
-  above)`); the other steps keep their results, and `--only cloudflare-infra` reruns it.
+  the terminal under `[cloudflare-infra]`. `--dry-run` runs `<infra> --dry-run`: ` --dry-run` is
+  appended as the last argument, so the command plans instead of deploying. That is why `infra` must
+  be one simple command: `;`, `&`, `|`, `#`, backticks, `$(`, `<`, `>`, and line breaks are rejected
+  in `package.json`. A non-zero exit fails the step (`… exited with N`, its output above); the other
+  steps keep their results, and `--only cloudflare-infra` reruns it.
 - **Environment.** Yours, without any `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`,
-  `OP_SERVICE_ACCOUNT_TOKEN`, or `ALCHEMY_PROFILE` it holds, then: `CLOUDFLARE_API_TOKEN` from
-  `deploy.infra_cloudflare_api_token`, `CLOUDFLARE_ACCOUNT_ID` from `cloudflare.account_id`, and
-  `OP_SERVICE_ACCOUNT_TOKEN`, the factory's stored service-account token (the one that writes the
-  delivery items), so the command can write the keys it mints into `<repo>-dev` and `<repo>-prod`
-  itself. These values go to the command only: never into its arguments, never printed.
-- **Refused before it runs**, with what to fix: no `deploy.infra_cloudflare_api_token` (or the
-  deploy token in its place), a run that does not use the factory's stored token (an exported
-  `OP_SERVICE_ACCOUNT_TOKEN`, or an `op` session), or a checkout without `node_modules`. The step
-  installs nothing: run `provision env --repo <checkout>` (or the package manager's install) first.
+  `CLOUDFLARE_API_KEY`, `CLOUDFLARE_EMAIL`, `CLOUDFLARE_ACCOUNT_EMAIL`, `CF_API_TOKEN`,
+  `OP_SERVICE_ACCOUNT_TOKEN`, `OP_CONNECT_HOST`, `OP_CONNECT_TOKEN`, or `ALCHEMY_PROFILE` it holds,
+  then: `CLOUDFLARE_API_TOKEN` from `deploy.infra_cloudflare_api_token`, `CLOUDFLARE_ACCOUNT_ID`
+  from `cloudflare.account_id`, and `OP_SERVICE_ACCOUNT_TOKEN`, the factory's stored
+  service-account token (the one that writes the delivery items), so the command can write the
+  keys it mints into `<repo>-dev` and `<repo>-prod` itself. These values go to the command only:
+  never into its arguments, never printed.
+- **Refused before any step runs** (checked up front whenever the step is selected, so the steps
+  before it never change anything only for it to refuse), with what to fix: no `cloudflare`
+  section, no `deploy.infra_cloudflare_api_token` (or the deploy token in its place, which
+  `config verify` also warns about), a run that does not use the factory's stored token (an
+  exported `OP_SERVICE_ACCOUNT_TOKEN`, or an `op` session), a checkout without `node_modules`, or
+  `NODE_DEBUG` selecting `child_process` (`child_process`, `*`, `child*`, in any case or list),
+  whose debug log would print the command's environment. The step installs nothing: run
+  `provision env --repo <checkout>` (or the package manager's install) first.
+- **Refused right before it runs** (not in a dry run, which plans without them): a development or
+  production item that does not exist yet. The steps before it create them; run the full
+  `provision factory` first.
 - **What it writes** is the app's business: `provision` does not know the names, so its overlap
   check does not cover them, and the step leaves no `next:` line. Refresh a checkout's `.env.local`
   with `provision env` if the command changed the development item.
@@ -1324,6 +1342,8 @@ detects (older versions lack the field and only know Vercel apps), and `retireRe
 | `--only github: for Cloudflare apps only`                           | the checkout was detected as a Vercel app; declare `"platform": "cloudflare"` if it is not                          |
 | `… has no deploy.infra_cloudflare_api_token`                        | fill that field of the factory item (see Item fields), then rerun `--only cloudflare-infra`                         |
 | `… has no node_modules: install its dependencies first`             | `provision env --repo <checkout>` (or the package manager's install), then rerun `--only cloudflare-infra`          |
+| `NODE_DEBUG turns on Node's child_process debug log …`              | unset `NODE_DEBUG` (or leave `child_process` out of it), then rerun                                                 |
+| `1Password item … does not exist, and the infrastructure command …` | run the full `provision factory` (its earlier steps create the items), then rerun `--only cloudflare-infra`         |
 | `cloudflare-infra` `… exited with N (its output is above)`          | fix what the app's command printed, then rerun `--only cloudflare-infra`; the other steps already ran               |
 | `Cloudflare apps need the deploy section …`                         | fill the factory item's `deploy` fields, then `provision config verify <name>`                                      |
 | `cannot create 1Password item …` / `cannot write 1Password item …`  | give the factory's service account read and write on that vault (see Cloudflare apps), then `config op-token set`   |

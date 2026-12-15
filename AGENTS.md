@@ -46,7 +46,10 @@ skills/provision/   agent skill shipped with the package (`npx skills add magoz/
   credentials, storage locations, or lock ownership go through services (`DevHost` for the
   development-token auth, `DbEnvironment` for `provision db`, `LockHost` for the checkout lock),
   so those tests are host-independent. Not yet routed, and read from `process` directly: `$SHELL`
-  for setup and teardown, TTY detection, coding-agent detection, and the config home
+  for setup and teardown (the factory's `cloudflare-infra` step deliberately runs a fixed
+  `/bin/sh -c` with its credential variables cleared instead, so no shell profile can set them
+  back), `NODE_DEBUG` (that step refuses Node's `child_process` debug log), TTY detection,
+  coding-agent detection, and the config home
   (`src/testing/setup.ts` clears agent variables; scripted processes ignore the shell). New
   host-dependent behavior goes through a service.
 - Every mutation of a checkout (`env`, `retire`, standalone `db create`, a link reuse, a `factory`
