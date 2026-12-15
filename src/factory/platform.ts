@@ -16,18 +16,25 @@ export type FactoryPlatform =
   | { readonly kind: 'cloudflare'; readonly evidence: string }
 
 /** Steps only one platform runs; every other step runs on both. */
-const cloudflareOnlySteps: ReadonlyArray<FactoryStep> = ['github']
+const cloudflareOnlySteps: ReadonlyArray<FactoryStep> = ['cloudflare-infra', 'github']
 
 /** Alchemy owns a Cloudflare app's Cloudflare resources (R2 through its binding, domains). */
 const vercelOnlySteps: ReadonlyArray<FactoryStep> = ['vercel', 'r2', 'domain']
 
-/** The steps a platform runs, in canonical order: its default when none are declared. */
+/** The steps a platform can run, in canonical order. */
 export const platformSteps = (platform: FactoryPlatform['kind']) =>
   factorySteps.filter(step =>
     platform === 'cloudflare'
       ? !vercelOnlySteps.includes(step)
       : !cloudflareOnlySteps.includes(step)
   )
+
+/**
+ * A repository's steps when it declares none: its platform's, except `cloudflare-infra` unless it
+ * declares the command that step runs (`provision.factory.infra`).
+ */
+export const defaultSteps = (platform: FactoryPlatform['kind'], infra: string | undefined) =>
+  platformSteps(platform).filter(step => step !== 'cloudflare-infra' || infra !== undefined)
 
 const notForPlatform = (platform: FactoryPlatform['kind']) =>
   platform === 'cloudflare'
@@ -62,16 +69,18 @@ const isFactoryStep = (value: string): value is FactoryStep =>
   factorySteps.some(step => step === value)
 
 /**
- * The steps to run: `--only` narrows the repository's steps (`provision.factory.steps`, else the
- * platform's); execution order is always the canonical order. A step of the other platform fails,
- * declared or requested, before anything is read.
+ * The steps to run: `--only` narrows the repository's steps (`provision.factory.steps`, else
+ * {@link defaultSteps}); execution order is always the canonical order. A step of the other
+ * platform fails, declared or requested, before anything is read, and so does
+ * `provision.factory.infra` on a Vercel app.
  */
 export const selectSteps = (
   platform: FactoryPlatform['kind'],
-  declared: ReadonlyArray<FactoryStep> | undefined,
+  factory: Pick<RepoConfig['factory'], 'steps' | 'infra'>,
   only: Option.Option<string>
 ) =>
   Effect.gen(function* () {
+    const declared = factory.steps
     const available = platformSteps(platform)
     const foreign = (steps: ReadonlyArray<FactoryStep>) =>
       steps.filter(step => !available.includes(step))
@@ -83,7 +92,13 @@ export const selectSteps = (
       )
     }
 
-    const configured = declared ?? available
+    if (factory.infra !== undefined && !available.includes('cloudflare-infra')) {
+      return yield* factoryError(
+        `package.json provision.factory.infra (the cloudflare-infra step's command) is ${notForPlatform(platform)}`
+      )
+    }
+
+    const configured = declared ?? defaultSteps(platform, factory.infra)
 
     if (Option.isNone(only)) return configured
 
@@ -104,6 +119,12 @@ export const selectSteps = (
     if (requestedForeign.length > 0) {
       return yield* factoryError(
         `--only ${requestedForeign.join(', ')}: ${notForPlatform(platform)}`
+      )
+    }
+
+    if (requested.includes('cloudflare-infra') && factory.infra === undefined) {
+      return yield* factoryError(
+        '--only cloudflare-infra: the step runs package.json provision.factory.infra, which this repository does not declare'
       )
     }
 

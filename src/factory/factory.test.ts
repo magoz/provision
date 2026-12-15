@@ -14,7 +14,7 @@ import {
 import { isStepVariable } from '../shared/step-variables.ts'
 import { scriptedProcessLayer, type Invocation } from '../testing/scripted-process.ts'
 import { passphraseLayer, temporaryDirectory } from '../testing/temporary.ts'
-import { factoryCommand } from './commands.ts'
+import { factoryCommand, stepPhases } from './commands.ts'
 import { ManualStep } from './manual-step.ts'
 import { platformSteps, selectSteps } from './platform.ts'
 import { overlappingOutputs } from './outputs.ts'
@@ -1889,11 +1889,13 @@ describe('overlappingOutputs', () => {
 
 describe('selectSteps', () => {
   const all = ['vercel', 'neon', 'r2', 'secrets'] as const
+  const declared = { steps: all, infra: undefined }
+  const undeclared = { steps: undefined, infra: undefined }
 
   it.effect('keeps the canonical order and the repository subset', () =>
     Effect.gen(function* () {
-      expect(yield* selectSteps('vercel', all, Option.none())).toEqual(all)
-      expect(yield* selectSteps('vercel', all, Option.some('secrets, vercel'))).toEqual([
+      expect(yield* selectSteps('vercel', declared, Option.none())).toEqual(all)
+      expect(yield* selectSteps('vercel', declared, Option.some('secrets, vercel'))).toEqual([
         'vercel',
         'secrets'
       ])
@@ -1903,21 +1905,21 @@ describe('selectSteps', () => {
   it.effect('rejects unknown and undeclared steps', () =>
     Effect.gen(function* () {
       expect(
-        (yield* selectSteps('vercel', all, Option.some('aws')).pipe(Effect.flip)).message
+        (yield* selectSteps('vercel', declared, Option.some('aws')).pipe(Effect.flip)).message
       ).toContain('unknown: aws')
       expect(
-        (yield* selectSteps('vercel', all, Option.some('upstash')).pipe(Effect.flip)).message
+        (yield* selectSteps('vercel', declared, Option.some('upstash')).pipe(Effect.flip)).message
       ).toContain('does not declare')
     })
   )
 
   it.effect("defaults to the platform's steps", () =>
     Effect.gen(function* () {
-      expect(yield* selectSteps('vercel', undefined, Option.none())).toEqual(
+      expect(yield* selectSteps('vercel', undeclared, Option.none())).toEqual(
         platformSteps('vercel')
       )
       expect(platformSteps('vercel')).not.toContain('github')
-      expect(yield* selectSteps('cloudflare', undefined, Option.none())).toEqual([
+      expect(yield* selectSteps('cloudflare', undeclared, Option.none())).toEqual([
         'neon',
         'ai-gateway',
         'upstash',
@@ -1933,7 +1935,7 @@ describe('selectSteps', () => {
   it.effect("refuses the other platform's steps, requested or declared", () =>
     Effect.gen(function* () {
       for (const step of ['vercel', 'r2', 'domain']) {
-        const error = yield* selectSteps('cloudflare', undefined, Option.some(step)).pipe(
+        const error = yield* selectSteps('cloudflare', undeclared, Option.some(step)).pipe(
           Effect.flip
         )
         expect(error.message).toBe(
@@ -1941,17 +1943,84 @@ describe('selectSteps', () => {
         )
       }
 
-      const declared = yield* selectSteps('cloudflare', ['neon', 'r2'], Option.none()).pipe(
-        Effect.flip
-      )
-      expect(declared.message).toContain(
-        'provision.factory.steps lists r2, not for Cloudflare apps'
-      )
+      const listed = yield* selectSteps(
+        'cloudflare',
+        { steps: ['neon', 'r2'], infra: undefined },
+        Option.none()
+      ).pipe(Effect.flip)
+      expect(listed.message).toContain('provision.factory.steps lists r2, not for Cloudflare apps')
 
-      const github = yield* selectSteps('vercel', undefined, Option.some('github')).pipe(
+      const github = yield* selectSteps('vercel', undeclared, Option.some('github')).pipe(
         Effect.flip
       )
       expect(github.message).toContain('--only github: for Cloudflare apps only')
+
+      const infra = yield* selectSteps(
+        'vercel',
+        { steps: undefined, infra: 'pnpm cf:infra' },
+        Option.none()
+      ).pipe(Effect.flip)
+      expect(infra.message).toContain(
+        "provision.factory.infra (the cloudflare-infra step's command) is for Cloudflare apps only"
+      )
     })
   )
+
+  it.effect('runs cloudflare-infra by default only when the repository declares its command', () =>
+    Effect.gen(function* () {
+      const withInfra = { steps: undefined, infra: 'pnpm cf:infra' }
+
+      expect(yield* selectSteps('cloudflare', undeclared, Option.none())).not.toContain(
+        'cloudflare-infra'
+      )
+      expect(yield* selectSteps('cloudflare', withInfra, Option.none())).toEqual([
+        'neon',
+        'ai-gateway',
+        'upstash',
+        'resend',
+        'reports',
+        'shared',
+        'secrets',
+        'cloudflare-infra',
+        'github'
+      ])
+      expect(yield* selectSteps('cloudflare', withInfra, Option.some('cloudflare-infra'))).toEqual([
+        'cloudflare-infra'
+      ])
+      expect(
+        yield* selectSteps(
+          'cloudflare',
+          { steps: ['secrets', 'cloudflare-infra'], infra: 'pnpm cf:infra' },
+          Option.some('cloudflare-infra,secrets')
+        )
+      ).toEqual(['secrets', 'cloudflare-infra'])
+
+      const missing = yield* selectSteps(
+        'cloudflare',
+        undeclared,
+        Option.some('cloudflare-infra')
+      ).pipe(Effect.flip)
+      expect(missing.message).toBe(
+        '--only cloudflare-infra: the step runs package.json provision.factory.infra, which this repository does not declare'
+      )
+
+      const vercel = yield* selectSteps('vercel', undeclared, Option.some('cloudflare-infra')).pipe(
+        Effect.flip
+      )
+      expect(vercel.message).toContain('--only cloudflare-infra: for Cloudflare apps only')
+    })
+  )
+})
+
+describe('stepPhases', () => {
+  it('runs a streaming step alone, after the steps before it and before the ones after it', () => {
+    expect(stepPhases(['neon', 'secrets', 'cloudflare-infra', 'github'])).toEqual([
+      ['neon', 'secrets'],
+      ['cloudflare-infra'],
+      ['github']
+    ])
+    expect(stepPhases(['cloudflare-infra'])).toEqual([['cloudflare-infra']])
+    expect(stepPhases(['neon', 'secrets', 'github'])).toEqual([['neon', 'secrets', 'github']])
+    expect(stepPhases([])).toEqual([])
+  })
 })

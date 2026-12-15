@@ -132,6 +132,50 @@ describe('decodeCredentials', () => {
       expect(vault.message).toContain('deploy.dev_vault')
     })
   )
+
+  it.effect(
+    'reads deploy.infra_cloudflare_api_token as optional, apart from the deploy token',
+    () =>
+      Effect.gen(function* () {
+        const deploy = {
+          'deploy.op_service_account_token': `ops_${'d'.repeat(40)}`,
+          'deploy.cloudflare_api_token': 'cf-deploy',
+          'deploy.dev_vault': 'acme-dev',
+          'deploy.prod_vault': 'acme-prod'
+        }
+
+        const without = yield* decodeCredentials(fields({ ...base, ...deploy }))
+        expect(without.deploy?.infraCloudflareApiToken).toBeUndefined()
+
+        const withToken = yield* decodeCredentials(
+          fields({ ...base, ...deploy, 'deploy.infra_cloudflare_api_token': 'cf-infra' })
+        )
+        expect(Redacted.value(withToken.deploy?.infraCloudflareApiToken ?? Redacted.make(''))).toBe(
+          'cf-infra'
+        )
+        expect(Redacted.value(withToken.deploy?.cloudflareApiToken ?? Redacted.make(''))).toBe(
+          'cf-deploy'
+        )
+
+        expect(credentialWarnings(withToken)).toEqual([])
+
+        const reused = yield* decodeCredentials(
+          fields({ ...base, ...deploy, 'deploy.infra_cloudflare_api_token': 'cf-deploy' })
+        )
+        const [warning, ...others] = credentialWarnings(reused)
+        expect(others).toEqual([])
+        expect(warning).toContain(
+          'deploy.infra_cloudflare_api_token is the same token as deploy.cloudflare_api_token'
+        )
+        expect(warning).not.toContain('cf-deploy')
+
+        // Alone, it neither completes the section nor makes it partial.
+        const alone = yield* decodeCredentials(
+          fields({ ...base, 'deploy.infra_cloudflare_api_token': 'cf-infra' })
+        )
+        expect(alone.deploy).toBeUndefined()
+      })
+  )
 })
 
 /** `op item get --format json` output; a field without `section` sits outside any section. */
@@ -268,7 +312,12 @@ describe('shared values', () => {
         'report_receiver',
         'deploy'
       ])
-      expect(sections[0]).toEqual({ section: 'github', status: 'complete', missing: [] })
+      expect(sections[0]).toEqual({
+        section: 'github',
+        status: 'complete',
+        missing: [],
+        missingOptional: []
+      })
     })
   )
 })
@@ -454,7 +503,8 @@ describe('provision config add', () => {
         'deploy.op_service_account_token[password]=',
         'deploy.cloudflare_api_token[password]=',
         'deploy.dev_vault[text]=',
-        'deploy.prod_vault[text]='
+        'deploy.prod_vault[text]=',
+        'deploy.infra_cloudflare_api_token[password]='
       ]) {
         expect(onePassword.state.creates[0]).toContain(assignment)
       }
@@ -641,7 +691,8 @@ describe('provision config add', () => {
                 'cloudflare_api_token',
                 'dev_vault',
                 'prod_vault'
-              ]
+              ],
+              missingOptional: ['infra_cloudflare_api_token']
             }
           ])
         }
@@ -658,9 +709,52 @@ describe('provision config add', () => {
       expect(yield* verify).toMatchObject([
         {
           ok: true,
-          sections: expect.arrayContaining([{ section: 'deploy', status: 'complete', missing: [] }])
+          sections: expect.arrayContaining([
+            {
+              section: 'deploy',
+              status: 'complete',
+              missing: [],
+              missingOptional: ['infra_cloudflare_api_token']
+            }
+          ])
         }
       ])
+
+      // The cloudflare-infra step's token is optional: it never makes the section partial.
+      onePassword.state.item = {
+        ...onePassword.state.item,
+        'deploy.infra_cloudflare_api_token': 'cf-infra'
+      }
+
+      expect(yield* verify).toMatchObject([
+        {
+          ok: true,
+          sections: expect.arrayContaining([
+            { section: 'deploy', status: 'complete', missing: [], missingOptional: [] }
+          ]),
+          warnings: []
+        }
+      ])
+
+      // The deploy token in its place: a warning naming the fields, never the value.
+      onePassword.state.item = {
+        ...onePassword.state.item,
+        'deploy.infra_cloudflare_api_token': 'cf-deploy'
+      }
+      const reused = yield* verify
+      expect(reused).toMatchObject([
+        {
+          ok: true,
+          warnings: [
+            expect.stringContaining(
+              'deploy.infra_cloudflare_api_token is the same token as deploy.cloudflare_api_token'
+            )
+          ]
+        }
+      ])
+      expect(JSON.stringify(reused)).not.toContain('cf-deploy')
+      expect(process.exitCode).toBe(1)
+      process.exitCode = undefined
     })
   )
 

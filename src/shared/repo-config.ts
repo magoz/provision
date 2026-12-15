@@ -4,9 +4,9 @@ import { isStepVariable } from './step-variables.ts'
 
 /**
  * Factory steps in execution order. `--only` and `provision.factory.steps` select a subset of the
- * app's platform's steps (see `src/factory/platform.ts`): `github` is for Cloudflare apps only,
- * `vercel`, `r2`, and `domain` for Vercel apps only, and the rest (`ai-gateway` and `shared`
- * included) for both.
+ * app's platform's steps (see `src/factory/platform.ts`): `cloudflare-infra` and `github` are for
+ * Cloudflare apps only, `vercel`, `r2`, and `domain` for Vercel apps only, and the rest
+ * (`ai-gateway` and `shared` included) for both.
  */
 export const factorySteps = [
   'vercel',
@@ -18,6 +18,7 @@ export const factorySteps = [
   'reports',
   'shared',
   'secrets',
+  'cloudflare-infra',
   'domain',
   'github'
 ] as const
@@ -92,7 +93,8 @@ export interface RepoConfig {
   /**
    * Whether `provision.appDir` or `provision.factory` is declared: explicit evidence that the app is
    * deployed on Vercel (the factory creates its Vercel project; `appDir` is its Root Directory). A
-   * `factory` with Cloudflare-only declarations (`factory.github` or the `github` step) is not.
+   * `factory` with Cloudflare-only declarations (`factory.github`, `factory.infra`, or the `github`
+   * or `cloudflare-infra` step) is not.
    */
   readonly declaresVercelApp: boolean
   /**
@@ -119,6 +121,13 @@ export interface RepoConfig {
       readonly requiredChecks: ReadonlyArray<string> | undefined
     }
     /**
+     * `provision.factory.infra`: the shell command that deploys a Cloudflare app's own
+     * infrastructure stack (for example `pnpm cf:infra`), run by the `cloudflare-infra` step from
+     * the checkout root. Declaring it makes the step one of the app's default steps; the step
+     * needs it.
+     */
+    readonly infra: string | undefined
+    /**
      * Variables whose Production value is the same for every project of the factory (for example
      * an OAuth app the operator shares), copied by the `shared` step from the factory item field
      * labelled with each name. Empty when undeclared.
@@ -132,6 +141,13 @@ export class RepoConfigError extends Data.TaggedError('RepoConfigError')<{
 }> {}
 
 const ShellCommand = Schema.Trimmed.check(Schema.isNonEmpty())
+
+/**
+ * Shell syntax that would make `provision.factory.infra` more than one simple command (a list, a
+ * pipe, a comment, a substitution, a redirection), so the ` --dry-run` a dry run appends might not
+ * reach the command that deploys.
+ */
+const compoundCommand = /[;&|#`<>\r\n]|\$\(/
 
 const SharedEnvName = Schema.String.check(Schema.isPattern(envVariableName))
 
@@ -163,6 +179,7 @@ const ProvisionInput = Schema.Struct({
           )
         })
       ),
+      infra: Schema.optionalKey(ShellCommand),
       sharedEnv: Schema.optionalKey(Schema.NonEmptyArray(SharedEnvName).check(Schema.isUnique()))
     })
   )
@@ -204,6 +221,7 @@ export const defaultRepoConfig: RepoConfig = {
     steps: undefined,
     neon: { sandboxParent: undefined },
     github: { requiredChecks: undefined },
+    infra: undefined,
     sharedEnv: []
   }
 }
@@ -253,13 +271,15 @@ export const parseRepoConfig = (packageJsonText: string) =>
 
     const factory = input.factory
     const selected = factory?.steps
-    // `factory.github` and the `github` step are for Cloudflare apps only, so a `factory` that
-    // declares either is no Vercel evidence; any other `factory` is, as before Cloudflare apps had
-    // factory steps.
+    // `factory.github`, `factory.infra`, and their steps are for Cloudflare apps only, so a
+    // `factory` that declares any of them is no Vercel evidence; any other `factory` is, as before
+    // Cloudflare apps had factory steps.
     const factoryDeclaresVercel =
       factory !== undefined &&
       factory.github === undefined &&
-      factory.steps?.includes('github') !== true
+      factory.infra === undefined &&
+      factory.steps?.includes('github') !== true &&
+      factory.steps?.includes('cloudflare-infra') !== true
 
     const sharedEnv = factory?.sharedEnv ?? []
     const owned = sharedEnv.filter(isStepVariable)
@@ -276,6 +296,26 @@ export const parseRepoConfig = (packageJsonText: string) =>
       )
     }
 
+    const infra = factory?.infra
+
+    if (infra !== undefined && compoundCommand.test(infra)) {
+      return yield* configError(
+        'package.json "provision.factory.infra" must be one simple command, without ;, &, |, #, `, $(, <, >, or line breaks: a dry run appends --dry-run as its last argument, which must reach the command'
+      )
+    }
+
+    if (selected?.includes('cloudflare-infra') === true && infra === undefined) {
+      return yield* configError(
+        'package.json "provision.factory.steps" lists "cloudflare-infra", which runs "provision.factory.infra": declare that command (for example "pnpm cf:infra")'
+      )
+    }
+
+    if (infra !== undefined && selected !== undefined && !selected.includes('cloudflare-infra')) {
+      return yield* configError(
+        'package.json "provision.factory.infra" needs "cloudflare-infra" in "provision.factory.steps"'
+      )
+    }
+
     return {
       appDir,
       declaresVercelApp: input.appDir !== undefined || factoryDeclaresVercel,
@@ -289,6 +329,7 @@ export const parseRepoConfig = (packageJsonText: string) =>
           selected === undefined ? undefined : factorySteps.filter(step => selected.includes(step)),
         neon: { sandboxParent: factory?.neon?.sandboxParent },
         github: { requiredChecks: factory?.github?.requiredChecks },
+        infra,
         sharedEnv
       }
     } satisfies RepoConfig

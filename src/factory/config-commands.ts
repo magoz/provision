@@ -74,13 +74,24 @@ const valueOrPrompt = (value: Option.Option<string>, message: string, fallback?:
 
 const requiredSections = new Set(['github', 'vercel'])
 
+type Section = ReturnType<typeof describeSections>[number]
+
+/**
+ * A complete section's empty optional fields (`resend.sending_domain`, the `cloudflare-infra`
+ * step's `deploy.infra_cloudflare_api_token`), which only some runs need.
+ */
+const optionalNote = (section: Section) =>
+  section.status !== 'complete' || section.missingOptional.length === 0
+    ? ''
+    : ` (optional, empty: ${section.missingOptional.join(', ')})`
+
 /** One line per section: status plus the fields still to fill. */
-const sectionTable = (sections: ReturnType<typeof describeSections>) =>
+const sectionTable = (sections: ReadonlyArray<Section>) =>
   sections
     .map(section => {
       const status =
         section.status === 'complete'
-          ? '✓ complete'
+          ? `✓ complete${optionalNote(section)}`
           : section.status === 'partial'
             ? `partial: also fill ${section.missing.join(', ')}`
             : `empty: ${section.missing.join(', ')}${requiredSections.has(section.section) ? ' (required)' : ''}`
@@ -217,7 +228,7 @@ const add = Command.make(
             [
               '',
               `Next: fill in item ${item} in vault ${vault} (1Password app or web).`,
-              'github and vercel are required; fill the other sections for the providers this factory uses (deploy: Cloudflare apps).',
+              'github and vercel are required; fill the other sections for the providers this factory uses (deploy: Cloudflare apps; deploy.infra_cloudflare_api_token: their cloudflare-infra step).',
               '',
               sectionTable(sections),
               '',
@@ -321,7 +332,7 @@ const verify = Command.make(
                     result.sections
                       .map(
                         section =>
-                          `  ${section.section.padEnd(16)} ${section.status}${section.missing.length > 0 && section.status === 'partial' ? ` (missing ${section.missing.join(', ')})` : ''}`
+                          `  ${section.section.padEnd(16)} ${section.status}${section.missing.length > 0 && section.status === 'partial' ? ` (missing ${section.missing.join(', ')})` : ''}${optionalNote(section)}`
                       )
                       .join('\n') +
                     result.warnings.map(warning => `\n  warning: ${warning}`).join('')

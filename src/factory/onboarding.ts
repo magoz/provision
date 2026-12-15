@@ -101,15 +101,20 @@ const secretFields = new Set([
   'api_token',
   'factory_key',
   'op_service_account_token',
-  'cloudflare_api_token'
+  'cloudflare_api_token',
+  'infra_cloudflare_api_token'
 ])
 
-/** An empty item with every factory field, ready to be filled in the 1Password app. */
-export const templateFields = [
-  ...credentialSections.map(spec => ({ section: spec.section, labels: spec.required })),
-  { section: 'resend', labels: ['sending_domain'] }
-].flatMap(({ section, labels }) =>
-  labels.map(label => ({ section, label, concealed: secretFields.has(label) }))
+/**
+ * An empty item with every factory field, required and optional, ready to be filled in the
+ * 1Password app.
+ */
+export const templateFields = credentialSections.flatMap(spec =>
+  [...spec.required, ...spec.optional].map(label => ({
+    section: spec.section,
+    label,
+    concealed: secretFields.has(label)
+  }))
 )
 
 /** `op` assignment statements that create each field empty (no values, so nothing secret). */

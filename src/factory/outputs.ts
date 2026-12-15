@@ -88,6 +88,8 @@ const stepOutputs = (plan: OutputPlan, step: FactoryStep): ReadonlyArray<Output>
             ? on(sender, 'production', [senderVariableKey])
             : both(sender, [senderVariableKey]))
       ]
+    // `cloudflare-infra`'s command writes what its own stack declares; provision cannot know it.
+    case 'cloudflare-infra':
     case 'domain':
     case 'github':
       return []
