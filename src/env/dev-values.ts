@@ -1,7 +1,7 @@
 import * as NodeFs from 'node:fs/promises'
 import { Console, Duration, Effect, Path, Redacted, Result } from 'effect'
 import { Prompt } from 'effect/cli'
-import { DevAccount, resolveDevAuth } from '../shared/dev-token.ts'
+import { DevAccount, resolvePullAuth } from '../shared/dev-token.ts'
 import { envKeyPattern } from '../shared/env-file.ts'
 import { conflictingEnvKeys, mergeEnvValues, partitionWritable } from '../shared/env-merge.ts'
 import {
@@ -133,7 +133,7 @@ export const pullDevValues = (request: DevValuesRequest) =>
   Effect.gen(function* () {
     const { reference, account } = request.reference
     const flag = account === undefined ? '' : ` --account ${account}`
-    const auth = yield* resolveDevAuth.pipe(Effect.provideService(DevAccount, account))
+    const auth = yield* resolvePullAuth.pipe(Effect.provideService(DevAccount, account))
 
     if (auth.kind === 'none') {
       yield* warn(

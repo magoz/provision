@@ -999,7 +999,7 @@ item:
    1Password outside the development vault. With a factory item, use a concealed field named
    `deploy.dev_op_service_account_token`. Keep `deploy.op_service_account_token` for production.
 3. On each machine, store the token with `provision config dev-token set` (hidden prompt).
-   For a named account, set `provision.envAccount` and use the matching `--account`:
+   For a named account, choose a local label and use `--account`:
 
    ```sh
    op read "op://<factory-vault>/provision/deploy/dev_op_service_account_token" |
@@ -1044,8 +1044,13 @@ was. Under a coding agent, `set` and `remove` change nothing and exit 4
 with the command for the human (agents must never hold the token, and removing it breaks every
 checkout's pull); `status` is open to agents.
 
-**Multiple accounts.** Store each token with a distinct `--account` name and declare that name
-beside the item in each repository:
+**Multiple accounts.** Store each token with a distinct `--account` name. No repository changes
+are needed. When named credentials exist, `provision env` lists their accessible vaults in parallel
+and matches the vault from `provision.env` by ID first, then exact title. Only the matching account
+reads the item. Missing or ambiguous vaults and unreadable accounts skip the pull with a warning.
+There is no fallback to the unnamed token, environment or desktop in this mode.
+
+Only if a vault needs disambiguation, use a vault ID or pin one account explicitly:
 
 ```json
 { "provision": { "env": "op://acme-dev/acme-app-dev", "envAccount": "acme" } }
@@ -1056,7 +1061,7 @@ Names match `^[a-z0-9][a-z0-9_-]{0,62}$` and are local labels. A named pull uses
 there is no fallback to another token or the desktop. `set` and `remove` affect only the selected
 name. Without `--account` they manage the original, unnamed token.
 
-**Authentication without `envAccount`**, in order: `OP_SERVICE_ACCOUNT_TOKEN` in the environment; the stored token; on
+**Without named credentials or a pin**, in order: `OP_SERVICE_ACCOUNT_TOKEN` in the environment; the stored token; on
 macOS, the 1Password desktop app (account `OP_ACCOUNT`, default `my.1password.com`; enable
 Settings → Developer → Integrate with other apps); otherwise none.
 

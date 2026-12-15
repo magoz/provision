@@ -1,9 +1,20 @@
 import { randomBytes } from 'node:crypto'
 import { isAbsolute, join } from 'node:path'
-import { Context, Data, Effect, FileSystem, Layer, Option, Redacted, Result } from 'effect'
+import {
+  Context,
+  Data,
+  Effect,
+  FileSystem,
+  Layer,
+  Option,
+  Predicate,
+  Redacted,
+  Result,
+  Schema
+} from 'effect'
 import { configHome, noConfigHome } from './config-home.ts'
 import { readPrivately, writePrivately } from './private-file.ts'
-import type { DevAccountName } from './repo-config.ts'
+import { DevAccountName } from './repo-config.ts'
 import {
   decryptCredential,
   encryptCredential,
@@ -282,7 +293,42 @@ export const resolveDevAuth = Effect.gen(function* () {
   } satisfies DevAuth
 })
 
-/** `provision config dev-token status`: where the token would come from, without reading it. */
+const accountName = Schema.decodeUnknownOption(DevAccountName)
+
+/** Once named tokens exist, the old unnamed credential may belong to a different account. */
+export const resolvePullAuth = Effect.gen(function* () {
+  const { directory } = yield* DevTokenLocation
+  if ((yield* DevAccount) !== undefined || !isAbsolute(directory)) return yield* resolveDevAuth
+
+  const fs = yield* FileSystem.FileSystem
+  const entries = yield* fs
+    .readDirectory(directory)
+    .pipe(
+      Effect.catch(error =>
+        Predicate.isTagged(error.reason, 'NotFound')
+          ? Effect.succeed([])
+          : Effect.fail(new DevTokenError({ message: 'cannot list development accounts' }))
+      )
+    )
+  const names = new Set(
+    entries.flatMap(entry =>
+      Option.toArray(accountName(/^dev-service-account-(.+)\.(?:cred|token)$/.exec(entry)?.[1]))
+    )
+  )
+  if (names.size === 0) return yield* resolveDevAuth
+
+  const accounts = yield* Effect.forEach(names, name =>
+    Effect.gen(function* () {
+      const stored = yield* readStoredDevToken.pipe(Effect.provideService(DevAccount, name))
+      if (Option.isNone(stored))
+        return yield* new DevTokenError({ message: `missing development token for ${name}` })
+      return { name, token: stored.value }
+    })
+  )
+  return { kind: 'named', accounts } as const
+}).pipe(Effect.catch(error => Effect.succeed({ kind: 'none', reason: error.message } as const)))
+
+/** `provision config dev-token status`: inspect one slot without reading its token. */
 export type DevAuthStatus =
   | { readonly auth: 'environment' }
   | { readonly auth: 'stored'; readonly storage: StoredDevToken['kind']; readonly file: string }

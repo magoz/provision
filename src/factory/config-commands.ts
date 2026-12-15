@@ -418,7 +418,7 @@ const devTokenOwner: HumanOnlyReason = {
 }
 
 const accountFlag = Flag.String('account').pipe(
-  Flag.withDescription('Local token name matching provision.envAccount'),
+  Flag.withDescription('Local development account name for automatic vault selection'),
   Flag.withSchema(DevAccountName),
   Flag.optional,
   Flag.map(Option.getOrUndefined)
@@ -480,7 +480,7 @@ const devTokenStatus = Command.make(
     )
 ).pipe(
   Command.withDescription(
-    'Show how provision env authenticates to 1Password for development values (never reads the token).'
+    'Inspect one development credential without reading it (default: unnamed slot).'
   )
 )
 

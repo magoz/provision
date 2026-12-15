@@ -1,6 +1,6 @@
 import { Context, Data, Effect, FileSystem, Layer, Redacted } from 'effect'
 import { readPackageInfo } from '../package-info.ts'
-import type { DevAuth } from './dev-token.ts'
+import type { resolvePullAuth } from './dev-token.ts'
 import type { ItemReference } from './repo-config.ts'
 
 /** One field of a development-values item, narrowed to what `provision env` needs. */
@@ -20,7 +20,7 @@ export class OnePasswordReadError extends Data.TaggedError('OnePasswordReadError
 }> {}
 
 /** Credentials that can read an item: a service-account token or the macOS desktop app. */
-export type ItemAuth = Exclude<DevAuth, { readonly kind: 'none' }>
+export type ItemAuth = Exclude<Effect.Success<typeof resolvePullAuth>, { readonly kind: 'none' }>
 
 /**
  * Reads 1Password items for development values. The live layer uses `@1password/sdk` (loaded only
@@ -48,20 +48,18 @@ const describeFailure = (cause: unknown) => {
 }
 
 /** The single match by ID, else by exact title; several matches by title are ambiguous. */
-const pick = <A extends { readonly id: string; readonly title: string }>(
+export const pickReference = <A extends { readonly id: string; readonly title: string }>(
   candidates: ReadonlyArray<A>,
   wanted: string,
-  what: string
+  what: 'vault' | 'item'
 ) => {
-  const byId = candidates.find(candidate => candidate.id === wanted)
-
-  if (byId !== undefined) return byId
-
-  const byTitle = candidates.filter(candidate => candidate.title === wanted)
-
-  if (byTitle.length > 1) throw new Error(`${what} ${wanted} is ambiguous; use its ID`)
-
-  const [only] = byTitle
+  const ids = candidates.filter(candidate => candidate.id === wanted)
+  const matches = ids.length ? ids : candidates.filter(candidate => candidate.title === wanted)
+  if (matches.length > 1) {
+    const hint = what === 'vault' ? 'use its ID or pin provision.envAccount' : 'use its ID'
+    throw new Error(`${what} ${wanted} is ambiguous; ${hint}`)
+  }
+  const [only] = matches
 
   if (only === undefined)
     throw new Error(`${what} ${wanted} not found or not shared with this account`)
@@ -80,17 +78,25 @@ const makeOnePasswordItems = Effect.gen(function* () {
         return yield* Effect.tryPromise({
           try: async (): Promise<DevItem> => {
             const sdk = await import('@1password/sdk')
-            const client = await sdk.createClient({
-              auth:
-                auth.kind === 'token'
-                  ? Redacted.value(auth.token)
-                  : new sdk.DesktopAuth(auth.account),
-              integrationName: 'provision',
-              integrationVersion: info.version
-            })
-
-            const vault = pick(await client.vaults.list(), reference.vault, 'vault')
-            const overview = pick(
+            const credentials = auth.kind === 'named' ? auth.accounts : [auth]
+            // Resolve across vault metadata first. Never look for an item in a second account.
+            const lists = await Promise.all(
+              credentials.map(async credential => {
+                const client = await sdk.createClient({
+                  auth:
+                    'token' in credential
+                      ? Redacted.value(credential.token)
+                      : new sdk.DesktopAuth(credential.account),
+                  integrationName: 'provision',
+                  integrationVersion: info.version
+                })
+                const vaults = await client.vaults.list()
+                return vaults.map(({ id, title }) => ({ id, title, client }))
+              })
+            )
+            const vault = pickReference(lists.flat(), reference.vault, 'vault')
+            const { client } = vault
+            const overview = pickReference(
               await client.items.list(vault.id, {
                 type: 'ByState',
                 content: { active: true, archived: false }
