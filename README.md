@@ -975,7 +975,7 @@ Exit codes: `0` retired (including Docker `unchecked`), `1` usage error (for exa
 
 Apps that are not on Vercel (Cloudflare apps, tools) can get their development values, such as
 third-party API keys for local development, from one 1Password item per project and stage. One
-machine-wide, read-only service account reads them for every project, so adding a project never
+read-only service account can serve every project in a vault, so adding a project never
 needs a new service account. (Names below are placeholders: `acme-dev` vault, `acme-app-dev` item,
 `acme-dev-values` service account.)
 
@@ -995,19 +995,31 @@ item:
 1. In 1Password, create the vault (`acme-dev`), and in it one item per project and stage (above).
 2. Create a service account (`acme-dev-values`) with read access to that vault only
    (1Password.com: Developer → Service accounts → New service account, or
-   `op service-account create acme-dev-values --vault acme-dev:read_items`). Save its token.
-3. On each machine, store the token: `provision config dev-token set` (hidden prompt), or pipe it
-   (`op read "op://<vault>/<item>/credential" | provision config dev-token set`); never pass it as
-   an argument. `provision config dev-token status` shows what `env` will use.
+   `op service-account create acme-dev-values --vault acme-dev:read_items`). Save the token in
+   1Password outside the development vault. With a factory item, use a concealed field named
+   `deploy.dev_op_service_account_token`. Keep `deploy.op_service_account_token` for production.
+3. On each machine, store the token with `provision config dev-token set` (hidden prompt).
+   For a named account, choose a local label and use `--account`:
+
+   ```sh
+   op read "op://<factory-vault>/provision/deploy/dev_op_service_account_token" |
+     provision config dev-token set --account acme
+   provision config dev-token status --account acme
+   ```
+
+   Status checks local storage only. Verify a successful `dev values:` pull with `provision env`.
+   To rotate, use Developer → Service Accounts → Rotate Token in 1Password, save the replacement
+   in the same field and repeat on each machine before the old token expires.
+
 4. For each new project: add its item to the vault and `"env": "op://acme-dev/<item>"` to its
    `package.json`. No new service account. For a Cloudflare app, `provision factory` creates and
    fills the item `<repo>-dev` in the factory's `deploy.dev_vault` (see
    [Cloudflare apps](#cloudflare-apps)).
 
 ```bash
-provision config dev-token set       # stdin or hidden prompt; a human runs it
-provision config dev-token status [--json]
-provision config dev-token remove    # then revoke the token in 1Password
+provision config dev-token set [--account acme]       # stdin or hidden prompt; human only
+provision config dev-token status [--account acme] [--json]
+provision config dev-token remove [--account acme]    # then revoke the token in 1Password
 ```
 
 `status --json` prints one of (it never reads the token):
@@ -1032,7 +1044,29 @@ was. Under a coding agent, `set` and `remove` change nothing and exit 4
 with the command for the human (agents must never hold the token, and removing it breaks every
 checkout's pull); `status` is open to agents.
 
-**Authentication**, in order: `OP_SERVICE_ACCOUNT_TOKEN` in the environment; the stored token; on
+**Multiple accounts.** Store each token with a distinct `--account` name. No repository changes
+are needed. When named credentials exist, `provision env` lists their accessible vaults in parallel
+and matches the vault from `provision.env` by ID first, then exact title. Only the matching account
+reads the item. Missing or ambiguous vaults and unreadable accounts skip the pull with a warning.
+There is no fallback to the unnamed token, environment or desktop in this mode.
+
+Only if a vault needs disambiguation, use a vault ID or pin one account explicitly:
+
+```json
+{ "provision": { "env": "op://acme-dev/acme-app-dev", "envAccount": "acme" } }
+```
+
+Names match `^[a-z0-9][a-z0-9_-]{0,62}$` and are local labels. A named pull uses only
+`dev-service-account-<name>.cred` or `.token`. Missing credentials skip the pull with a warning;
+there is no fallback to another token or the desktop. `set` and `remove` affect only the selected
+name. Without `--account` they manage the original, unnamed token.
+
+Bare `status` lists discovered names. `status --json` preserves the unnamed slot's output unless
+given `--account`, for example `status --account acme --json` reports `dev-service-account-acme.cred`
+for the encrypted slot.
+
+**Without named credentials or a pin**, in order: `OP_SERVICE_ACCOUNT_TOKEN` in the environment;
+the stored token; on
 macOS, the 1Password desktop app (account `OP_ACCOUNT`, default `my.1password.com`; enable
 Settings → Developer → Integrate with other apps); otherwise none.
 
@@ -1175,7 +1209,7 @@ passphrase read from the terminal: an agent that hides its variables still canno
   "contractVersion": 1,
   "provisionVersion": "<the installed version>",
   "commands": ["contract", "config", "factory", "env", "db", "retire"],
-  "repoConfig": ["appDir", "platform", "env", "setup", "teardown", "factory"],
+  "repoConfig": ["appDir", "platform", "env", "envAccount", "setup", "teardown", "factory"],
   "platforms": ["vercel", "cloudflare", "none"],
   "retireReasons": {
     "refusals": [

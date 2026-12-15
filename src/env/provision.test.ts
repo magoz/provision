@@ -200,7 +200,7 @@ const fixture = (options: Fixture = {}) =>
 
     const lease = (slot: string) => readLease(worktree, slot).pipe(Effect.provide(layer))
 
-    return { primary, worktree, invocations, neon, onePassword, run, read, lease }
+    return { primary, worktree, configHome, invocations, neon, onePassword, run, read, lease }
   })
 
 const setupCommands = (invocations: ReadonlyArray<Invocation>) =>
@@ -1040,6 +1040,37 @@ describe('provision env', () => {
         expect(process.exitCode).toBe(2)
         expect(yield* env.read('.env.local')).toBe(existing)
         expect(setupCommands(env.invocations)).toEqual([])
+      })
+    )
+
+    it.live('discovers named tokens before ambient or unnamed credentials and fails closed', () =>
+      Effect.gen(function* () {
+        const env = yield* cloudflareWithEnv({ onePassword: 'unreachable' })
+        const dir = join(env.configHome, 'provision')
+        const save = (suffix: string, value: string) =>
+          Effect.promise(() =>
+            writeFile(join(dir, `dev-service-account${suffix}.token`), value, { mode: 0o600 })
+          )
+        yield* Effect.promise(() => mkdir(dir, { recursive: true }))
+        yield* save('', devToken)
+        yield* save('-acme', devToken)
+        const pull = captureOutput(env.run('--repo', env.worktree, '--non-interactive'))
+        expect((yield* pull).stderr.join('\n')).toContain('status --account acme')
+        expect(env.onePassword.reads).toEqual([{ reference: 'op://dev/acme-app', auth: 'named' }])
+        yield* save('-other', 'invalid')
+        expect((yield* pull).stderr.join('\n')).toContain('set --account other')
+        expect(env.onePassword.reads).toHaveLength(1)
+      })
+    )
+
+    it.live('never uses ambient credentials for a missing named account', () =>
+      Effect.gen(function* () {
+        const env = yield* cloudflareWithEnv({
+          packageJson: { provision: { env: 'op://dev/acme-app', envAccount: 'acme' } }
+        })
+        const output = yield* captureOutput(env.run('--repo', env.worktree, '--non-interactive'))
+        expect(env.onePassword.reads).toEqual([])
+        expect(output.stderr.join('\n')).toContain('provision config dev-token set --account acme')
       })
     )
 

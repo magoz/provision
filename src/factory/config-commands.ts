@@ -1,6 +1,9 @@
 import { Console, Effect, Option, Redacted, Result } from 'effect'
 import { Argument, Command, Flag, Prompt } from 'effect/cli'
+import { DevAccountName } from '../shared/repo-config.ts'
 import {
+  DevAccount,
+  namedDevAccounts,
   devAuthStatus,
   removeDevToken,
   storeDevToken,
@@ -415,7 +418,14 @@ const devTokenOwner: HumanOnlyReason = {
   hint: 'ask the human to run the next command in their own terminal; never ask for the token or handle its value'
 }
 
-const devTokenSet = Command.make('set', {}, () =>
+const accountFlag = Flag.String('account').pipe(
+  Flag.withDescription('local development account name for automatic vault selection'),
+  Flag.withSchema(DevAccountName),
+  Flag.optional,
+  Flag.map(Option.getOrUndefined)
+)
+
+const devTokenSet = Command.make('set', { account: accountFlag }, ({ account }) =>
   humanOnly(
     handled(
       Effect.gen(function* () {
@@ -424,7 +434,7 @@ const devTokenSet = Command.make('set', {}, () =>
             ? Redacted.value(yield* readHiddenLine('1Password development service-account token: '))
             : yield* readStdin
         const token = yield* parseServiceAccountToken(raw)
-        const stored = yield* storeDevToken(token)
+        const stored = yield* storeDevToken(token).pipe(Effect.provideService(DevAccount, account))
 
         yield* Console.log(
           stored.kind === 'encrypted'
@@ -441,7 +451,7 @@ const devTokenSet = Command.make('set', {}, () =>
   )
 )
 
-const describeDevAuthStatus = (status: DevAuthStatus) => {
+const describeDevAuthStatus = (status: DevAuthStatus, account: string | undefined) => {
   switch (status.auth) {
     case 'environment':
       return 'service account (OP_SERVICE_ACCOUNT_TOKEN)'
@@ -452,31 +462,41 @@ const describeDevAuthStatus = (status: DevAuthStatus) => {
     case 'desktop':
       return `1Password desktop app (account ${status.account})`
     case 'none':
-      return 'none: development values are not pulled; run provision config dev-token set'
+      return `none: development values are not pulled; run provision config dev-token set${account ? ` --account ${account}` : ''}`
   }
 }
 
-const devTokenStatus = Command.make('status', { json: jsonFlag }, ({ json }) =>
-  handled(
-    Effect.gen(function* () {
-      const status = yield* devAuthStatus
+const devTokenStatus = Command.make(
+  'status',
+  { json: jsonFlag, account: accountFlag },
+  ({ json, account }) =>
+    handled(
+      Effect.gen(function* () {
+        if (!json && account === undefined) {
+          const names = yield* namedDevAccounts
+          if (names.length)
+            return yield* Console.log(
+              `development values: automatic vault selection (${names.join(', ')}); unnamed credentials ignored; inspect with --account <name>`
+            )
+        }
+        const status = yield* devAuthStatus.pipe(Effect.provideService(DevAccount, account))
 
-      if (json) return yield* Console.log(JSON.stringify(status, null, 2))
+        if (json) return yield* Console.log(JSON.stringify(status, null, 2))
 
-      yield* Console.log(`development values: ${describeDevAuthStatus(status)}`)
-    })
-  )
+        yield* Console.log(`development values: ${describeDevAuthStatus(status, account)}`)
+      })
+    )
 ).pipe(
   Command.withDescription(
-    'Show how provision env authenticates to 1Password for development values (never reads the token).'
+    'Inspect one development credential without reading it (default: unnamed slot).'
   )
 )
 
-const devTokenRemove = Command.make('remove', {}, () =>
+const devTokenRemove = Command.make('remove', { account: accountFlag }, ({ account }) =>
   humanOnly(
     handled(
       Effect.gen(function* () {
-        const removed = yield* removeDevToken
+        const removed = yield* removeDevToken.pipe(Effect.provideService(DevAccount, account))
 
         yield* Console.log(
           removed.length > 0 ? `removed ${removed.join(', ')}` : 'no stored development token'
@@ -493,7 +513,7 @@ const devTokenRemove = Command.make('remove', {}, () =>
 
 const devToken = Command.make('dev-token').pipe(
   Command.withDescription(
-    'Manage the machine-wide read-only 1Password token that provision env uses for provision.env.'
+    'Manage read-only 1Password tokens for provision.env, optionally by account.'
   ),
   Command.withSubcommands([devTokenSet, devTokenStatus, devTokenRemove])
 )

@@ -1,8 +1,20 @@
 import { randomBytes } from 'node:crypto'
 import { isAbsolute, join } from 'node:path'
-import { Context, Data, Effect, FileSystem, Layer, Option, Redacted, Result } from 'effect'
+import {
+  Context,
+  Data,
+  Effect,
+  FileSystem,
+  Layer,
+  Option,
+  Predicate,
+  Redacted,
+  Result,
+  Schema
+} from 'effect'
 import { configHome, noConfigHome } from './config-home.ts'
 import { readPrivately, writePrivately } from './private-file.ts'
+import { DevAccountName } from './repo-config.ts'
 import {
   decryptCredential,
   encryptCredential,
@@ -12,14 +24,15 @@ import {
 } from './service-account.ts'
 
 /**
- * The machine-wide, read-only 1Password service-account token that gives every checkout its
+ * A read-only 1Password service-account token that gives matching checkouts their
  * development values (`provision.env`). Unlike factory tokens it is not sealed with the provision
  * passphrase: `provision env` must read it unattended (worktree tools, agents). It can only read
  * the development vault, whose values already live in plain `.env.local` files on this host.
  *
  * Stored under `${XDG_CONFIG_HOME:-~/.config}/provision/`, mode `0600`: encrypted with
  * `systemd-creds --user` where it is supported (`dev-service-account.cred`), otherwise a plain
- * file (`dev-service-account.token`: macOS, or systemd before 256).
+ * file (`dev-service-account.token`: macOS, or systemd before 256). Named accounts append
+ * `-<account>` to the basename and to the systemd credential name.
  */
 export class DevTokenLocation extends Context.Service<
   DevTokenLocation,
@@ -37,17 +50,23 @@ export class DevTokenError extends Data.TaggedError('DevTokenError')<{
   readonly message: string
 }> {}
 
-const credentialName = 'provision-dev-token'
-
-const files = Effect.flatMap(DevTokenLocation, ({ directory }) =>
-  isAbsolute(directory)
-    ? Effect.succeed({
-        directory,
-        encrypted: join(directory, 'dev-service-account.cred'),
-        plain: join(directory, 'dev-service-account.token')
-      })
-    : Effect.fail(new DevTokenError({ message: noConfigHome }))
+export const DevAccount = Context.Reference<typeof DevAccountName.Type | undefined>(
+  'provision/DevAccount',
+  { defaultValue: () => undefined }
 )
+
+const files = Effect.gen(function* () {
+  const { directory } = yield* DevTokenLocation
+  if (!isAbsolute(directory)) return yield* new DevTokenError({ message: noConfigHome })
+  const account = yield* DevAccount
+  const suffix = account === undefined ? '' : `-${account}`
+  return {
+    directory,
+    credentialName: `provision-dev-token${suffix}`,
+    encrypted: join(directory, `dev-service-account${suffix}.cred`),
+    plain: join(directory, `dev-service-account${suffix}.token`)
+  }
+})
 
 export type StoredDevToken =
   | { readonly kind: 'encrypted'; readonly file: string }
@@ -93,7 +112,7 @@ const removeIfPresent = (file: string) =>
 export const storeDevToken = (token: Redacted.Redacted<string>) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem
-    const { directory, encrypted, plain } = yield* files
+    const { directory, encrypted, plain, credentialName } = yield* files
 
     yield* fs
       .makeDirectory(directory, { recursive: true, mode: 0o700 })
@@ -159,7 +178,7 @@ export const removeDevToken = Effect.gen(function* () {
 
 const invalidStored = (file: string) =>
   new DevTokenError({
-    message: `${file} does not hold a service-account token; run provision config dev-token set`
+    message: `${file} does not hold a service-account token`
   })
 
 /** Reads the stored token, if any. */
@@ -169,6 +188,7 @@ export const readStoredDevToken = Effect.gen(function* () {
   if (Option.isNone(stored)) return Option.none<Redacted.Redacted<string>>()
 
   const { file } = stored.value
+  const { credentialName } = yield* files
 
   const content =
     stored.value.kind === 'plain'
@@ -183,7 +203,7 @@ export const readStoredDevToken = Effect.gen(function* () {
                   new DevTokenError({
                     message:
                       result.kind === 'exit'
-                        ? `cannot decrypt ${file} (exit ${result.exitCode}); run provision config dev-token set`
+                        ? `cannot decrypt ${file} (exit ${result.exitCode})`
                         : `systemd-creds is unavailable to decrypt ${file}`
                   })
                 )
@@ -233,15 +253,17 @@ const desktopAccount = (host: DevAuthHost) => {
 }
 
 /**
- * In order: `OP_SERVICE_ACCOUNT_TOKEN`; the stored token; on macOS the 1Password desktop app
+ * Named accounts use only their own stored token. Otherwise, in order:
+ * `OP_SERVICE_ACCOUNT_TOKEN`; the stored token; on macOS the 1Password desktop app
  * (account `OP_ACCOUNT` or `my.1password.com`); otherwise none. A stored token that cannot be
  * read counts as none, with the reason.
  */
 export const resolveDevAuth = Effect.gen(function* () {
+  const account = yield* DevAccount
   const host = yield* DevHost
   const fromEnvironment = environmentToken(host.env)
 
-  if (Option.isSome(fromEnvironment)) {
+  if (account === undefined && Option.isSome(fromEnvironment)) {
     return {
       kind: 'token',
       source: 'environment',
@@ -259,6 +281,9 @@ export const resolveDevAuth = Effect.gen(function* () {
     return { kind: 'token', source: 'stored', token: stored.success.value } satisfies DevAuth
   }
 
+  if (account !== undefined) {
+    return { kind: 'none', reason: `no stored development token for ${account}` } satisfies DevAuth
+  }
   if (host.platform === 'darwin') {
     return { kind: 'desktop', account: desktopAccount(host) } satisfies DevAuth
   }
@@ -269,7 +294,54 @@ export const resolveDevAuth = Effect.gen(function* () {
   } satisfies DevAuth
 })
 
-/** `provision config dev-token status`: where the token would come from, without reading it. */
+const accountName = Schema.decodeUnknownOption(DevAccountName)
+
+export const namedDevAccounts = Effect.gen(function* () {
+  const { directory } = yield* DevTokenLocation
+  if (!isAbsolute(directory)) return []
+
+  const fs = yield* FileSystem.FileSystem
+  const entries = yield* fs
+    .readDirectory(directory)
+    .pipe(
+      Effect.catch(error =>
+        Predicate.isTagged(error.reason, 'NotFound')
+          ? Effect.succeed([])
+          : Effect.fail(new DevTokenError({ message: 'cannot list development accounts' }))
+      )
+    )
+  const names = new Set(
+    entries.flatMap(entry =>
+      Option.toArray(accountName(/^dev-service-account-(.+)\.(?:cred|token)$/.exec(entry)?.[1]))
+    )
+  )
+  return [...names].toSorted()
+})
+
+/** Once named tokens exist, the old unnamed credential may belong to a different account. */
+export const resolvePullAuth = Effect.gen(function* () {
+  if ((yield* DevAccount) !== undefined) return yield* resolveDevAuth
+  const names = yield* namedDevAccounts
+  if (names.length === 0) return yield* resolveDevAuth
+
+  const accounts = yield* Effect.forEach(names, name =>
+    Effect.gen(function* () {
+      const auth = yield* resolveDevAuth.pipe(Effect.provideService(DevAccount, name))
+      if (auth.kind !== 'token')
+        return yield* new DevTokenError({
+          message: `cannot load ${name}; a human can run: provision config dev-token set --account ${name}`
+        })
+      return { name, token: auth.token }
+    })
+  )
+  return { kind: 'named', accounts } as const
+}).pipe(
+  Effect.catch(error =>
+    Effect.succeed({ kind: 'discovery-failed', reason: error.message } as const)
+  )
+)
+
+/** `provision config dev-token status`: inspect one slot without reading its token. */
 export type DevAuthStatus =
   | { readonly auth: 'environment' }
   | { readonly auth: 'stored'; readonly storage: StoredDevToken['kind']; readonly file: string }
@@ -278,7 +350,8 @@ export type DevAuthStatus =
 
 export const devAuthStatus = Effect.gen(function* () {
   const host = yield* DevHost
-  if (Option.isSome(environmentToken(host.env))) {
+  const account = yield* DevAccount
+  if (account === undefined && Option.isSome(environmentToken(host.env))) {
     return { auth: 'environment' } satisfies DevAuthStatus
   }
 
@@ -292,7 +365,7 @@ export const devAuthStatus = Effect.gen(function* () {
     } satisfies DevAuthStatus
   }
 
-  if (host.platform === 'darwin') {
+  if (account === undefined && host.platform === 'darwin') {
     return { auth: 'desktop', account: desktopAccount(host) } satisfies DevAuthStatus
   }
 

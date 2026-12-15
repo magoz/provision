@@ -80,7 +80,12 @@ env files keep whatever database Vercel provides; prefer `--database` for anythi
   `warning: development values … not pulled` means no 1Password credentials (or 1Password could
   not be read): setup still ran with the repository's fallbacks. Tell the human to run
   `provision config dev-token set` in their terminal; you may run
-  `provision config dev-token status`. Never ask for, handle, or set the token yourself.
+  `provision config dev-token status`. Named tokens are matched automatically by vault. Use
+  `--account <name>` to manage or inspect a named slot; bare status lists discovered names.
+  Follow the warning's named command rather than suggesting an unnamed replacement.
+  If `provision.envAccount` is set, append
+  `--account <name>` to both commands. Only that named token is used.
+  Never ask for, handle, or set the token yourself.
 - **Not a Vercel or Cloudflare app** (warning): Vercel env files and databases are skipped; the
   install (when there is a lockfile), the 1Password values of `provision.env` (when declared), and
   `provision.setup` still run. Expected for libraries and tools;

@@ -47,6 +47,7 @@ export type AppPlatform = (typeof appPlatforms)[number]
 
 /** A 1Password item, `op://<vault>/<item>`; vault and item are names or IDs. */
 export interface ItemReference {
+  readonly account?: typeof DevAccountName.Type
   readonly reference: string
   readonly vault: string
   readonly item: string
@@ -134,10 +135,15 @@ const ShellCommand = Schema.Trimmed.check(Schema.isNonEmpty())
 
 const SharedEnvName = Schema.String.check(Schema.isPattern(envVariableName))
 
+export const DevAccountName = Schema.String.check(
+  Schema.isPattern(/^[a-z0-9][a-z0-9_-]{0,62}$/)
+).pipe(Schema.brand('DevAccountName'))
+
 const ProvisionInput = Schema.Struct({
   appDir: Schema.optionalKey(Schema.NonEmptyString),
   platform: Schema.optionalKey(Schema.Literals(appPlatforms)),
   env: Schema.optionalKey(Schema.String),
+  envAccount: Schema.optionalKey(DevAccountName),
   setup: Schema.optionalKey(Schema.Array(ShellCommand)),
   teardown: Schema.optionalKey(Schema.Array(ShellCommand)),
   factory: Schema.optionalKey(
@@ -241,6 +247,10 @@ export const parseRepoConfig = (packageJsonText: string) =>
       )
     }
 
+    if (input.envAccount !== undefined && devValues === undefined) {
+      return yield* configError('package.json "provision.envAccount" needs "provision.env"')
+    }
+
     const factory = input.factory
     const selected = factory?.steps
     // `factory.github` and the `github` step are for Cloudflare apps only, so a `factory` that
@@ -269,7 +279,8 @@ export const parseRepoConfig = (packageJsonText: string) =>
     return {
       appDir,
       declaresVercelApp: input.appDir !== undefined || factoryDeclaresVercel,
-      devValues,
+      devValues:
+        devValues && input.envAccount ? { ...devValues, account: input.envAccount } : devValues,
       platform: input.platform,
       setup: input.setup ?? [],
       teardown: input.teardown ?? [],
