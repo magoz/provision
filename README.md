@@ -995,10 +995,22 @@ item:
 1. In 1Password, create the vault (`acme-dev`), and in it one item per project and stage (above).
 2. Create a service account (`acme-dev-values`) with read access to that vault only
    (1Password.com: Developer → Service accounts → New service account, or
-   `op service-account create acme-dev-values --vault acme-dev:read_items`). Save its token.
-3. On each machine, store the token: `provision config dev-token set` (hidden prompt), or pipe it
-   (`op read "op://<vault>/<item>/credential" | provision config dev-token set`); never pass it as
-   an argument. `provision config dev-token status` shows what `env` will use.
+   `op service-account create acme-dev-values --vault acme-dev:read_items`). Save the token in
+   1Password outside the development vault. With a factory item, use a concealed field named
+   `deploy.dev_op_service_account_token`. Keep `deploy.op_service_account_token` for production.
+3. On each machine, store the token with `provision config dev-token set` (hidden prompt).
+   For a named account, set `provision.envAccount` and use the matching `--account`:
+
+   ```sh
+   op read "op://<factory-vault>/provision/deploy/dev_op_service_account_token" |
+     provision config dev-token set --account acme
+   provision config dev-token status --account acme
+   ```
+
+   Status checks local storage only. Verify a successful `dev values:` pull with `provision env`.
+   To rotate, use Developer → Service Accounts → Rotate Token in 1Password, save the replacement
+   in the same field and repeat on each machine before the old token expires.
+
 4. For each new project: add its item to the vault and `"env": "op://acme-dev/<item>"` to its
    `package.json`. No new service account. For a Cloudflare app, `provision factory` creates and
    fills the item `<repo>-dev` in the factory's `deploy.dev_vault` (see
