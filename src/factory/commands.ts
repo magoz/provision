@@ -29,6 +29,7 @@ import { refuseOverlaps } from './outputs.ts'
 import { withRepositoryLock } from './repository-lock.ts'
 import { importFromVercel, importSources, type ImportSource } from './vercel-import.ts'
 import { aiGatewayStep } from './steps/ai-gateway.ts'
+import { cloudflareInfraStep } from './steps/cloudflare-infra.ts'
 import { domainStep } from './steps/domain.ts'
 import { githubStep } from './steps/github.ts'
 import { neonStep } from './steps/neon.ts'
@@ -50,6 +51,7 @@ const steps = {
   reports: reportsStep,
   shared: sharedStep,
   secrets: secretsStep,
+  'cloudflare-infra': cloudflareInfraStep,
   domain: domainStep,
   github: githubStep
 } satisfies Record<FactoryStep, (context: FactoryContext) => Effect.Effect<void, unknown, unknown>>
@@ -64,11 +66,55 @@ const stepEffect = (
   steps[step](context)
 
 /**
+ * Steps whose output streams to the terminal as it comes: `cloudflare-infra` runs the app's own
+ * command attached to it. They run alone (see {@link stepPhases}).
+ */
+const streamingSteps: ReadonlyArray<FactoryStep> = ['cloudflare-infra']
+
+/**
+ * The selected steps (canonical order, `vercel` already left out) as phases run one after another:
+ * a streaming step alone, and the steps between them together. A streaming step thus starts after
+ * the steps before it have finished (the items they create exist, and no step writes an item while
+ * its command may), and the steps after it start once it has.
+ */
+export const stepPhases = (selected: ReadonlyArray<FactoryStep>) => {
+  const phases: Array<ReadonlyArray<FactoryStep>> = []
+  let batch: Array<FactoryStep> = []
+
+  for (const step of selected) {
+    if (!streamingSteps.includes(step)) {
+      batch.push(step)
+      continue
+    }
+
+    if (batch.length > 0) phases.push(batch)
+    phases.push([step])
+    batch = []
+  }
+
+  if (batch.length > 0) phases.push(batch)
+
+  return phases
+}
+
+/**
+ * Runs a streaming step with its header first and its output as it comes. It runs alone, so no
+ * other step prompts meanwhile.
+ */
+const runStreamingStep = (step: FactoryStep, context: FactoryContext) =>
+  Console.log(`\n[${step}]`).pipe(
+    Effect.andThen(stepEffect(step, context)),
+    Effect.tapError(error => Console.log(`  failed: ${error.message}`))
+  )
+
+/**
  * Runs one step with its output buffered and printed as one block when it ends, so concurrent
  * steps do not interleave. A failing step never interrupts the others mid-mutation.
  */
 const runStep = (step: FactoryStep, context: FactoryContext) =>
   Effect.gen(function* () {
+    if (streamingSteps.includes(step)) return yield* runStreamingStep(step, context)
+
     const lines = [`\n[${step}]`]
     const console = yield* Console.Console
     const buffered: Console.Console = {
@@ -266,7 +312,7 @@ export const runFactory = (options: FactoryOptions) =>
     const app = yield* resolveAppDirectory(workspace.root, repoConfig.appDir)
     const resolved = yield* resolveFactoryPlatform(workspace.root, repoConfig, app.directory)
     const detected = resolved.platform
-    const selected = yield* selectSteps(detected.kind, repoConfig.factory.steps, options.only)
+    const selected = yield* selectSteps(detected.kind, repoConfig.factory, options.only)
 
     if (Option.isSome(options.importFrom) && detected.kind !== 'cloudflare') {
       return yield* factoryError(
@@ -378,11 +424,14 @@ export const runFactory = (options: FactoryOptions) =>
       // Every other step needs the Vercel project, so `vercel` runs alone first.
       if (selected.includes('vercel')) yield* runStep('vercel', context)
 
+      // A failing phase lets the next ones run, as a failing step lets the others finish.
       const results = yield* Effect.forEach(
-        selected.filter(step => step !== 'vercel'),
-        step => runStep(step, context).pipe(Effect.result),
-        { concurrency: 'unbounded' }
-      )
+        stepPhases(selected.filter(step => step !== 'vercel')),
+        phase =>
+          Effect.forEach(phase, step => runStep(step, context).pipe(Effect.result), {
+            concurrency: 'unbounded'
+          })
+      ).pipe(Effect.map(phases => phases.flat()))
       const failed = results.flatMap(result => (Result.isFailure(result) ? [result.failure] : []))
 
       if (failed.length === 1 && failed[0] !== undefined) return yield* failed[0]

@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { access, chmod, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { access, chmod, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it } from '@effect/vitest'
 import { Console, Effect, Layer, Option, Redacted } from 'effect'
@@ -14,7 +14,11 @@ import {
   type FakeWorld
 } from '../testing/fake-factory.ts'
 import { isStepVariable } from '../shared/step-variables.ts'
-import { scriptedProcessLayer, type Invocation } from '../testing/scripted-process.ts'
+import {
+  scriptedProcessLayer,
+  type Invocation,
+  type ScriptResult
+} from '../testing/scripted-process.ts'
 import { passphraseLayer, temporaryDirectory } from '../testing/temporary.ts'
 import { factoryCommand } from './commands.ts'
 import { ManualStep } from './manual-step.ts'
@@ -59,6 +63,8 @@ const devReference = 'op://acme-dev/acme-app-dev'
 interface Options {
   readonly fields?: Record<string, string>
   readonly provision?: Record<string, unknown>
+  /** Answers `/bin/sh` (the cloudflare-infra step's command); default: exit 0. */
+  readonly shell?: (invocation: Invocation) => ScriptResult | undefined
 }
 
 const setup = (options: Options = {}) =>
@@ -125,6 +131,8 @@ const setup = (options: Options = {}) =>
                 Effect.map(stdout => ({ stdout }))
               )
         }
+
+        if (invocation.command === '/bin/sh') return options.shell?.(invocation)
 
         return invocation.command === 'op' && invocation.args.includes('provision-factory-acme')
           ? { stdout: factoryItem(fields) }
@@ -1412,6 +1420,242 @@ describe('provision factory for a Cloudflare app: shared values', () => {
       )
       expect(prod(world)['ACME_CLIENT_ID']).toEqual({ value: 'by-hand', type: 'STRING' })
     })
+  )
+})
+
+/** The cloudflare-infra step's command runs. */
+const shellRuns = (invocations: ReadonlyArray<Invocation>) =>
+  invocations.filter(invocation => invocation.command === '/bin/sh')
+
+describe('provision factory for a Cloudflare app: cloudflare-infra', () => {
+  const infraToken = 'cf-infra-token'
+  const storedToken = `ops_${'s'.repeat(40)}`
+  const infraFields = { ...factoryFields, 'deploy.infra_cloudflare_api_token': infraToken }
+  const infraProvision = {
+    env: devReference,
+    factory: { infra: 'pnpm cf:infra', github: { requiredChecks: ['static', 'test', 'e2e'] } }
+  }
+
+  /** A checkout declaring `infra`, installed, with the factory's stored token. */
+  const infraSetup = (options: Options = {}) =>
+    Effect.gen(function* () {
+      const context = yield* setup({ fields: infraFields, provision: infraProvision, ...options })
+      yield* context.storeToken(storedToken)
+      yield* Effect.promise(() => mkdir(join(context.repo, 'node_modules')))
+
+      return context
+    })
+
+  it.live(
+    'runs the command after secrets and before github, with the factory values and none inherited',
+    () =>
+      Effect.gen(function* () {
+        const { repo, world, invocations, output, answers } = yield* infraSetup()
+        answers.push(
+          'QSTASH_URL=https://qstash.example.test\nQSTASH_TOKEN=dev-q\nQSTASH_CURRENT_SIGNING_KEY=sig-dev-current\nQSTASH_NEXT_SIGNING_KEY=sig-dev-next'
+        )
+
+        const printed = yield* output('--on-existing', 'abort', ...secretFlags)
+
+        expect(process.exitCode).toBeUndefined()
+        expect(printed).toContain(
+          'steps: neon, ai-gateway, upstash, resend, reports, shared, secrets, cloudflare-infra, github'
+        )
+
+        const [run, ...others] = shellRuns(invocations)
+        expect(others).toEqual([])
+        expect(run).toMatchObject({
+          mode: 'inherit',
+          args: ['-c', 'pnpm cf:infra'],
+          cwd: yield* Effect.promise(() => realpath(repo)),
+          env: {
+            CLOUDFLARE_API_TOKEN: infraToken,
+            CLOUDFLARE_ACCOUNT_ID: 'cf-account',
+            OP_SERVICE_ACCOUNT_TOKEN: storedToken
+          },
+          closeStdin: true
+        })
+        expect(Object.keys(run?.env ?? {})).toHaveLength(3)
+        expect(run?.unsetEnv).toEqual([
+          'CLOUDFLARE_API_TOKEN',
+          'CLOUDFLARE_ACCOUNT_ID',
+          'OP_SERVICE_ACCOUNT_TOKEN',
+          'ALCHEMY_PROFILE'
+        ])
+
+        // Every item write came before it, every GitHub call after it.
+        const at = run === undefined ? -1 : invocations.indexOf(run)
+        const writes = invocations.flatMap((invocation, index) =>
+          invocation.command === 'op' && ['create', 'edit'].includes(invocation.args[1] ?? '')
+            ? [index]
+            : []
+        )
+        const github = invocations.flatMap((invocation, index) =>
+          invocation.command === 'gh' ? [index] : []
+        )
+        expect(writes.length).toBeGreaterThan(0)
+        expect(Math.max(...writes)).toBeLessThan(at)
+        expect(github.length).toBeGreaterThan(0)
+        expect(Math.min(...github)).toBeGreaterThan(at)
+        expect(prod(world)['BETTER_AUTH_SECRET']).toBeDefined()
+
+        // Its header comes before what it prints, not with it at the end.
+        const header = printed.indexOf('[cloudflare-infra]')
+        const running = printed.indexOf('running: pnpm cf:infra (in ')
+        expect(header).toBeGreaterThan(printed.indexOf('[secrets]'))
+        expect(running).toBeGreaterThan(header)
+        expect(printed.indexOf('  pnpm cf:infra: done')).toBeGreaterThan(running)
+        expect(printed.indexOf('[github]')).toBeGreaterThan(running)
+
+        for (const secret of [infraToken, storedToken, 'cf-deploy-token']) {
+          expect(printed).not.toContain(secret)
+        }
+        expect(JSON.stringify(invocations.map(invocation => invocation.args))).not.toContain(
+          infraToken
+        )
+      })
+  )
+
+  it.live('appends --dry-run in a dry run, and changes nothing itself', () =>
+    Effect.gen(function* () {
+      const { world, invocations, output } = yield* infraSetup()
+
+      const printed = yield* output('--dry-run', '--only', 'cloudflare-infra')
+
+      expect(process.exitCode).toBeUndefined()
+      expect(world.mutations).toEqual([])
+      expect(shellRuns(invocations).map(invocation => invocation.args)).toEqual([
+        ['-c', 'pnpm cf:infra --dry-run']
+      ])
+      expect(printed).toContain('planning: pnpm cf:infra --dry-run (in ')
+      expect(printed).toContain('steps: cloudflare-infra\n')
+    })
+  )
+
+  it.live('fails the step on a non-zero exit, keeping the others, and resumes on a rerun', () =>
+    Effect.gen(function* () {
+      let exitCode = 3
+      const { world, invocations, output } = yield* infraSetup({
+        shell: () => ({ exitCode })
+      })
+
+      const printed = yield* output(
+        '--on-existing',
+        'abort',
+        '--only',
+        'secrets,cloudflare-infra,github',
+        ...secretFlags
+      )
+
+      expect(process.exitCode).toBe(2)
+      expect(printed).toContain(
+        '  failed: pnpm cf:infra exited with 3 (its output is above); the other steps keep their results: fix it, then rerun --only cloudflare-infra'
+      )
+      expect(printed).toContain(
+        'provision factory: pnpm cf:infra exited with 3 (its output is above)'
+      )
+      expect(prod(world)['BETTER_AUTH_SECRET']).toBeDefined()
+      expect(world.github.environments.get('production')).toBeDefined()
+
+      process.exitCode = undefined
+      exitCode = 0
+      const before = invocations.length
+      yield* output('--on-existing', 'reuse', '--only', 'cloudflare-infra')
+
+      expect(process.exitCode).toBeUndefined()
+      expect(shellRuns(invocations.slice(before))).toHaveLength(1)
+    })
+  )
+
+  it.live(
+    'refuses to run without the token, its own token, the stored credential, or an install',
+    () =>
+      Effect.gen(function* () {
+        const refusal = <E, R>(
+          prepared: Effect.Effect<Effect.Success<ReturnType<typeof setup>>, E, R>
+        ) =>
+          Effect.gen(function* () {
+            const { invocations, output } = yield* prepared
+            const printed = yield* output('--only', 'cloudflare-infra')
+
+            expect(process.exitCode).toBe(2)
+            expect(shellRuns(invocations)).toEqual([])
+            process.exitCode = undefined
+
+            return printed
+          })
+
+        expect(
+          yield* refusal(
+            setup({ provision: infraProvision }).pipe(
+              Effect.tap(context => context.storeToken(storedToken)),
+              Effect.tap(context => Effect.promise(() => mkdir(join(context.repo, 'node_modules'))))
+            )
+          )
+        ).toContain(
+          "factory acme's item has no deploy.infra_cloudflare_api_token (a Cloudflare token that may manage the account's API tokens; never deploy.cloudflare_api_token); fill it, check it with provision config verify acme, then rerun --only cloudflare-infra"
+        )
+
+        expect(
+          yield* refusal(
+            infraSetup({
+              fields: { ...factoryFields, 'deploy.infra_cloudflare_api_token': 'cf-deploy-token' }
+            })
+          )
+        ).toContain("factory acme's deploy.infra_cloudflare_api_token is its deploy token")
+
+        expect(
+          yield* refusal(
+            setup({ fields: infraFields, provision: infraProvision }).pipe(
+              Effect.tap(context => Effect.promise(() => mkdir(join(context.repo, 'node_modules'))))
+            )
+          )
+        ).toContain(
+          "the cloudflare-infra step gives the command factory acme's stored 1Password service-account token, and none is stored; store one that writes the delivery vaults with provision config op-token set --factory acme"
+        )
+
+        process.env['OP_SERVICE_ACCOUNT_TOKEN'] = `ops_${'e'.repeat(40)}`
+        const fromEnvironment = yield* refusal(infraSetup()).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              delete process.env['OP_SERVICE_ACCOUNT_TOKEN']
+            })
+          )
+        )
+        expect(fromEnvironment).toContain(
+          'but this run uses OP_SERVICE_ACCOUNT_TOKEN from the environment'
+        )
+
+        const uninstalled = yield* refusal(
+          setup({ fields: infraFields, provision: infraProvision }).pipe(
+            Effect.tap(context => context.storeToken(storedToken))
+          )
+        )
+        expect(uninstalled).toContain(
+          'has no node_modules: install its dependencies first (provision env --repo '
+        )
+      })
+  )
+
+  it.live(
+    'needs provision.factory.infra for --only cloudflare-infra, and skips it by default',
+    () =>
+      Effect.gen(function* () {
+        const { invocations, output } = yield* setup({ fields: infraFields })
+
+        const refused = yield* output('--only', 'cloudflare-infra')
+        expect(process.exitCode).toBe(2)
+        expect(refused).toContain(
+          '--only cloudflare-infra: the step runs package.json provision.factory.infra, which this repository does not declare'
+        )
+
+        process.exitCode = undefined
+        const planned = yield* output('--dry-run')
+        expect(planned).toContain(
+          'steps: neon, ai-gateway, upstash, resend, reports, shared, secrets, github'
+        )
+        expect(shellRuns(invocations)).toEqual([])
+      })
   )
 })
 

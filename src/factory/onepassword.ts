@@ -224,6 +224,12 @@ export interface FactoryCredentials {
         readonly cloudflareApiToken: Redacted.Redacted<string>
         readonly devVault: string
         readonly prodVault: string
+        /**
+         * Optional `infra_cloudflare_api_token`: the Cloudflare token the `cloudflare-infra` step
+         * gives an app's infrastructure command, one that may manage the account's API tokens.
+         * Never the deploy token above, which goes to every app's CI.
+         */
+        readonly infraCloudflareApiToken: Redacted.Redacted<string> | undefined
       }
     | undefined
   /**
@@ -235,20 +241,25 @@ export interface FactoryCredentials {
 
 interface SectionSpec {
   readonly section: string
+  /** A section counts only when every one of these is filled. */
   readonly required: ReadonlyArray<string>
+  /** Fields only some runs need; they never make a section partial. */
+  readonly optional: ReadonlyArray<string>
 }
 
 export const credentialSections: ReadonlyArray<SectionSpec> = [
-  { section: 'github', required: ['owner'] },
-  { section: 'vercel', required: ['team_id'] },
-  { section: 'neon', required: ['api_key', 'org_id'] },
-  { section: 'cloudflare', required: ['api_token', 'account_id'] },
-  { section: 'upstash', required: ['email', 'api_key'] },
-  { section: 'resend', required: ['api_key'] },
-  { section: 'report_receiver', required: ['url', 'factory_key'] },
+  { section: 'github', required: ['owner'], optional: [] },
+  { section: 'vercel', required: ['team_id'], optional: [] },
+  { section: 'neon', required: ['api_key', 'org_id'], optional: [] },
+  { section: 'cloudflare', required: ['api_token', 'account_id'], optional: [] },
+  { section: 'upstash', required: ['email', 'api_key'], optional: [] },
+  { section: 'resend', required: ['api_key'], optional: ['sending_domain'] },
+  { section: 'report_receiver', required: ['url', 'factory_key'], optional: [] },
   {
     section: 'deploy',
-    required: ['op_service_account_token', 'cloudflare_api_token', 'dev_vault', 'prod_vault']
+    required: ['op_service_account_token', 'cloudflare_api_token', 'dev_vault', 'prod_vault'],
+    // The `cloudflare-infra` step's token.
+    optional: ['infra_cloudflare_api_token']
   }
 ]
 
@@ -267,7 +278,10 @@ const providerFields = (fields: ItemFields) => {
   return keyed
 }
 
-/** Which sections are complete, partial, or absent: reported by `provision config verify`. */
+/**
+ * Which sections are complete, partial, or absent, and which optional fields are empty: reported by
+ * `provision config verify`.
+ */
 export const describeSections = (fields: ItemFields) => {
   const keyed = providerFields(fields)
 
@@ -282,7 +296,8 @@ export const describeSections = (fields: ItemFields) => {
           : present.length === 0
             ? ('absent' as const)
             : ('partial' as const),
-      missing: spec.required.filter(name => !present.includes(name))
+      missing: spec.required.filter(name => !present.includes(name)),
+      missingOptional: spec.optional.filter(name => !keyed.has(`${spec.section}.${name}`))
     }
   })
 }
@@ -387,6 +402,7 @@ export const decodeCredentials = (fields: ItemFields) =>
     const deployCloudflareToken = field('deploy.cloudflare_api_token')
     const devVault = text('deploy.dev_vault')
     const prodVault = text('deploy.prod_vault')
+    const infraCloudflareToken = field('deploy.infra_cloudflare_api_token')
     // A bare domain: `AUTH_EMAIL_FROM` becomes `"<sender> <noreply@<domain>>"`, so an address or a
     // whole sender here would compose into nonsense (and fail Resend's domain check confusingly).
     const sending: SendingDomain | undefined =
@@ -434,7 +450,8 @@ export const decodeCredentials = (fields: ItemFields) =>
               opServiceAccountToken: deployToken.value,
               cloudflareApiToken: deployCloudflareToken,
               devVault,
-              prodVault
+              prodVault,
+              infraCloudflareApiToken: infraCloudflareToken
             }
           : undefined,
       customFields: fields.filter(

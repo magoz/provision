@@ -51,6 +51,7 @@ describe('parseRepoConfig', () => {
           steps: ['neon', 'secrets'],
           neon: { sandboxParent: 'existing-branch' },
           github: { requiredChecks: undefined },
+          infra: undefined,
           sharedEnv: []
         }
       })
@@ -88,6 +89,54 @@ describe('parseRepoConfig', () => {
       expect(
         yield* failureMessage(packageJson({ provision: { factory: { github: { checks: [] } } } }))
       ).toContain('checks')
+    })
+  )
+
+  it.effect('reads factory.infra, which alone declares no Vercel app', () =>
+    Effect.gen(function* () {
+      const config = yield* parseRepoConfig(
+        packageJson({ provision: { factory: { infra: 'pnpm cf:infra' } } })
+      )
+
+      expect(config.factory.infra).toBe('pnpm cf:infra')
+      // Undeclared steps: the platform's, cloudflare-infra among them now that its command is.
+      expect(config.factory.steps).toBeUndefined()
+      expect(config.declaresVercelApp).toBe(false)
+
+      const listed = yield* parseRepoConfig(
+        packageJson({
+          provision: {
+            factory: { steps: ['github', 'cloudflare-infra', 'secrets'], infra: 'pnpm cf:infra' }
+          }
+        })
+      )
+      expect(listed.factory.steps).toEqual(['secrets', 'cloudflare-infra', 'github'])
+      expect(listed.declaresVercelApp).toBe(false)
+
+      for (const infra of ['', '  ', ' pnpm cf:infra', ['pnpm cf:infra'], 1]) {
+        expect(yield* failureMessage(packageJson({ provision: { factory: { infra } } }))).toContain(
+          'provision'
+        )
+      }
+    })
+  )
+
+  it.effect('requires factory.infra for the cloudflare-infra step, and the step for it', () =>
+    Effect.gen(function* () {
+      expect(
+        yield* failureMessage(
+          packageJson({ provision: { factory: { steps: ['neon', 'cloudflare-infra'] } } })
+        )
+      ).toBe(
+        'package.json "provision.factory.steps" lists "cloudflare-infra", which runs "provision.factory.infra": declare that command (for example "pnpm cf:infra")'
+      )
+      expect(
+        yield* failureMessage(
+          packageJson({ provision: { factory: { steps: ['neon'], infra: 'pnpm cf:infra' } } })
+        )
+      ).toBe(
+        'package.json "provision.factory.infra" needs "cloudflare-infra" in "provision.factory.steps"'
+      )
     })
   )
 

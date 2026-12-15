@@ -42,6 +42,11 @@ export interface ProcessOptions {
   /** Extra variables for this child only (secrets never enter our own environment or argv). */
   readonly env?: Readonly<Record<string, string>>
   /**
+   * Inherited variables this child must not see. They are removed before `env` is applied, so a
+   * name in both gets `env`'s value and never the inherited one.
+   */
+  readonly unsetEnv?: ReadonlyArray<string>
+  /**
    * Capture only: attach stdin and stderr to our terminal so the child can prompt the operator
    * (for example `op signin`), while stdout is still captured.
    */
@@ -94,6 +99,35 @@ const notStarted = (command: string) => (error: PlatformError.PlatformError) =>
         : { kind: 'failed' }
   })
 
+/**
+ * A child's whole environment: `inherited` without the `unset` names, then `set` on top. Undefined
+ * inherited values are dropped.
+ */
+export const childEnvironment = (
+  inherited: Readonly<Record<string, string | undefined>>,
+  unset: ReadonlyArray<string>,
+  set: Readonly<Record<string, string>>
+) => {
+  const environment: Record<string, string> = {}
+
+  for (const [name, value] of Object.entries(inherited)) {
+    if (value !== undefined && !unset.includes(name)) environment[name] = value
+  }
+
+  return { ...environment, ...set }
+}
+
+/** Spawn options for the child's environment: ours, extended by `env`, minus `unsetEnv`. */
+const environmentOptions = (options: ProcessOptions) =>
+  options.unsetEnv !== undefined
+    ? {
+        env: childEnvironment(process.env, options.unsetEnv, options.env ?? {}),
+        extendEnv: false
+      }
+    : options.env === undefined
+      ? {}
+      : { env: options.env, extendEnv: true }
+
 export const makeProcessRunner = Effect.gen(function* () {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
 
@@ -104,7 +138,7 @@ export const makeProcessRunner = Effect.gen(function* () {
           const handle = yield* spawner.spawn(
             ChildProcess.make(command, args, {
               cwd: options.cwd,
-              ...(options.env === undefined ? {} : { env: options.env, extendEnv: true }),
+              ...environmentOptions(options),
               stdin:
                 options.interactive === true
                   ? 'inherit'
@@ -137,7 +171,7 @@ export const makeProcessRunner = Effect.gen(function* () {
           const handle = yield* spawner.spawn(
             ChildProcess.make(command, args, {
               cwd: options.cwd,
-              ...(options.env === undefined ? {} : { env: options.env, extendEnv: true }),
+              ...environmentOptions(options),
               stdin: options.closeStdin === true ? 'ignore' : 'inherit',
               stdout: toStderr ? 'pipe' : 'inherit',
               stderr: 'inherit'
