@@ -3,6 +3,7 @@ import { Argument, Command, Flag, Prompt } from 'effect/cli'
 import { DevAccountName } from '../shared/repo-config.ts'
 import {
   DevAccount,
+  namedDevAccounts,
   devAuthStatus,
   removeDevToken,
   storeDevToken,
@@ -418,7 +419,7 @@ const devTokenOwner: HumanOnlyReason = {
 }
 
 const accountFlag = Flag.String('account').pipe(
-  Flag.withDescription('Local development account name for automatic vault selection'),
+  Flag.withDescription('local development account name for automatic vault selection'),
   Flag.withSchema(DevAccountName),
   Flag.optional,
   Flag.map(Option.getOrUndefined)
@@ -471,6 +472,13 @@ const devTokenStatus = Command.make(
   ({ json, account }) =>
     handled(
       Effect.gen(function* () {
+        if (!json && account === undefined) {
+          const names = yield* namedDevAccounts
+          if (names.length)
+            return yield* Console.log(
+              `development values: automatic vault selection (${names.join(', ')}); unnamed credentials ignored; inspect with --account <name>`
+            )
+        }
         const status = yield* devAuthStatus.pipe(Effect.provideService(DevAccount, account))
 
         if (json) return yield* Console.log(JSON.stringify(status, null, 2))

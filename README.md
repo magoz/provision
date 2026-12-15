@@ -1061,7 +1061,12 @@ Names match `^[a-z0-9][a-z0-9_-]{0,62}$` and are local labels. A named pull uses
 there is no fallback to another token or the desktop. `set` and `remove` affect only the selected
 name. Without `--account` they manage the original, unnamed token.
 
-**Without named credentials or a pin**, in order: `OP_SERVICE_ACCOUNT_TOKEN` in the environment; the stored token; on
+Bare `status` lists discovered names. `status --json` preserves the unnamed slot's output unless
+given `--account`, for example `status --account acme --json` reports `dev-service-account-acme.cred`
+for the encrypted slot.
+
+**Without named credentials or a pin**, in order: `OP_SERVICE_ACCOUNT_TOKEN` in the environment;
+the stored token; on
 macOS, the 1Password desktop app (account `OP_ACCOUNT`, default `my.1password.com`; enable
 Settings → Developer → Integrate with other apps); otherwise none.
 

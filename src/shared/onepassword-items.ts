@@ -20,7 +20,10 @@ export class OnePasswordReadError extends Data.TaggedError('OnePasswordReadError
 }> {}
 
 /** Credentials that can read an item: a service-account token or the macOS desktop app. */
-export type ItemAuth = Exclude<Effect.Success<typeof resolvePullAuth>, { readonly kind: 'none' }>
+export type ItemAuth = Exclude<
+  Effect.Success<typeof resolvePullAuth>,
+  { readonly kind: 'none' | 'discovery-failed' }
+>
 
 /**
  * Reads 1Password items for development values. The live layer uses `@1password/sdk` (loaded only
@@ -56,7 +59,7 @@ export const pickReference = <A extends { readonly id: string; readonly title: s
   const ids = candidates.filter(candidate => candidate.id === wanted)
   const matches = ids.length ? ids : candidates.filter(candidate => candidate.title === wanted)
   if (matches.length > 1) {
-    const hint = what === 'vault' ? 'use its ID or pin provision.envAccount' : 'use its ID'
+    const hint = what === 'vault' ? 'pin provision.envAccount' : 'use its ID'
     throw new Error(`${what} ${wanted} is ambiguous; ${hint}`)
   }
   const [only] = matches

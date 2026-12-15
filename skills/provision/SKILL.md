@@ -81,7 +81,8 @@ env files keep whatever database Vercel provides; prefer `--database` for anythi
   not be read): setup still ran with the repository's fallbacks. Tell the human to run
   `provision config dev-token set` in their terminal; you may run
   `provision config dev-token status`. Named tokens are matched automatically by vault. Use
-  `--account <name>` to manage or inspect a named slot; bare status covers the unnamed slot.
+  `--account <name>` to manage or inspect a named slot; bare status lists discovered names.
+  Follow the warning's named command rather than suggesting an unnamed replacement.
   If `provision.envAccount` is set, append
   `--account <name>` to both commands. Only that named token is used.
   Never ask for, handle, or set the token yourself.

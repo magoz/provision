@@ -31,7 +31,8 @@ import {
  *
  * Stored under `${XDG_CONFIG_HOME:-~/.config}/provision/`, mode `0600`: encrypted with
  * `systemd-creds --user` where it is supported (`dev-service-account.cred`), otherwise a plain
- * file (`dev-service-account.token`: macOS, or systemd before 256).
+ * file (`dev-service-account.token`: macOS, or systemd before 256). Named accounts append
+ * `-<account>` to the basename and to the systemd credential name.
  */
 export class DevTokenLocation extends Context.Service<
   DevTokenLocation,
@@ -295,10 +296,9 @@ export const resolveDevAuth = Effect.gen(function* () {
 
 const accountName = Schema.decodeUnknownOption(DevAccountName)
 
-/** Once named tokens exist, the old unnamed credential may belong to a different account. */
-export const resolvePullAuth = Effect.gen(function* () {
+export const namedDevAccounts = Effect.gen(function* () {
   const { directory } = yield* DevTokenLocation
-  if ((yield* DevAccount) !== undefined || !isAbsolute(directory)) return yield* resolveDevAuth
+  if (!isAbsolute(directory)) return []
 
   const fs = yield* FileSystem.FileSystem
   const entries = yield* fs
@@ -315,18 +315,31 @@ export const resolvePullAuth = Effect.gen(function* () {
       Option.toArray(accountName(/^dev-service-account-(.+)\.(?:cred|token)$/.exec(entry)?.[1]))
     )
   )
-  if (names.size === 0) return yield* resolveDevAuth
+  return [...names].toSorted()
+})
+
+/** Once named tokens exist, the old unnamed credential may belong to a different account. */
+export const resolvePullAuth = Effect.gen(function* () {
+  if ((yield* DevAccount) !== undefined) return yield* resolveDevAuth
+  const names = yield* namedDevAccounts
+  if (names.length === 0) return yield* resolveDevAuth
 
   const accounts = yield* Effect.forEach(names, name =>
     Effect.gen(function* () {
-      const stored = yield* readStoredDevToken.pipe(Effect.provideService(DevAccount, name))
-      if (Option.isNone(stored))
-        return yield* new DevTokenError({ message: `missing development token for ${name}` })
-      return { name, token: stored.value }
+      const auth = yield* resolveDevAuth.pipe(Effect.provideService(DevAccount, name))
+      if (auth.kind !== 'token')
+        return yield* new DevTokenError({
+          message: `cannot load ${name}; a human can run: provision config dev-token set --account ${name}`
+        })
+      return { name, token: auth.token }
     })
   )
   return { kind: 'named', accounts } as const
-}).pipe(Effect.catch(error => Effect.succeed({ kind: 'none', reason: error.message } as const)))
+}).pipe(
+  Effect.catch(error =>
+    Effect.succeed({ kind: 'discovery-failed', reason: error.message } as const)
+  )
+)
 
 /** `provision config dev-token status`: inspect one slot without reading its token. */
 export type DevAuthStatus =

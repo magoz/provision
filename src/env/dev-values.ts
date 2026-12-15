@@ -135,6 +135,11 @@ export const pullDevValues = (request: DevValuesRequest) =>
     const flag = account === undefined ? '' : ` --account ${account}`
     const auth = yield* resolvePullAuth.pipe(Effect.provideService(DevAccount, account))
 
+    if (auth.kind === 'discovery-failed') {
+      yield* warn(`development values from ${reference} not pulled (${auth.reason})`)
+      return 'skipped (no 1Password credentials)'
+    }
+
     if (auth.kind === 'none') {
       yield* warn(
         `development values from ${reference} not pulled (${auth.reason}); a human can run: provision config dev-token set${flag}`
@@ -158,9 +163,13 @@ export const pullDevValues = (request: DevValuesRequest) =>
     )
 
     if (Result.isFailure(read)) {
-      yield* warn(
-        `development values not pulled: ${read.failure.message}; check provision config dev-token status${flag}`
-      )
+      const check =
+        auth.kind === 'named'
+          ? auth.accounts
+              .map(({ name }) => `provision config dev-token status --account ${name}`)
+              .join('; ')
+          : `provision config dev-token status${flag}`
+      yield* warn(`development values not pulled: ${read.failure.message}; check ${check}`)
 
       return 'skipped (1Password unreachable or item unreadable)'
     }
