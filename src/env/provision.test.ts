@@ -1043,6 +1043,17 @@ describe('provision env', () => {
       })
     )
 
+    it.live('never uses ambient credentials for a missing named account', () =>
+      Effect.gen(function* () {
+        const env = yield* cloudflareWithEnv({
+          packageJson: { provision: { env: 'op://dev/acme-app', envAccount: 'acme' } }
+        })
+        const output = yield* captureOutput(env.run('--repo', env.worktree, '--non-interactive'))
+        expect(env.onePassword.reads).toEqual([])
+        expect(output.stderr.join('\n')).toContain('provision config dev-token set --account acme')
+      })
+    )
+
     it.live('warns, skips the pull, and still runs setup without a token', () =>
       Effect.gen(function* () {
         const env = yield* cloudflareWithEnv({ host: { env: {}, platform: 'linux' } })

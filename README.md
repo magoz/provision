@@ -975,7 +975,7 @@ Exit codes: `0` retired (including Docker `unchecked`), `1` usage error (for exa
 
 Apps that are not on Vercel (Cloudflare apps, tools) can get their development values, such as
 third-party API keys for local development, from one 1Password item per project and stage. One
-machine-wide, read-only service account reads them for every project, so adding a project never
+read-only service account can serve every project in a vault, so adding a project never
 needs a new service account. (Names below are placeholders: `acme-dev` vault, `acme-app-dev` item,
 `acme-dev-values` service account.)
 
@@ -1005,9 +1005,9 @@ item:
    [Cloudflare apps](#cloudflare-apps)).
 
 ```bash
-provision config dev-token set       # stdin or hidden prompt; a human runs it
-provision config dev-token status [--json]
-provision config dev-token remove    # then revoke the token in 1Password
+provision config dev-token set [--account acme]       # stdin or hidden prompt; human only
+provision config dev-token status [--account acme] [--json]
+provision config dev-token remove [--account acme]    # then revoke the token in 1Password
 ```
 
 `status --json` prints one of (it never reads the token):
@@ -1032,7 +1032,19 @@ was. Under a coding agent, `set` and `remove` change nothing and exit 4
 with the command for the human (agents must never hold the token, and removing it breaks every
 checkout's pull); `status` is open to agents.
 
-**Authentication**, in order: `OP_SERVICE_ACCOUNT_TOKEN` in the environment; the stored token; on
+**Multiple accounts.** Store each token with a distinct `--account` name and declare that name
+beside the item in each repository:
+
+```json
+{ "provision": { "env": "op://acme-dev/acme-app-dev", "envAccount": "acme" } }
+```
+
+Names match `^[a-z0-9][a-z0-9_-]{0,62}$` and are local labels. A named pull uses only
+`dev-service-account-<name>.cred` or `.token`. Missing credentials skip the pull with a warning;
+there is no fallback to another token or the desktop. `set` and `remove` affect only the selected
+name. Without `--account` they manage the original, unnamed token.
+
+**Authentication without `envAccount`**, in order: `OP_SERVICE_ACCOUNT_TOKEN` in the environment; the stored token; on
 macOS, the 1Password desktop app (account `OP_ACCOUNT`, default `my.1password.com`; enable
 Settings → Developer → Integrate with other apps); otherwise none.
 
@@ -1175,7 +1187,7 @@ passphrase read from the terminal: an agent that hides its variables still canno
   "contractVersion": 1,
   "provisionVersion": "<the installed version>",
   "commands": ["contract", "config", "factory", "env", "db", "retire"],
-  "repoConfig": ["appDir", "platform", "env", "setup", "teardown", "factory"],
+  "repoConfig": ["appDir", "platform", "env", "envAccount", "setup", "teardown", "factory"],
   "platforms": ["vercel", "cloudflare", "none"],
   "retireReasons": {
     "refusals": [

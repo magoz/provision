@@ -2,11 +2,13 @@ import { execFileSync } from 'node:child_process'
 import { readdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { describe, expect, it } from '@effect/vitest'
-import { Effect, Layer, Option, Redacted } from 'effect'
+import { Effect, Layer, Option, Redacted, Schema } from 'effect'
+import { DevAccountName } from './repo-config.ts'
 import { scriptedProcessLayer, type Invocation } from '../testing/scripted-process.ts'
 import { nodeTestLayer, temporaryDirectory } from '../testing/temporary.ts'
 import { configHome } from './config-home.ts'
 import {
+  DevAccount,
   DevHost,
   DevTokenLocation,
   devAuthStatus,
@@ -104,7 +106,39 @@ const mode = (file: string) =>
 
 const read = (file: string) => Effect.promise(() => readFile(file, 'utf8'))
 
+const named = (name: string) =>
+  Effect.provideService(DevAccount, Schema.decodeSync(DevAccountName)(name))
+
 describe('development token', () => {
+  for (const support of ['supported', 'not-installed'] as const) {
+    it.live(`isolates named tokens and the default (${support})`, () =>
+      Effect.gen(function* () {
+        const { layer } = yield* setup(support, {
+          env: { OP_SERVICE_ACCOUNT_TOKEN: environment },
+          platform: 'darwin'
+        })
+        const acme = named('acme')
+        const other = named('other')
+        yield* Effect.gen(function* () {
+          yield* storeDevToken(Redacted.make(environment))
+          yield* storeDevToken(Redacted.make(token)).pipe(acme)
+          yield* storeDevToken(Redacted.make(otherToken)).pipe(other)
+          const auth = yield* resolveDevAuth.pipe(acme)
+          expect(auth.kind === 'token' && Redacted.value(auth.token)).toBe(token)
+          yield* removeDevToken.pipe(acme)
+          expect(yield* devAuthStatus.pipe(acme)).toEqual({ auth: 'none' })
+          expect((yield* resolveDevAuth.pipe(acme)).kind).toBe('none')
+          expect(Option.map(yield* readStoredDevToken.pipe(other), Redacted.value)).toEqual(
+            Option.some(otherToken)
+          )
+          expect(Option.map(yield* readStoredDevToken, Redacted.value)).toEqual(
+            Option.some(environment)
+          )
+        }).pipe(Effect.provide(layer))
+      })
+    )
+  }
+
   it.live('encrypts with systemd-creds through stdin, never argv, into a 0600 file', () =>
     Effect.gen(function* () {
       const { directory, invocations, layer } = yield* setup()

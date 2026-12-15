@@ -246,6 +246,19 @@ describe('parseRepoConfig', () => {
     })
   )
 
+  it.effect('rejects unsafe or orphaned development account names', () =>
+    Effect.gen(function* () {
+      for (const envAccount of ['../other', '', 'Acme', 'a/b', 'a b']) {
+        expect(
+          yield* failureMessage(packageJson({ provision: { env: 'op://dev/app', envAccount } }))
+        ).toContain('envAccount')
+      }
+      expect(yield* failureMessage(packageJson({ provision: { envAccount: 'acme' } }))).toContain(
+        'needs'
+      )
+    })
+  )
+
   it.effect('rejects app directories outside the checkout', () =>
     Effect.gen(function* () {
       const message = yield* failureMessage(packageJson({ provision: { appDir: '../web' } }))

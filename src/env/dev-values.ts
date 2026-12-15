@@ -1,7 +1,7 @@
 import * as NodeFs from 'node:fs/promises'
 import { Console, Duration, Effect, Path, Redacted, Result } from 'effect'
 import { Prompt } from 'effect/cli'
-import { resolveDevAuth } from '../shared/dev-token.ts'
+import { DevAccount, resolveDevAuth } from '../shared/dev-token.ts'
 import { envKeyPattern } from '../shared/env-file.ts'
 import { conflictingEnvKeys, mergeEnvValues, partitionWritable } from '../shared/env-merge.ts'
 import {
@@ -131,12 +131,13 @@ const resolveConflicts = (request: DevValuesRequest, conflicts: ReadonlyArray<st
  */
 export const pullDevValues = (request: DevValuesRequest) =>
   Effect.gen(function* () {
-    const { reference } = request.reference
-    const auth = yield* resolveDevAuth
+    const { reference, account } = request.reference
+    const flag = account === undefined ? '' : ` --account ${account}`
+    const auth = yield* resolveDevAuth.pipe(Effect.provideService(DevAccount, account))
 
     if (auth.kind === 'none') {
       yield* warn(
-        `development values from ${reference} not pulled (${auth.reason}); a human can run: provision config dev-token set`
+        `development values from ${reference} not pulled (${auth.reason}); a human can run: provision config dev-token set${flag}`
       )
 
       return 'skipped (no 1Password credentials)'
@@ -158,7 +159,7 @@ export const pullDevValues = (request: DevValuesRequest) =>
 
     if (Result.isFailure(read)) {
       yield* warn(
-        `development values not pulled: ${read.failure.message}; check provision config dev-token status`
+        `development values not pulled: ${read.failure.message}; check provision config dev-token status${flag}`
       )
 
       return 'skipped (1Password unreachable or item unreadable)'

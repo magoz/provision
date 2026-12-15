@@ -8,7 +8,7 @@ describe('contract', () => {
       contractVersion: 1,
       provisionVersion: '1.2.3',
       commands: ['contract', 'config', 'factory', 'env', 'db', 'retire'],
-      repoConfig: ['appDir', 'platform', 'env', 'setup', 'teardown', 'factory'],
+      repoConfig: ['appDir', 'platform', 'env', 'envAccount', 'setup', 'teardown', 'factory'],
       platforms: ['vercel', 'cloudflare', 'none'],
       retireReasons: {
         refusals: [
