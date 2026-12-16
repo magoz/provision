@@ -1,6 +1,6 @@
 {
   "name": "@magoz/provision",
-  "version": "0.13.1",
+  "version": "0.13.2",
   "description": "Provision projects (factory), local checkouts (env, with development values from 1Password), their retirement (retire), and disposable databases (db).",
   "license": "MIT",
   "repository": {
@@ -32,11 +32,11 @@
     "@1password/sdk": "0.6.0"
   },
   "devDependencies": {
-    "@effect/platform-node": "4.0.3",
-    "@effect/platform-node-shared": "4.0.3",
-    "@effect/vitest": "4.0.3",
+    "@effect/platform-node": "4.2.1",
+    "@effect/platform-node-shared": "4.2.1",
+    "@effect/vitest": "4.2.1",
     "@types/node": "24.19.1",
-    "effect": "4.0.3",
+    "effect": "4.2.1",
     "esbuild": "0.28.2",
     "oxfmt": "0.72.0",
     "oxlint": "1.87.0",
