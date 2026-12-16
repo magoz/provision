@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import { Cause, Effect, Exit, FileSystem, Option, Path, Predicate, Schema } from 'effect'
 import {
   LeaseError,
@@ -230,7 +231,8 @@ export const allLeases = Effect.gen(function* () {
  * Every lease record, failing instead of skipping: an unreadable directory, an unreadable file, a
  * record that does not decode, or one filed under another identity than the worktree and lease it
  * names means ownership cannot be established (for `provision retire`, which must not miss a lease
- * of the checkout it cleans up). A record removed between listing and reading (a concurrent
+ * of the checkout it cleans up, and GC, which deletes by identity). A record removed between
+ * listing and reading (a concurrent
  * `release` of another checkout) is simply gone; a dangling symlink is not, and fails.
  * `allLeases` stays lenient for listing.
  */
@@ -298,6 +300,19 @@ export const allLeasesStrict = Effect.gen(function* () {
 
   return leases
 })
+
+/** A branch lookup may outlive a renewal or replacement. Never prune its successor. */
+export const pruneLease = (snapshot: Lease) =>
+  withLeaseLock(
+    snapshot.worktree,
+    snapshot.leaseName,
+    Effect.gen(function* () {
+      const current = yield* readLease(snapshot.worktree, snapshot.leaseName)
+      if (Option.isNone(current) || !isDeepStrictEqual(current.value, snapshot)) return false
+      yield* removeLease(snapshot.worktree, snapshot.leaseName)
+      return true
+    })
+  )
 
 /**
  * Whether a record's expiry passed more than `graceMs` ago. Every branch is created with a Neon

@@ -17,9 +17,10 @@ import {
 import { BRANCH_PREFIX, ConfigurationError, PolicyError, type Lease } from './domain.ts'
 import {
   allLeases,
+  allLeasesStrict,
   expiredBeyondGrace,
+  pruneLease,
   readLease,
-  removeLease,
   withLeaseLock,
   writeLease
 } from './lease.ts'
@@ -481,7 +482,7 @@ const gc = Command.make(
   ({ dryRun, json, pruneExpired }) =>
     handled(
       Effect.gen(function* () {
-        const leases = yield* allLeases
+        const leases = yield* allLeasesStrict
         const stale: Array<string> = []
         const expired: Array<string> = []
         const inaccessible: Array<string> = []
@@ -490,9 +491,7 @@ const gc = Command.make(
 
         for (const lease of leases) {
           if (pruneExpired && expiredBeyondGrace(lease, now, EXPIRED_GRACE_MS)) {
-            expired.push(lease.branchName)
-
-            if (!dryRun) yield* removeLease(lease.worktree, lease.leaseName)
+            if (dryRun || (yield* pruneLease(lease))) expired.push(lease.branchName)
             continue
           }
 
@@ -519,9 +518,7 @@ const gc = Command.make(
             continue
           }
 
-          stale.push(lease.branchName)
-
-          if (!dryRun) yield* removeLease(lease.worktree, lease.leaseName)
+          if (dryRun || (yield* pruneLease(lease))) stale.push(lease.branchName)
         }
 
         yield* report(json, {

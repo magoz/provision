@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
   chmod,
@@ -20,6 +21,7 @@ import {
   allLeases,
   allLeasesStrict,
   expiredBeyondGrace,
+  pruneLease,
   readLease,
   releaseLeaseLock,
   removeLease,
@@ -53,6 +55,51 @@ const withStateHome = <A, E, R>(use: (stateHome: string) => Effect.Effect<A, E, 
 
     return yield* use(stateHome).pipe(Effect.provide(dbTestLayer({ configHome, stateHome })))
   })
+
+describe('lease GC', () => {
+  it.live('refuses an expired duplicate without removing the current lease', () =>
+    withStateHome(stateHome =>
+      Effect.gen(function* () {
+        const lease = makeLease(stateHome, 'default', '.env.local')
+        const current = { ...lease, expiresAt: '2099-01-01T00:00:00Z' }
+        yield* writeLease(current)
+        const copy = join(directoryOf(stateHome), 'backup.json')
+        yield* Effect.promise(() =>
+          writeFile(copy, JSON.stringify({ ...lease, expiresAt: '2000-01-01T00:00:00Z' }))
+        )
+        const result = spawnSync(process.execPath, ['src/cli.ts', 'db', 'gc', '--prune-expired'], {
+          encoding: 'utf8',
+          env: { HOME: stateHome, XDG_STATE_HOME: stateHome, XDG_CONFIG_HOME: stateHome }
+        })
+        expect(result.status).toBe(2)
+        expect(result.stderr).toContain('filed under another name')
+        expect(yield* readLease(stateHome)).toEqual(Option.some(current))
+      })
+    )
+  )
+
+  it.live('keeps renewed and replacement leases after a stale scan', () =>
+    withStateHome(() =>
+      Effect.gen(function* () {
+        const original = makeLease('/project', 'default', '.env.local')
+        yield* writeLease(original)
+        const [snapshot] = yield* allLeasesStrict
+        if (!snapshot) return yield* Effect.die('missing fixture')
+        for (const updated of [
+          { ...original, expiresAt: '2030-01-01T00:00:00Z' },
+          { ...original, branchId: 'replacement' }
+        ]) {
+          yield* writeLease(updated)
+          expect(yield* pruneLease(snapshot)).toBe(false)
+          expect(yield* allLeasesStrict).toEqual([updated])
+        }
+        yield* writeLease(original)
+        expect(yield* pruneLease(snapshot)).toBe(true)
+        expect(yield* allLeasesStrict).toEqual([])
+      })
+    )
+  )
+})
 
 describe('lease locks', () => {
   it.live('surface finalizer failures without replacing a lone operation failure', () =>
