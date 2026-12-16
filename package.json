@@ -1,6 +1,6 @@
 {
   "name": "@magoz/provision",
-  "version": "0.13.0",
+  "version": "0.13.1",
   "description": "Provision projects (factory), local checkouts (env, with development values from 1Password), their retirement (retire), and disposable databases (db).",
   "license": "MIT",
   "repository": {
@@ -17,7 +17,7 @@
   "type": "module",
   "scripts": {
     "dev": "node src/cli.ts",
-    "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "build": "rm -rf dist && esbuild src/cli.ts --bundle --platform=node --target=node24 --format=esm --external:@1password/sdk --outfile=dist/cli.js && cp node_modules/effect/LICENSE dist/EFFECT-LICENSE",
     "typecheck": "tsc -p tsconfig.json",
     "lint": "oxlint --max-warnings 0",
     "lint:fix": "oxlint --fix",
@@ -26,17 +26,18 @@
     "test": "vitest run",
     "verify": "pnpm format:check && pnpm typecheck && pnpm lint && pnpm test && pnpm build",
     "prepublishOnly": "pnpm verify",
-    "smoke": "rm -rf .smoke && mkdir .smoke && npm pack --silent --pack-destination .smoke && npm install --silent --no-audit --no-fund --prefix .smoke ./.smoke/magoz-provision-*.tgz && .smoke/node_modules/.bin/provision --version"
+    "smoke": "rm -rf .smoke && mkdir .smoke && npm pack --silent --pack-destination .smoke && npm install --silent --no-audit --no-fund --prefix .smoke ./.smoke/magoz-provision-*.tgz effect@4.1.0 && .smoke/node_modules/.bin/provision --version && .smoke/node_modules/.bin/provision contract"
   },
   "dependencies": {
-    "@1password/sdk": "0.6.0",
-    "@effect/platform-node": "4.0.3",
-    "@effect/platform-node-shared": "4.0.3",
-    "effect": "4.0.3"
+    "@1password/sdk": "0.6.0"
   },
   "devDependencies": {
+    "@effect/platform-node": "4.0.3",
+    "@effect/platform-node-shared": "4.0.3",
     "@effect/vitest": "4.0.3",
     "@types/node": "24.19.1",
+    "effect": "4.0.3",
+    "esbuild": "0.28.2",
     "oxfmt": "0.72.0",
     "oxlint": "1.87.0",
     "typescript": "7.0.2",

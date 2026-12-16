@@ -29,7 +29,7 @@ skills/provision/   agent skill shipped with the package (`npx skills add magoz/
 - Node 24, ESM, Effect 4 (`effect`, `effect/cli`, `@effect/platform-node`). Source runs directly
   with Node type stripping (`node src/cli.ts`); `pnpm build` emits `dist/` for npm.
 - Erasable TypeScript only (no enums, namespaces, parameter properties). Relative imports use
-  `.ts` extensions; the build rewrites them.
+  `.ts` extensions; esbuild bundles the CLI, keeping the lazy 1Password SDK external.
 - No `any`, non-null assertions, or type assertions (`as const` is fine). Lint enforces this.
 - Parse unknown input (files, JSON, provider responses, CLI output) at the boundary with Effect
   Schema. Model expected failures as `Data.TaggedError` in the error channel; never catch defects.
@@ -86,7 +86,8 @@ Pin `effect` and every `@effect/*` package to the same exact version, including
 `@effect/platform-node-shared`, which `provision` never imports: `@effect/platform-node` depends on
 it with a caret range, so without the pin a fresh `npm install -g` resolves a newer release whose
 `effect` peer is ahead of ours, and the CLI fails at startup. The lockfile does not protect npm
-users; `pnpm smoke` (CI and release) installs the packed tarball the way they do.
+users. Bundle the Effect runtime so npm cannot pair it with another application's adapter.
+`pnpm smoke` installs the tarball alongside a different Effect version to exercise this.
 
 ## Tests
 
